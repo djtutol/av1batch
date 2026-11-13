@@ -1,0 +1,6 @@
+# Only the tool itself is tracked; test videos, run outputs and caches stay local.
+/*
+!/.gitignore
+!/av1batch.py
+!/README.md
+!/skills/

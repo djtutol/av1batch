@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""Batch-convert a directory tree of videos to AV1 (MKV), in place.
+
+Per file: encode to <name>.av1tmp.mkv next to the source -> verify (AV1,
+duration, audio count, size ratio) -> move original to backup dir (or delete
+with --delete-original) -> rename result to <name>.mkv (mtime preserved).
+Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
+"""
+import argparse, base64, collections, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+from pathlib import Path
+
+# ffmpeg/ffprobe from the folder in $AV1BATCH_FFDIR, else from PATH
+FFDIR = os.environ.get("AV1BATCH_FFDIR")
+FFMPEG, FFPROBE = (shutil.which(n, path=FFDIR) or n for n in ("ffmpeg", "ffprobe"))
+VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm"}
+HWDEC_CODECS = {"h264", "hevc", "vp9", "av1", "mpeg2video"}
+TMP_SUFFIX = ".av1tmp.mkv"
+FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe"}
+
+
+def probe(path):
+    r = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def main_video(info):
+    for s in info.get("streams", []):
+        if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic"):
+            return s
+    return None
+
+
+def duration(info, vs):
+    for v in (info.get("format", {}).get("duration"), vs.get("duration") if vs else None):
+        try:
+            if v is not None and float(v) > 0:
+                return float(v)
+        except ValueError:
+            pass
+    return None
+
+
+def fps(vs):
+    try:
+        n, d = vs.get("avg_frame_rate", "0/0").split("/")
+        f = float(n) / float(d)
+        return f if 1 <= f <= 240 else 30.0
+    except (ValueError, ZeroDivisionError):
+        return 30.0
+
+
+def load_state(path):
+    st = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                st[parts[0]] = parts[1]
+    return st
+
+
+def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
+    ratio = f"{out_size / src_size:.3f}" if src_size and out_size else ""
+    with path.open("a", encoding="utf-8") as f:
+        f.write(f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
+
+
+def is_vr(rel, vs):
+    """VR guess: 'vr' in path (ABCVR-123, [VR] ...), 2:1 side-by-side >= 3840 wide, or square >= 2160."""
+    w, h = int(vs.get("width") or 0), int(vs.get("height") or 0)
+    return "vr" in rel.lower() or (w >= 3840 and w == 2 * h) or (w >= 2160 and w == h)
+
+
+# Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
+NAME_KEY = re.compile(r"(?<![a-z])([a-z]{2,})[-_ ]?(\d{2,5})(?!\d)", re.I)
+
+
+def name_key(name):
+    m = NAME_KEY.search(name)
+    return (m.group(1).lower(), int(m.group(2))) if m else None
+
+
+def vr_group(p, root):
+    """VR files group by base name, across folders (part 1 of 2 / part 2 of 2); VR files without one
+    group by folder. A folder of many differently named files is therefore not one group."""
+    if "vr" not in str(p.relative_to(root)).lower():
+        return p
+    code = name_key(p.stem)
+    return ("name", code) if code else (str(p.parent), None)
+
+
+def natural(p):
+    """Name order with numbers compared as numbers: part2 before part10."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.name)]
+
+
+def vr_groups_first(files, root, state):
+    """Keep biggest-first order, but run the files of one VR group back to back
+    (name order, e.g. A, B, C), starting where its biggest file would be.
+    Groups with a part already converted in an earlier run come first, so they get finished."""
+    started = {vr_group(root / rel, root) for rel, s in state.items() if s == "done"}
+    groups = {}
+    for p in files:
+        groups.setdefault(vr_group(p, root), []).append(p)
+    order = [k for k in groups if k in started] + [k for k in groups if k not in started]
+    return [p for k in order for p in sorted(groups[k], key=natural)]
+
+
+def collect_group(root, key, dirs, state, state_path):
+    """Move the video files of one VR group spread over several folders into one folder: a folder whose
+    name has the base name, holding the most of its files (ties: the folder of the first part).
+    A name already taken in the target is left where it is. Emptied folders are removed."""
+    files = sorted((p for d in dirs if d.is_dir() for p in d.iterdir()
+                    if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.endswith(TMP_SUFFIX)
+                    and vr_group(p, root) == key), key=natural)
+    folders = {p.parent for p in files}
+    if len(folders) < 2:
+        return
+    target = max(folders, key=lambda d: (name_key(d.name) == key[1], sum(p.parent == d for p in files),
+                                         d == files[0].parent))
+    moved = 0
+    for p in files:
+        dst = target / p.name
+        if p.parent == target:
+            continue
+        if dst.exists():
+            say(f"    collect: {p.relative_to(root)} left in place, {p.name} already in target folder")
+            continue
+        p.rename(dst)  # same drive: a rename
+        rel, new_rel = str(p.relative_to(root)), str(dst.relative_to(root))
+        if rel in state:  # keep its result, so a moved skip/fail is not tried again
+            state[new_rel] = state[rel]
+            append_state(state_path, new_rel, state[rel], dst.stat().st_size, 0, 0, f"moved from {rel}")
+        moved += 1
+    for d in folders - {target}:
+        try:
+            d.rmdir()  # only succeeds when empty
+        except OSError:
+            pass
+    if moved:
+        say(f"    collect: {moved} file(s) of {key[1][0].upper()}-{key[1][1]:03d} -> {target.relative_to(root)}")
+
+
+# MD5 of a file on a Windows drive that WSL may not have mounted (the archive drive)
+HASH_PS = r"""
+$ErrorActionPreference = 'Stop'
+if (-not [IO.File]::Exists($env:AV1_SRC)) { 'MISSING'; exit }
+(Get-FileHash -LiteralPath $env:AV1_SRC -Algorithm MD5).Hash
+"""
+
+
+def md5_file(p):
+    h = hashlib.md5()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(8 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def win_md5(winpath):
+    enc = base64.b64encode(HASH_PS.encode("utf-16-le")).decode()
+    env = {**os.environ, "AV1_SRC": winpath, "WSLENV": "AV1_SRC"}
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                           env=env, capture_output=True, timeout=3 * 3600)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout.decode(errors="replace").split()
+    return out[-1].lower() if out and len(out[-1]) == 32 else None
+
+
+def find_dups(root, files, state_path, backup, archive, work, delete):
+    """Find video files with the same content and write them to <work>/duplicates.tsv.
+    Two kinds: identical files under root (same size and MD5), and a file not yet converted that is
+    identical to the original of one already converted (original in the backup dir or the archive).
+    Kept copy: the converted one, else one under a top-level VR folder, else the shallower path.
+    With delete, the other copies are deleted and logged. Returns the deleted paths."""
+    cache_path = work / "hash_cache.json"
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+
+    def cached(key, size, mtime, fn):
+        c = cache.get(key)
+        if not c or c[0] != size or c[1] != mtime:
+            h = fn()
+            if h is None:
+                return None
+            c = cache[key] = [size, mtime, h]
+            cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        return c[2]
+
+    def md5(p):
+        st = p.stat()
+        return cached(str(p), st.st_size, int(st.st_mtime), lambda: md5_file(p))
+
+    def orig_md5(d, size):
+        """MD5 of the original of converted file d, from the backup dir or the archive."""
+        orig = backup / d
+        if orig.is_file():
+            return md5(orig)
+        if archive:
+            win = archive + "\\" + d.replace("/", "\\")
+            return cached("win:" + win, size, 0, lambda: win_md5(win))
+        return None
+
+    rel = lambda p: str(p.relative_to(root))
+    keep_first = lambda p: (p.relative_to(root).parts[0].lower() != "vr", len(p.parts), rel(p))
+    rows, groups = [], []  # groups: (kind, md5, [keep, *remove])
+    by_size = collections.defaultdict(list)
+    for p in files:
+        by_size[p.stat().st_size].append(p)
+    for ps in by_size.values():
+        if len(ps) < 2:
+            continue
+        by_md5 = collections.defaultdict(list)
+        for p in ps:
+            by_md5[md5(p)].append(p)
+        for h, g in by_md5.items():
+            if len(g) > 1:
+                groups.append(("same", h, sorted(g, key=keep_first)))
+        if len(by_md5) > 1:  # same name and size but other bytes: maybe a damaged copy, left to a person
+            for name in {p.name for p in ps}:
+                g = sorted((p for p in ps if p.name == name), key=keep_first)
+                for p in g[1:]:
+                    rows.append(("unconfirmed", "", f"{p.stat().st_size / 1e9:.2f}", rel(g[0]), rel(p),
+                                 "same name and size, content differs"))
+
+    # converted sources: state.tsv keeps their size; the output may have been moved by collect
+    done, status = {}, {}
+    for line in state_path.read_text(encoding="utf-8").splitlines() if state_path.exists() else []:
+        f = line.split("\t")
+        if len(f) >= 3:
+            status[f[0]] = f[1]
+            if f[1] == "done":
+                done[f[0]] = int(f[2] or 0)
+    by_name = collections.defaultdict(list)
+    for p in files:
+        by_name[p.name].append(p)
+    for p in files:
+        if status.get(rel(p)) == "done":
+            continue
+        size = p.stat().st_size
+        for d, dsize in done.items():
+            if d == rel(p) or Path(d).name != p.name or dsize != size:
+                continue
+            out = root / Path(d).with_suffix(".mkv")
+            outs = [out] if out.is_file() else by_name.get(out.name, [])
+            h = orig_md5(d, size)
+            if h and len(outs) == 1 and h == md5(p):
+                groups.append(("converted", h, [outs[0], p]))
+            else:
+                why = "original not found" if not h else "content differs" if h != md5(p) else "output not found"
+                rows.append(("unconfirmed", h or "", f"{size / 1e9:.2f}", d, rel(p), why))
+
+    # converted twice: outputs differ in their MKV header, so compare the originals
+    twins = collections.defaultdict(list)
+    for d, dsize in done.items():
+        twins[(Path(d).name, dsize)].append(d)
+    grouped = {p for _, _, g in groups for p in g}
+    for (name, dsize), ds in twins.items():
+        if len(ds) < 2:
+            continue
+        by_md5 = collections.defaultdict(list)
+        for d in ds:
+            out = root / Path(d).with_suffix(".mkv")
+            h = orig_md5(d, dsize)
+            if h and out.is_file():
+                by_md5[h].append(out)
+        for h, g in by_md5.items():
+            if len(g) > 1 and not grouped & set(g):
+                groups.append(("converted", h, sorted(g, key=keep_first)))
+
+    confirmed = {rel(p) for _, _, g in groups for p in g}
+    rows = [r for r in rows if r[4] not in confirmed]
+
+    deleted, dup_bytes = [], 0
+    for kind, h, g in groups:
+        keep = g[0]
+        for p in g[1:]:
+            result = "kept (report only)"
+            size = p.stat().st_size
+            dup_bytes += size
+            if delete and keep.is_file() and p.is_file():
+                p.unlink()
+                deleted.append(p)
+                append_state(state_path, rel(p), "dup_deleted", size, 0, 0, f"same as {rel(keep)}")
+                for d in p.parents:  # drop emptied folders, up to root
+                    if d == root or any(d.iterdir()):
+                        break
+                    d.rmdir()
+                result = "deleted"
+                say(f"    dup: deleted {rel(p)} (same as {rel(keep)})")
+            rows.append((kind, h, f"{size / 1e9:.2f}", rel(keep), rel(p), result))
+    with (work / "duplicates.tsv").open("w", encoding="utf-8") as f:
+        f.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} kind\tmd5\tsize_gb\tkeep\tduplicate\tresult\n")
+        for r in rows:
+            f.write("\t".join(r) + "\n")
+    n = sum(len(g) - 1 for _, _, g in groups)
+    say(f"duplicates: {n} file(s), {dup_bytes / 1e9:.1f} GB" + (f", {len(deleted)} deleted" if delete else "")
+        + (f", {sum(r[0] == 'unconfirmed' for r in rows)} unconfirmed" if any(r[0] == "unconfirmed" for r in rows) else "")
+        + f" -> {work / 'duplicates.tsv'}")
+    return deleted
+
+
+def nv_preset(args, vs):
+    """4K and above (long side >= 2560) use the faster preset; FHD and below the other."""
+    long_side = max(int(vs.get("width") or 0), int(vs.get("height") or 0))
+    return args.nv_preset_4k if long_side >= 2560 else args.nv_preset
+
+
+def build_cmd(args, src, tmp, info, vs, sample_at=None):
+    """Full conversion command, or with sample_at: 20 s video-only sample to stdout."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
+    cmd += ["-stats", "-stats_period", "5"] if sample_at is None else ["-ss", f"{sample_at:.1f}", "-t", "20"]
+    if args.encoder == "nvenc" and vs.get("codec_name") in HWDEC_CODECS and not args.no_hwdec:
+        cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    if src.suffix.lower() in {".avi", ".wmv", ".flv"}:
+        cmd += ["-fflags", "+genpts"]
+    cmd += ["-i", str(src), "-map", f"0:{vs['index']}"]
+    if sample_at is None:
+        cmd += ["-map", "0:a?", "-map", "0:s?", "-map_metadata", "0", "-map_chapters", "0"]
+    gop = str(round(fps(vs) * 5))  # keyframe every ~5 s for seeking
+    if args.encoder == "nvenc":
+        cmd += ["-c:v", "av1_nvenc", "-preset", nv_preset(args, vs), "-tune", "hq", "-rc", "vbr", "-cq", str(args.cq),
+                "-b:v", "0", "-multipass", "disabled", "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1",
+                "-g", gop]
+    else:
+        cmd += ["-c:v", "libsvtav1", "-preset", str(args.preset), "-crf", str(args.crf), "-g", gop]
+    if sample_at is not None:
+        return cmd + ["-an", "-sn", "-f", "matroska", "-"]
+    cmd += ["-c:a", "copy", "-c:s", "copy"]
+    subs = [s for s in info["streams"] if s.get("codec_type") == "subtitle"]
+    for i, s in enumerate(subs):
+        if s.get("codec_name") == "mov_text":  # MKV cannot hold mov_text
+            cmd += [f"-c:s:{i}", "srt"]
+    cmd += ["-max_muxing_queue_size", "4096", str(tmp)]
+    return cmd
+
+
+def estimate_ratio(args, src, info, vs, dur):
+    """Encode 3 x 20 s video-only samples; predict output/original size ratio."""
+    if not dur or dur < 300:
+        return None
+    try:
+        total_br = float(info["format"]["bit_rate"])
+    except (KeyError, ValueError):
+        return None
+    audio_br = sum(float(s.get("bit_rate", 0) or 0) for s in info["streams"] if s.get("codec_type") == "audio")
+    enc_bytes = 0
+    for pos in (0.25, 0.5, 0.75):
+        cmd = build_cmd(args, src, "-", info, vs, sample_at=dur * pos)
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return None
+        enc_bytes += len(r.stdout)
+    return (enc_bytes * 8 / 60 + audio_br) / total_br
+
+
+def packet_count(path, vindex):
+    r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", str(vindex), "-count_packets",
+                        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    try:
+        return int(r.stdout.strip().split(",")[0])
+    except ValueError:
+        return None
+
+
+def decode_errors(path, dur, hwdec):
+    """Decode 10 s at start, middle and end (video + audio); return first error text or None."""
+    for pos in (0.0, dur * 0.5, max(0.0, dur - 12)):
+        r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", *(["-hwaccel", "cuda"] if hwdec else []),
+                            "-ss", f"{pos:.1f}", "-t", "10", "-i", str(path), "-map", "0:v:0", "-map", "0:a?",
+                            "-f", "null", "-"], capture_output=True, text=True)
+        # "[null @" lines are timestamp notes from the discard muxer, not decode errors
+        errs = [l for l in r.stderr.splitlines() if l.strip() and not l.startswith("[null @")]
+        if r.returncode != 0 or errs:
+            return f"decode at {pos:.0f}s: rc={r.returncode} {' | '.join(errs)[:200]}"
+    return None
+
+
+def run_ffmpeg(cmd, logfile):
+    """Run ffmpeg, mirror its stats line on the terminal, keep stderr in logfile."""
+    with open(logfile, "wb") as log:
+        log.write((" ".join(cmd) + "\n\n").encode())
+        p = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+        buf = b""
+        try:
+            while True:
+                ch = p.stderr.read(1)
+                if not ch:
+                    break
+                log.write(ch)
+                if ch in b"\r\n":
+                    line = buf.decode(errors="replace").strip()
+                    if line.startswith("frame=") or "time=" in line:
+                        print("\r    " + line[:110].ljust(110), end="", flush=True)
+                    buf = b""
+                else:
+                    buf += ch
+        except KeyboardInterrupt:
+            p.send_signal(signal.SIGINT)
+            p.wait()
+            raise
+        print()
+        return p.wait()
+
+
+def tail(path, n=5):
+    try:
+        lines = Path(path).read_text(errors="replace").replace("\r", "\n").splitlines()
+        return " | ".join(l for l in lines if l.strip() and not l.startswith("frame="))[-300:]
+    except OSError:
+        return ""
+
+
+RUN_LOG = None
+SAY_LOCK = threading.Lock()
+
+
+def say(msg=""):
+    """Print to terminal and append a timestamped copy to <root>/.av1batch/av1batch.log."""
+    with SAY_LOCK:
+        print(msg, flush=True)
+        if RUN_LOG:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            with RUN_LOG.open("a", encoding="utf-8") as f:
+                for line in str(msg).strip("\n").splitlines() or [""]:
+                    f.write(f"{ts} {line}\n")
+
+
+def win_path(p):
+    """'/mnt/d/a/b' -> 'D:\\a\\b'; a Windows path is returned as is."""
+    s = str(p)
+    if s.startswith("/mnt/") and len(s) > 6 and s[6:7] in ("/", ""):
+        return s[5].upper() + ":\\" + s[7:].replace("/", "\\")
+    return s.rstrip("\\/")
+
+
+# Runs in Windows: the archive drive need not be mounted in WSL, and the copy goes at native speed.
+# Copies to <dst>.av1part, checks size and mtime, then renames. Prints one status word.
+ARCHIVE_PS = r"""
+$ErrorActionPreference = 'Stop'
+$src = [IO.FileInfo]::new($env:AV1_SRC); $dst = $env:AV1_DST; $part = $dst + '.av1part'
+function Same($p) { $d = [IO.FileInfo]::new($p); $d.Exists -and $d.Length -eq $src.Length -and
+    [math]::Abs(($d.LastWriteTimeUtc - $src.LastWriteTimeUtc).TotalSeconds) -le 2 }
+if ([IO.File]::Exists($dst)) { if (Same $dst) { 'SAME' } else { 'CONFLICT' }; exit }
+$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($dst))
+if ($drive.AvailableFreeSpace -lt $src.Length + 20GB) { 'NOSPACE'; exit }
+[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
+[IO.File]::Copy($src.FullName, $part, $true)
+if (-not (Same $part)) { 'BADCOPY'; exit }
+[IO.File]::Move($part, $dst)
+'OK'
+"""
+
+
+def archive_backups(backup, archive):
+    """Move every file under the backup dir to the same relative path under archive (a Windows path).
+    The backup copy is deleted only after the archived copy is in place with matching size and mtime."""
+    files = sorted(p for p in backup.rglob("*") if p.is_file()) if backup.is_dir() else []
+    enc = base64.b64encode(ARCHIVE_PS.encode("utf-16-le")).decode()
+    for p in files:
+        rel = str(p.relative_to(backup))
+        dst = archive + "\\" + rel.replace("/", "\\")
+        env = {**os.environ, "AV1_SRC": win_path(p), "AV1_DST": dst, "WSLENV": "AV1_SRC:AV1_DST"}
+        try:
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                               env=env, capture_output=True, timeout=6 * 3600)
+            out = r.stdout.decode(errors="replace").split()
+            word, err = (out[-1] if out else ""), r.stderr.decode(errors="replace").strip()[-200:]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            word, err = "ERROR", str(e)
+        if word in ("OK", "SAME"):
+            try:
+                p.unlink(missing_ok=True)  # may already be gone if it was moved by hand meanwhile
+                for d in p.parents:  # drop emptied folders, up to the backup root
+                    if d == backup or any(d.iterdir()):
+                        break
+                    d.rmdir()
+            except OSError:
+                pass
+            say(f"    archive: {rel} -> {archive}" + (" (already there)" if word == "SAME" else ""))
+        else:
+            why = {"CONFLICT": "a different file with this name is already there",
+                   "NOSPACE": "not enough free space", "BADCOPY": "copy size/mtime mismatch"}.get(word, err)
+            say(f"    archive: kept on backup disk, {rel}: {why}")
+
+
+class Archiver:
+    """Runs archive_backups in the background, one pass at a time."""
+
+    def __init__(self, backup, archive):
+        self.backup, self.archive, self.thread = backup, archive, None
+
+    def start(self):
+        if not self.archive:
+            return
+        self.wait()
+        self.thread = threading.Thread(target=archive_backups, args=(self.backup, self.archive), daemon=True)
+        self.thread.start()
+
+    def wait(self):
+        if self.thread:
+            self.thread.join()
+            self.thread = None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("root", type=Path)
+    ap.add_argument("--encoder", choices=["nvenc", "svt"], default="nvenc")
+    ap.add_argument("--cq", type=int, default=38, help="av1_nvenc quality (lower=better/bigger, default 38)")
+    ap.add_argument("--nv-preset-4k", choices=[f"p{i}" for i in range(1, 8)], default="p1",
+                    help="av1_nvenc preset for sources with long side >= 2560 (default p1, p1=fastest)")
+    ap.add_argument("--nv-preset", choices=[f"p{i}" for i in range(1, 8)], default="p2",
+                    help="av1_nvenc preset for smaller sources, FHD and below (default p2)")
+    ap.add_argument("--crf", type=int, default=30, help="libsvtav1 quality (default 30)")
+    ap.add_argument("--preset", type=int, default=6, help="libsvtav1 preset (default 6; 8 is ~2x faster)")
+    ap.add_argument("--max-ratio", type=float, default=0.85,
+                    help="keep original if output/original size is above this (default 0.85)")
+    ap.add_argument("--backup-dir", type=Path, help="where originals go (default: <root>_orig)")
+    ap.add_argument("--delete-original", action="store_true", help="delete originals instead of moving them")
+    ap.add_argument("--delete-vr-original", action="store_true",
+                    help="with --delete-original, delete VR originals too (default: VR originals are moved to backup)")
+    ap.add_argument("--archive-dir", metavar="WINPATH",
+                    help="move backed-up originals on to this Windows folder (e.g. 'E:\\Videos_orig'), "
+                         "in the background while the next file encodes")
+    ap.add_argument("--min-free-gb", type=float, default=30, help="stop when free space would drop below this")
+    ap.add_argument("--limit", type=int, default=0, help="stop after converting N files (skips don't count)")
+    ap.add_argument("--retry-failed", action="store_true")
+    ap.add_argument("--no-hwdec", action="store_true", help="decode on CPU even with nvenc")
+    ap.add_argument("--skip-codec", action="append", metavar="CODEC",
+                    help="leave sources in this codec untouched (default: hevc; 'none' converts all; "
+                         "repeatable or comma-separated)")
+    ap.add_argument("--no-estimate", action="store_true", help="skip the 3x20s sample size estimate")
+    ap.add_argument("--dry-run", action="store_true", help="list what would be converted, change nothing")
+    ap.add_argument("--find-dups", action="store_true",
+                    help="only write the duplicate report (<root>/.av1batch/duplicates.tsv), change nothing")
+    ap.add_argument("--delete-dups", action="store_true",
+                    help="at run start, delete duplicate copies (one copy is kept) and log them")
+    args = ap.parse_args()
+    encoder = "av1_nvenc" if args.encoder == "nvenc" else "libsvtav1"
+    try:
+        encoders = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    except OSError:
+        encoders = ""
+    if f" {encoder} " not in encoders:  # else every file would be recorded as failed
+        sys.exit(f"{FFMPEG} has no {encoder} encoder; point AV1BATCH_FFDIR at a build that has it.")
+    if args.archive_dir and not shutil.which("powershell.exe"):
+        sys.exit("--archive-dir needs Windows PowerShell (Windows or WSL); use --backup-dir on other systems.")
+    for stream in (sys.stdout, sys.stderr):  # file names in any language, even on a cp949/cp1252 console
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
+    skip_codecs = {c.strip().lower() for v in (args.skip_codec or ["hevc"]) for c in v.split(",") if c.strip()}
+    skip_codecs.discard("none")
+    root = args.root.resolve()
+    backup = (args.backup_dir or root.with_name(root.name + "_orig")).resolve()
+    work = root / ".av1batch"
+    (work / "logs").mkdir(parents=True, exist_ok=True)
+    state_path = work / "state.tsv"
+    state = load_state(state_path)
+    global RUN_LOG
+    report_only = args.dry_run or args.find_dups
+    if not report_only:
+        # one real run per root: a second one would delete the first one's temp output as a leftover
+        # (the lock lives on the WSL disk, since flock on /mnt/<drive> is not reliable)
+        name = f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock"
+        lock = open(os.path.join(tempfile.gettempdir(), name), "w")
+        try:
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            sys.exit(f"Another av1batch run is already working on {root}.")
+        RUN_LOG = work / "av1batch.log"
+        say(f"=== run start: {' '.join(sys.argv[1:])}")
+        say(f"    encoder={args.encoder} " + (f"cq={args.cq} preset 4k={args.nv_preset_4k} fhd-and-below={args.nv_preset}" if args.encoder == "nvenc" else f"crf={args.crf} preset={args.preset}")
+            + f" max_ratio={args.max_ratio} skip_codec={','.join(sorted(skip_codecs)) or '-'}")
+
+    if not report_only:  # a dry run must not touch the temp output of a run in progress
+        for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run
+            t.unlink(missing_ok=True)
+
+    files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
+             and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
+             and work not in p.parents and p.stat().st_size > 1_000_000]
+    files.sort(key=lambda p: p.stat().st_size, reverse=True)  # biggest savings first
+    if args.find_dups or args.delete_dups:
+        archive = win_path(args.archive_dir) if args.archive_dir else None
+        gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only)
+        if args.find_dups:
+            return
+        files = [p for p in files if p not in gone]
+
+    todo = []
+    for p in files:
+        rel = str(p.relative_to(root))
+        s = state.get(rel)
+        if s in FINAL_STATES or (s == "fail" and not args.retry_failed):
+            continue
+        todo.append(p)
+    todo = vr_groups_first(todo, root, state)
+    total_gb = sum(p.stat().st_size for p in todo) / 1e9
+    if args.dry_run and args.limit:
+        todo = todo[:args.limit]
+    archive = win_path(args.archive_dir) if args.archive_dir else None
+    say(f"{len(todo)} files to process ({total_gb:.0f} GB), encoder={args.encoder}, "
+          f"originals -> {'DELETE' if args.delete_original else backup}"
+          + (f" -> {archive}" if archive else ""))
+    if args.dry_run:
+        for p in todo:
+            say(f"  {p.stat().st_size / 1e9:7.2f} GB  {p.relative_to(root)}")
+        return
+
+    archiver = Archiver(backup, archive)
+    archiver.start()  # backups left from earlier runs
+
+    # VR groups over several folders are gathered into one once their last file has been handled
+    name_dirs = collections.defaultdict(set)
+    for p in files:
+        k = vr_group(p, root)
+        if isinstance(k, tuple) and k[0] == "name":
+            name_dirs[k].add(p.parent)
+    left = collections.Counter(vr_group(p, root) for p in todo)
+
+    def settle(p):
+        k = vr_group(p, root)
+        left[k] -= 1
+        if left[k] == 0 and k in name_dirs:
+            collect_group(root, k, name_dirs[k], state, state_path)
+
+    for k, dirs in name_dirs.items():  # groups finished in earlier runs
+        if left[k] == 0 and len(dirs) > 1:
+            collect_group(root, k, dirs, state, state_path)
+
+    saved = converted = 0
+    prev = None
+    for i, src in enumerate(todo, 1):
+        if prev is not None:  # the file before has been handled, whatever its outcome
+            settle(prev)
+            prev = None
+        if args.limit and converted >= args.limit:
+            break
+        if (work / "STOP").exists():
+            (work / "STOP").unlink()
+            say(f"\nStopping: {work / 'STOP'} found.")
+            break
+        prev = src
+        rel = str(src.relative_to(root))
+        size = src.stat().st_size
+        say(f"[{i}/{len(todo)}] {rel} ({size / 1e9:.2f} GB)")
+        info = probe(src)
+        vs = main_video(info) if info else None
+        if not vs:
+            say("    skip: cannot read video stream")
+            append_state(state_path, rel, "skip_noprobe", size)
+            continue
+        if vs.get("codec_name") == "av1":
+            say("    skip: already AV1")
+            append_state(state_path, rel, "skip_av1", size)
+            continue
+        if vs.get("codec_name") in skip_codecs:
+            say(f"    skip: codec {vs.get('codec_name')} excluded by --skip-codec")
+            continue
+        final = src.with_suffix(".mkv")
+        if final != src and final.exists():
+            say(f"    skip: {final.name} already exists")
+            append_state(state_path, rel, "skip_conflict", size)
+            continue
+        free = shutil.disk_usage(src.parent).free
+        if free - size < args.min_free_gb * 1e9:
+            say(f"\nStopping: only {free / 1e9:.0f} GB free on target disk "
+                  f"(need {size / 1e9:.1f} GB + {args.min_free_gb:.0f} GB margin). "
+                  f"Clear {backup} or use --delete-original, then re-run.")
+            break
+
+        if not args.no_estimate:
+            est = estimate_ratio(args, src, info, vs, duration(info, vs))
+            if est is not None and est > args.max_ratio + 0.05:
+                say(f"    keep original: sample estimate {est:.0%} of original")
+                append_state(state_path, rel, "skip_ratio", size, 0, 0, f"estimate {est:.3f}")
+                continue
+            if est is not None:
+                say(f"    sample estimate {est:.0%}")
+
+        if args.encoder == "nvenc":
+            say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, preset {nv_preset(args, vs)}")
+
+        tmp = src.with_name(src.stem + TMP_SUFFIX)
+        # file names are capped at 255 bytes; Korean takes 3 bytes per char in UTF-8
+        log_name = rel.replace("/", "__")[-150:].encode()[-251:].decode(errors="ignore")
+        log = work / "logs" / (log_name + ".log")
+        t0 = time.time()
+        try:
+            rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs), log)
+            used_hwdec = "-hwaccel" in build_cmd(args, src, tmp, info, vs)
+            if rc != 0 and used_hwdec:
+                say(f"    ffmpeg rc={rc} with GPU decode, retrying with CPU decode")
+                cpu_args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
+                rc = run_ffmpeg(build_cmd(cpu_args, src, tmp, info, vs), log.with_suffix(".cpu.log"))
+        except KeyboardInterrupt:
+            tmp.unlink(missing_ok=True)
+            say("\nInterrupted. Partial output removed; re-run to resume.")
+            sys.exit(130)
+        secs = time.time() - t0
+
+        if rc != 0 or not tmp.exists():
+            tmp.unlink(missing_ok=True)
+            say(f"    FAIL (ffmpeg rc={rc}), see {log}")
+            append_state(state_path, rel, "fail", size, 0, secs, f"rc={rc} {tail(log)}")
+            continue
+
+        out_size = tmp.stat().st_size
+        oinfo = probe(tmp)
+        ovs = main_video(oinfo) if oinfo else None
+        d_src, d_out = duration(info, vs), duration(oinfo, ovs) if ovs else None
+        n_of = lambda inf, t: sum(1 for s in inf["streams"] if s.get("codec_type") == t)
+        problem = None
+        if not ovs or ovs.get("codec_name") != "av1":
+            problem = "output has no AV1 video"
+        elif d_src and (not d_out or abs(d_out - d_src) > max(1.0, d_src * 0.005)):
+            problem = f"duration mismatch src={d_src:.1f}s out={d_out or 0:.1f}s"
+        elif n_of(oinfo, "audio") != n_of(info, "audio"):
+            problem = "audio stream count differs"
+        elif n_of(oinfo, "subtitle") != n_of(info, "subtitle"):
+            problem = "subtitle stream count differs"
+        else:
+            src_frames = int(vs["nb_frames"]) if str(vs.get("nb_frames", "")).isdigit() else None
+            out_frames = packet_count(tmp, ovs["index"]) if src_frames else None
+            if src_frames and (not out_frames or abs(out_frames - src_frames) > max(2, src_frames * 0.01)):
+                problem = f"frame count mismatch src={src_frames} out={out_frames}"
+            else:
+                problem = decode_errors(tmp, d_out or d_src or 0, args.encoder == "nvenc" and not args.no_hwdec)
+        if problem:
+            tmp.unlink(missing_ok=True)
+            say(f"    FAIL verify: {problem}")
+            append_state(state_path, rel, "fail", size, out_size, secs, problem)
+            continue
+
+        ratio = out_size / size
+        if ratio > args.max_ratio:
+            tmp.unlink(missing_ok=True)
+            say(f"    keep original: output would be {ratio:.0%} of original")
+            append_state(state_path, rel, "skip_ratio", size, out_size, secs)
+            continue
+
+        st = src.stat()
+        os.utime(tmp, (st.st_atime, st.st_mtime))
+        vr = is_vr(rel, vs)
+        delete = args.delete_original and (args.delete_vr_original or not vr)
+        if delete:
+            # commit the output first, so a crash here never loses both files
+            os.replace(tmp, final)
+            if final != src:
+                src.unlink()
+        else:
+            dst = backup / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            tmp.rename(final)
+            archiver.start()  # moves this backup on while the next file encodes
+        say(f"    output: {final}")
+        say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
+        saved += (size - out_size) if delete or not args.delete_original else -out_size  # kept VR: output is extra space
+        converted += 1
+        speed = (d_src or 0) / secs if secs else 0
+        say(f"    done: {size / 1e9:.2f} -> {out_size / 1e9:.2f} GB ({ratio:.0%}), "
+              f"{secs / 60:.1f} min ({speed:.2f}x realtime), saved so far {saved / 1e9:.1f} GB")
+        append_state(state_path, rel, "done", size, out_size, secs)
+
+    if prev is not None:
+        settle(prev)
+    if archiver.thread:
+        say(f"Waiting for the move to {archive} to finish...")
+        archiver.wait()
+    say(f"\nFinished. Saved {saved / 1e9:.1f} GB this run. State: {state_path}")
+
+
+if __name__ == "__main__":
+    main()
