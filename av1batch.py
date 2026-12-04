@@ -23,6 +23,8 @@ TMP_SUFFIX = ".av1tmp.mkv"
 # an ffmpeg whose frame count stops moving this long (a hung read or GPU driver) is killed;
 # the sample-encode, test-decode and frame-count runs get it as a plain timeout
 STALL_SECS = 600
+# transfer/primaries of HDR and wide-gamut video; losing them makes the picture look flat
+HDR_TAGS = {"smpte2084", "arib-std-b67", "bt2020"}
 FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe"}
 
 
@@ -141,7 +143,7 @@ def collect_group(root, key, dirs, state, state_path):
             say(f"    collect: {p.relative_to(root)} left in place, {p.name} already in target folder")
             continue
         p.rename(dst)  # same drive: a rename
-        rel, new_rel = str(p.relative_to(root)), str(dst.relative_to(root))
+        rel, new_rel = p.relative_to(root).as_posix(), dst.relative_to(root).as_posix()
         if rel in state:  # keep its result, so a moved skip/fail is not tried again
             state[new_rel] = state[rel]
             append_state(state_path, new_rel, state[rel], dst.stat().st_size, 0, 0, f"moved from {rel}")
@@ -219,7 +221,7 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             return cached("win:" + win, size, 0, lambda: win_md5(win))
         return None
 
-    rel = lambda p: str(p.relative_to(root))
+    rel = lambda p: p.relative_to(root).as_posix()
     keep_first = lambda p: (p.relative_to(root).parts[0].lower() != "vr", len(p.parts), rel(p))
     rows, groups = [], []  # groups: (kind, md5, [keep, *remove])
     by_size = collections.defaultdict(list)
@@ -324,7 +326,30 @@ def nv_preset(args, vs):
     return args.nv_preset_4k if long_side >= 2560 else args.nv_preset
 
 
-def build_cmd(args, src, tmp, info, vs, sample_at=None):
+def extract_covers(src, info, work):
+    """Cover pictures (attached_pic streams) as files in work, for -attach: MKV keeps a cover only
+    as an attachment, and cannot hold BMP. JPEG/PNG are copied, other formats become PNG.
+    Returns [(path, mimetype, filename)]; a cover that fails to extract is left out, and the
+    attachment count check then fails the file."""
+    covers = []
+    for s in info["streams"]:
+        if not (s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic")):
+            continue
+        ext, codec = {"mjpeg": (".jpg", "copy"), "png": (".png", "copy")}.get(s.get("codec_name"), (".png", "png"))
+        path = work / f"cover{len(covers)}{ext}"
+        try:
+            r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", str(src),
+                                "-map", f"0:{s['index']}", "-c", codec, "-frames:v", "1", "-update", "1", str(path)],
+                               capture_output=True, timeout=STALL_SECS)
+        except subprocess.TimeoutExpired:
+            continue
+        if r.returncode == 0 and path.exists():
+            name = s.get("tags", {}).get("filename") or f"cover{len(covers) or ''}{ext}"
+            covers.append((path, "image/jpeg" if ext == ".jpg" else "image/png", name))
+    return covers
+
+
+def build_cmd(args, src, tmp, info, vs, sample_at=None, covers=()):
     """Full conversion command, or with sample_at: 20 s video-only sample to stdout."""
     cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
     cmd += ["-stats", "-stats_period", "5"] if sample_at is None else ["-ss", f"{sample_at:.1f}", "-t", "20"]
@@ -334,7 +359,7 @@ def build_cmd(args, src, tmp, info, vs, sample_at=None):
         cmd += ["-fflags", "+genpts"]
     cmd += ["-i", str(src), "-map", f"0:{vs['index']}"]
     if sample_at is None:
-        cmd += ["-map", "0:a?", "-map", "0:s?", "-map_metadata", "0", "-map_chapters", "0"]
+        cmd += ["-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-map_metadata", "0", "-map_chapters", "0"]
     gop = str(round(fps(vs) * 5))  # keyframe every ~5 s for seeking
     if args.encoder == "nvenc":
         cmd += ["-c:v", "av1_nvenc", "-preset", nv_preset(args, vs), "-tune", "hq", "-rc", "vbr", "-cq", str(args.cq),
@@ -352,6 +377,10 @@ def build_cmd(args, src, tmp, info, vs, sample_at=None):
     for i, s in enumerate(subs):
         if s.get("codec_name") == "mov_text":  # MKV cannot hold mov_text
             cmd += [f"-c:s:{i}", "srt"]
+    n_att = sum(1 for s in info["streams"] if s.get("codec_type") == "attachment")
+    for i, (path, mime, name) in enumerate(covers):  # after the source's own attachments
+        cmd += ["-attach", str(path), f"-metadata:s:t:{n_att + i}", f"mimetype={mime}",
+                f"-metadata:s:t:{n_att + i}", f"filename={name}"]
     cmd += ["-max_muxing_queue_size", "4096", str(tmp)]
     return cmd
 
@@ -510,7 +539,7 @@ def archive_backups(backup, archive):
     files = sorted(p for p in backup.rglob("*") if p.is_file()) if backup.is_dir() else []
     enc = base64.b64encode(ARCHIVE_PS.encode("utf-16-le")).decode()
     for p in files:
-        rel = str(p.relative_to(backup))
+        rel = p.relative_to(backup).as_posix()
         dst = archive + "\\" + rel.replace("/", "\\")
         env = {**os.environ, "AV1_SRC": win_path(p), "AV1_DST": dst, "WSLENV": "AV1_SRC:AV1_DST"}
         try:
@@ -648,7 +677,7 @@ def main():
 
     todo = []
     for p in files:
-        rel = str(p.relative_to(root))
+        rel = p.relative_to(root).as_posix()
         s = state.get(rel)
         if s in FINAL_STATES or (s == "fail" and not args.retry_failed):
             continue
@@ -700,7 +729,7 @@ def main():
             say(f"\nStopping: {work / 'STOP'} found.")
             break
         prev = src
-        rel = str(src.relative_to(root))
+        rel = src.relative_to(root).as_posix()  # "/" on every OS: state.tsv keys
         size = src.stat().st_size
         say(f"[{i}/{len(todo)}] {rel} ({size / 1e9:.2f} GB)")
         info = probe(src)
@@ -745,18 +774,21 @@ def main():
         log_name = rel.replace("/", "__")[-150:].encode()[-251:].decode(errors="ignore")
         log = work / "logs" / (log_name + ".log")
         t0 = time.time()
+        covers = extract_covers(src, info, work)
         try:
-            rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs), log)
+            rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
             used_hwdec = "-hwaccel" in build_cmd(args, src, tmp, info, vs)
             if rc != 0 and used_hwdec:
                 say(f"    ffmpeg rc={rc} with GPU decode, retrying with CPU decode")
                 cpu_args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
-                rc = run_ffmpeg(build_cmd(cpu_args, src, tmp, info, vs), log.with_suffix(".cpu.log"))
+                rc = run_ffmpeg(build_cmd(cpu_args, src, tmp, info, vs, covers=covers), log.with_suffix(".cpu.log"))
         except KeyboardInterrupt:
             tmp.unlink(missing_ok=True)
             say("\nInterrupted. Partial output removed; re-run to resume.")
             sys.exit(130)
         secs = time.time() - t0
+        for path, _, _ in covers:
+            path.unlink(missing_ok=True)
 
         if rc != 0 or not tmp.exists():
             tmp.unlink(missing_ok=True)
@@ -769,6 +801,8 @@ def main():
         ovs = main_video(oinfo) if oinfo else None
         d_src, d_out = duration(info, vs), duration(oinfo, ovs) if ovs else None
         n_of = lambda inf, t: sum(1 for s in inf["streams"] if s.get("codec_type") == t)
+        n_pics = lambda inf: sum(1 for s in inf["streams"] if s.get("disposition", {}).get("attached_pic"))
+        deep = lambda s: any(b in s.get("pix_fmt", "") for b in ("10", "12"))  # more than 8 bits
         problem = None
         if not ovs or ovs.get("codec_name") != "av1":
             problem = "output has no AV1 video"
@@ -778,6 +812,13 @@ def main():
             problem = "audio stream count differs"
         elif n_of(oinfo, "subtitle") != n_of(info, "subtitle"):
             problem = "subtitle stream count differs"
+        elif n_of(oinfo, "attachment") + n_pics(oinfo) != n_of(info, "attachment") + n_pics(info):
+            problem = "attachment/cover count differs"
+        elif deep(vs) and not deep(ovs):
+            problem = f"bit depth lost: {vs.get('pix_fmt')} -> {ovs.get('pix_fmt')}"
+        elif any(vs.get(k) in HDR_TAGS and ovs.get(k) != vs.get(k) for k in ("color_transfer", "color_primaries")):
+            problem = (f"HDR colour tags lost: {vs.get('color_transfer')}/{vs.get('color_primaries')}"
+                       f" -> {ovs.get('color_transfer')}/{ovs.get('color_primaries')}")
         else:
             src_frames = int(vs["nb_frames"]) if str(vs.get("nb_frames", "")).isdigit() else None
             out_frames = packet_count(tmp, ovs["index"]) if src_frames else None
