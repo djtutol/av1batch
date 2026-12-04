@@ -220,6 +220,37 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 설치가 됐는지는 Claude Code 에서 `/skills`(또는 `/av1batch` 입력 시 자동완성), Codex CLI 에서 `/skills` 로 확인합니다. 설치하거나 링크한 뒤에는 CLI 를 다시 시작해야 목록에 나타날 수 있습니다.
 
+### 진행 패널 (Claude Code)
+
+`claude-plugin/av1-progress` 는 Claude Code 화면 옆에 변환 진행 상황을 띄우는 플러그인입니다. 현재 파일·진행률·속도·현재 파일 완료 예정 시각, 완료 개수와 확보한 용량, 전체 남은 시간을 5초마다 갱신합니다.
+
+설정은 Claude Code 사용자 설정 파일(Windows `%USERPROFILE%\.claude\settings.json`, 그 밖 `~/.claude/settings.json`)에 두 항목을 넣습니다. 이미 있는 `env` 나 `pluginConfigs` 가 있으면 그 안에 항목만 추가합니다.
+
+```jsonc
+{
+  "env": {
+    // 저장소의 플러그인 폴더 (Windows 예: "C:\\Users\\me\\tools\\av1batch\\claude-plugin\\av1-progress")
+    "CLAUDE_CODE_PLUGIN_DIRS": "/home/me/tools/av1batch/claude-plugin/av1-progress"
+  },
+  "pluginConfigs": {
+    // av1batch 에 준 변환 폴더를, 이 Claude Code 가 보는 경로로 (Windows "D:\\Videos", WSL "/mnt/d/Videos")
+    "av1-progress": { "options": { "root": "/mnt/d/Videos" } }
+  }
+}
+```
+
+한 번만 써 보려면 `claude --plugin-dir <플러그인 폴더>` 로 실행하고, 폴더는 `/config` 에서 정해도 됩니다. Claude Code 를 다시 시작한 뒤:
+
+| 입력 | 동작 |
+|---|---|
+| `/av1` | 패널 열기 (이때부터 상태를 읽기 시작. 입력하지 않은 세션은 아무것도 하지 않음) |
+| `/av1 stop` · `/av1 cancel` | 현재 파일 후 멈춤 예약 · 취소 (`STOP` 파일) |
+| `/av1 name` 또는 패널에서 `n` | 파일명 보기/숨기기 |
+
+- 상태는 Python 으로 읽습니다(Windows 는 `python`, 그 밖은 `python3`). 현재 파일 진행률에 ffprobe 를 쓰며, av1batch 와 같이 `AV1BATCH_FFDIR` → PATH 순으로 찾습니다.
+- WSL 패널은 Windows 에서 실행한 변환도 `(Windows 실행)` 으로 보여 줍니다. Windows 패널에서 WSL 쪽 실행은 프로세스가 보이지 않아, 로그가 최근 10분 안에 바뀌고 있으면 `(다른 환경에서 실행 중)` 으로 표시합니다. macOS 도 이 로그 기준으로 판단합니다.
+- 진행률은 av1batch 가 파일별 로그에 쓴 ffmpeg 진행 줄을 읽기 때문에 몇 분 늦게 따라올 수 있습니다.
+
 ## 동작 상세
 
 ### 파일별 처리 순서

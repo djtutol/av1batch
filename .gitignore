@@ -4,3 +4,7 @@
 !/av1batch.py
 !/README.md
 !/skills/
+!/claude-plugin/
+# written by Claude Code when it loads the plugin
+/claude-plugin/*/.claude-plugin/types/
+__pycache__/
