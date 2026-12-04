@@ -462,6 +462,7 @@ def run_ffmpeg(cmd, logfile):
                     break
                 log.write(ch)
                 if ch in b"\r\n":
+                    log.flush()  # the progress pane reads this log while ffmpeg runs
                     line = buf.decode(errors="replace").strip()
                     m = re.match(r"frame=\s*(\d+)", line)
                     if m and m.group(1) != progress["frame"]:

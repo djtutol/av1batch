@@ -261,9 +261,21 @@ def main():
 
     where = running()
     if not where and run and not ended:
-        # a run elsewhere (WSL seen from Windows): its logs keep changing
-        mtimes = [os.path.getmtime(p) for p in (LOG, flog_path(item["rel"]) if item else LOG) if os.path.exists(p)]
-        if mtimes and now - max(mtimes) < ACTIVE_SECS:
+        # a run elsewhere (WSL seen from Windows): its logs keep changing. The ffmpeg log's mtime
+        # stays at the time it was opened while WSL writes it on an NTFS drive, so also count the
+        # moment its last stats line stands for: encode start + elapsed.
+        seen = [os.path.getmtime(p) for p in (LOG, flog_path(item["rel"]) if item else LOG) if os.path.exists(p)]
+        if item and item.get("enc_start"):
+            try:
+                with open(flog_path(item["rel"]), "rb") as f:
+                    f.seek(max(0, os.path.getsize(f.name) - 8192))
+                    tail = f.read().decode(errors="replace")
+                el = [hms(m) for m in re.findall(r"elapsed=\s*(\d+:\d\d:\d\d\.\d\d)", tail)]
+                if el and el[-1] is not None:
+                    seen.append(item["enc_start"] + el[-1])
+            except OSError:
+                pass
+        if seen and now - max(seen) < ACTIVE_SECS:
             where = "other"
     res["running"], res["where"] = where is not None, where
 
