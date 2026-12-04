@@ -173,7 +173,7 @@ def win_md5(winpath):
     env = {**os.environ, "AV1_SRC": winpath, "WSLENV": "AV1_SRC"}
     try:
         r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
-                           env=env, capture_output=True, timeout=3 * 3600)
+                           env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=3 * 3600)
     except (OSError, subprocess.TimeoutExpired):
         return None
     out = r.stdout.decode(errors="replace").split()
@@ -478,8 +478,10 @@ def archive_backups(backup, archive):
         dst = archive + "\\" + rel.replace("/", "\\")
         env = {**os.environ, "AV1_SRC": win_path(p), "AV1_DST": dst, "WSLENV": "AV1_SRC:AV1_DST"}
         try:
+            # a copy at 10 MB/s plus 10 min; a PowerShell that hangs after copying is given up on
             r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
-                               env=env, capture_output=True, timeout=6 * 3600)
+                               env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                               timeout=600 + p.stat().st_size / 10e6)
             out = r.stdout.decode(errors="replace").split()
             word, err = (out[-1] if out else ""), r.stderr.decode(errors="replace").strip()[-200:]
         except (OSError, subprocess.TimeoutExpired) as e:
