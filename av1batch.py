@@ -342,6 +342,9 @@ def build_cmd(args, src, tmp, info, vs, sample_at=None):
                 "-g", gop]
     else:
         cmd += ["-c:v", "libsvtav1", "-preset", str(args.preset), "-crf", str(args.crf), "-g", gop]
+    # keep the source's timestamps: the default encoder time base is 1/<frame rate in the stream
+    # header>, and a 29.97 fps file whose header says 29 lost every 30th frame to rounding
+    cmd += ["-enc_time_base:v", "demux"]
     if sample_at is not None:
         return cmd + ["-an", "-sn", "-f", "matroska", "-"]
     cmd += ["-c:a", "copy", "-c:s", "copy"]
