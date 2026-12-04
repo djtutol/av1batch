@@ -338,6 +338,7 @@ NVENC 공통 설정:
 | `Driver does not support the required nvenc API version` / `No capable devices found` | NVIDIA 드라이버가 오래됐거나 GPU 가 AV1 인코딩 미지원(RTX 30 이하). 드라이버 업데이트 또는 `--encoder svt` |
 | `--archive-dir needs Windows PowerShell` | macOS·Linux 에서 `--archive-dir` 사용. `--backup-dir` 로 대신 지정 |
 | `Another av1batch run is already working on ...` | 같은 폴더에 대한 실행이 이미 있음. 끝나기를 기다리거나 그 실행을 멈춤 |
+| 로그에 `no new frame for 10 min, ffmpeg killed` | ffmpeg 가 10분 동안 새 프레임을 내지 못해(원본 읽기 멈춤, GPU 드라이버 멈춤 등) 강제 종료함. GPU 디코드였으면 CPU 디코드로 한 번 더 시도하고, 그래도 안 되면 `fail` 로 기록하고 다음 파일로 넘어감. `--retry-failed` 로 다시 시도 |
 | 변환이 갑자기 아주 느려짐 | 다른 프로그램이 GPU(연산·VRAM)를 크게 쓰는 중. `nvidia-smi` 로 확인 |
 | Windows 에서 파일명이 `?` 로 보이거나 출력 오류 | `$env:PYTHONUTF8 = 1` 설정 후 실행 |
 | 테스트 클립이 길이·프레임 수 검증에서 실패 | `-ss` + `-c copy` 로 잘라낸 클립은 앞부분 프리롤 프레임 때문에 오탐. 처음부터 자르거나 `testsrc2` 등으로 만든 클립 사용 |

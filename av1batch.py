@@ -20,6 +20,9 @@ FFMPEG, FFPROBE = (shutil.which(n, path=FFDIR) or n for n in ("ffmpeg", "ffprobe
 VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm"}
 HWDEC_CODECS = {"h264", "hevc", "vp9", "av1", "mpeg2video"}
 TMP_SUFFIX = ".av1tmp.mkv"
+# an ffmpeg whose frame count stops moving this long (a hung read or GPU driver) is killed;
+# the sample-encode, test-decode and frame-count runs get it as a plain timeout
+STALL_SECS = 600
 FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe"}
 
 
@@ -362,7 +365,10 @@ def estimate_ratio(args, src, info, vs, dur):
     enc_bytes = 0
     for pos in (0.25, 0.5, 0.75):
         cmd = build_cmd(args, src, "-", info, vs, sample_at=dur * pos)
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=STALL_SECS)
+        except subprocess.TimeoutExpired:
+            return None
         if r.returncode != 0:
             return None
         enc_bytes += len(r.stdout)
@@ -370,9 +376,12 @@ def estimate_ratio(args, src, info, vs, dur):
 
 
 def packet_count(path, vindex):
-    r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", str(vindex), "-count_packets",
-                        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
-                       capture_output=True, text=True)
+    try:  # reads the whole file: allow 20 MB/s on top of the usual limit
+        r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", str(vindex), "-count_packets",
+                            "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+                           capture_output=True, text=True, timeout=STALL_SECS + Path(path).stat().st_size / 20e6)
+    except subprocess.TimeoutExpired:
+        return None
     try:
         return int(r.stdout.strip().split(",")[0])
     except ValueError:
@@ -382,9 +391,12 @@ def packet_count(path, vindex):
 def decode_errors(path, dur, hwdec):
     """Decode 10 s at start, middle and end (video + audio); return first error text or None."""
     for pos in (0.0, dur * 0.5, max(0.0, dur - 12)):
-        r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", *(["-hwaccel", "cuda"] if hwdec else []),
-                            "-ss", f"{pos:.1f}", "-t", "10", "-i", str(path), "-map", "0:v:0", "-map", "0:a?",
-                            "-f", "null", "-"], capture_output=True, text=True)
+        try:
+            r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", *(["-hwaccel", "cuda"] if hwdec else []),
+                                "-ss", f"{pos:.1f}", "-t", "10", "-i", str(path), "-map", "0:v:0", "-map", "0:a?",
+                                "-f", "null", "-"], capture_output=True, text=True, timeout=STALL_SECS)
+        except subprocess.TimeoutExpired:
+            return f"decode at {pos:.0f}s: no result in {STALL_SECS // 60} min"
         # "[null @" lines are timestamp notes from the discard muxer, not decode errors
         errs = [l for l in r.stderr.splitlines() if l.strip() and not l.startswith("[null @")]
         if r.returncode != 0 or errs:
@@ -393,10 +405,23 @@ def decode_errors(path, dur, hwdec):
 
 
 def run_ffmpeg(cmd, logfile):
-    """Run ffmpeg, mirror its stats line on the terminal, keep stderr in logfile."""
+    """Run ffmpeg, mirror its stats line on the terminal, keep stderr in logfile.
+    Kill it when its frame count has not moved for STALL_SECS."""
     with open(logfile, "wb") as log:
         log.write((" ".join(cmd) + "\n\n").encode())
         p = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+        progress = {"frame": None, "at": time.monotonic()}
+        stalled = threading.Event()
+
+        def watch():
+            while p.poll() is None:
+                if time.monotonic() - progress["at"] > STALL_SECS:
+                    stalled.set()
+                    p.kill()
+                    return
+                time.sleep(5)
+
+        threading.Thread(target=watch, daemon=True).start()
         buf = b""
         try:
             while True:
@@ -406,6 +431,9 @@ def run_ffmpeg(cmd, logfile):
                 log.write(ch)
                 if ch in b"\r\n":
                     line = buf.decode(errors="replace").strip()
+                    m = re.match(r"frame=\s*(\d+)", line)
+                    if m and m.group(1) != progress["frame"]:
+                        progress.update(frame=m.group(1), at=time.monotonic())
                     if line.startswith("frame=") or "time=" in line:
                         print("\r    " + line[:110].ljust(110), end="", flush=True)
                     buf = b""
@@ -416,7 +444,12 @@ def run_ffmpeg(cmd, logfile):
             p.wait()
             raise
         print()
-        return p.wait()
+        rc = p.wait()
+        if stalled.is_set():
+            msg = f"no new frame for {STALL_SECS // 60} min, ffmpeg killed"
+            log.write(f"\nav1batch: {msg}\n".encode())
+            say(f"    {msg}")
+        return rc
 
 
 def tail(path, n=5):
