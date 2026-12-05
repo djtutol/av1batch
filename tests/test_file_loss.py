@@ -3,7 +3,7 @@
 ffmpeg/ffprobe are replaced by stubs, so no real video, encoder or batch folder is needed.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import os, shutil, subprocess, sys, tempfile, unittest
+import hashlib, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -63,12 +63,13 @@ def junction(link, target):
 
 
 def no_fast_path(src):
-    """Make rename/link of src fail as across volumes, so move_to_backup takes its copy path."""
+    """Make rename/link of src to another folder fail as across volumes, so move_to_backup copies.
+    (Renames within src's folder, as when a file is set aside to be checked, still work.)"""
     real_rename, real_link = os.rename, os.link
 
     def refuse(fn):
         def f(a, b, *x, **kw):
-            if Path(a) == src:
+            if Path(a) == src and Path(b).parent != src.parent:
                 raise OSError(18, "Invalid cross-device link")
             return fn(a, b, *x, **kw)
         return f
@@ -97,7 +98,9 @@ class BackupCollision(Tmp):
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
         self.assertFalse(self.src.exists())
         self.assertTrue((self.root / "sample.mkv").is_file())
-        self.assertEqual(state_rows(self.root)[-1][:2], ["sample.mp4", "done"])
+        row = state_rows(self.root)[-1]
+        self.assertEqual(row[:2], ["sample.mp4", "done"])
+        self.assertEqual(row[-1], "out_md5=" + hashlib.md5(b"\0" * 100_000).hexdigest())  # the output's bytes
 
     def test_existing_backup_is_not_overwritten(self):
         self.write(self.backup, OLD_BACKUP)
@@ -217,6 +220,72 @@ class BackupCollision(Tmp):
         self.assertEqual(self.src.read_bytes(), SRC_BYTES)
         self.assertFalse(dst.exists())
 
+    def replace_at_copystat(self, dst, fail):
+        """At the copy path's metadata step, put another file (same size, other bytes) at dst, as a
+        process sharing the backup folder could; then go on, or fail like a metadata write could."""
+        real, intruder, swapped = shutil.copystat, bytes(b ^ 0xFF for b in SRC_BYTES), []
+
+        def copystat(s, d, *a, **kw):
+            try:
+                os.replace(self.write(self.tmp / "intruder.bin", intruder), d)
+                swapped.append(True)
+            except PermissionError:  # Windows: refused while our copy is open
+                pass
+            if fail:
+                raise OSError(5, "metadata write failed")
+            return real(s, d, *a, **kw)
+        return mock.patch.object(av1batch.shutil, "copystat", copystat), intruder, swapped
+
+    def test_copy_path_target_replaced_keeps_original_and_new_file(self):
+        # Codex P1 (follow-up): dst replaced after the exclusive create, at the metadata step
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self.write(self.src, SRC_BYTES)
+                dst = self.tmp / "Videos_orig" / f"sub{fail}" / "sample.mp4"
+                patch, intruder, swapped = self.replace_at_copystat(dst, fail)
+                with no_fast_path(self.src), patch:
+                    try:
+                        moved = av1batch.move_to_backup(self.src, dst)
+                    except OSError:
+                        moved = False
+                if swapped:  # the new file is never deleted, and the original is never deleted for it
+                    self.assertFalse(moved)
+                    self.assertEqual(dst.read_bytes(), intruder)
+                    self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+                elif moved:  # Windows kept dst ours: a normal move
+                    self.assertEqual(dst.read_bytes(), SRC_BYTES)
+                    self.assertFalse(self.src.exists())
+                else:  # the injected metadata failure: original kept, our partial copy gone
+                    self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+                    self.assertFalse(dst.exists())
+                self.assertEqual([p for p in dst.parent.iterdir() if p.name != "sample.mp4"], [])
+
+    def test_source_swapped_during_copy_is_not_deleted(self):
+        # the original's path gets another file after it was copied: that file is not deleted for it
+        dst = self.tmp / "Videos_orig" / "sub" / "sample.mp4"
+        real, intruder = shutil.copystat, os.urandom(5000)
+
+        def copystat(s, d, *a, **kw):
+            real(s, d, *a, **kw)
+            os.replace(self.write(self.tmp / "intruder.bin", intruder), s)
+        with no_fast_path(self.src), mock.patch.object(av1batch.shutil, "copystat", copystat):
+            with self.assertRaises(OSError):
+                av1batch.move_to_backup(self.src, dst)
+        self.assertEqual(self.src.read_bytes(), intruder)
+
+    def test_quarantined_leftovers_are_restored(self):
+        aside = self.write(self.tmp / "Videos_orig" / "x.mp4.av1arch-0a1b2c3d", OLD_BACKUP)
+        aside2 = self.write(self.tmp / "Videos" / "y.mp4.av1del-123-0a1b2c3d", SRC_BYTES)
+        taken = self.write(self.tmp / "Videos" / "z.mp4", b"new")
+        aside3 = self.write(self.tmp / "Videos" / "z.mp4.av1del-9-ffffffff", OLD_BACKUP)
+        for folder in (self.tmp / "Videos_orig", self.tmp / "Videos"):
+            av1batch.restore_quarantined(folder)
+        self.assertEqual((self.tmp / "Videos_orig" / "x.mp4").read_bytes(), OLD_BACKUP)
+        self.assertEqual((self.tmp / "Videos" / "y.mp4").read_bytes(), SRC_BYTES)
+        self.assertEqual(taken.read_bytes(), b"new")
+        self.assertEqual(aside3.read_bytes(), OLD_BACKUP)  # name taken: left aside, not lost
+        self.assertFalse(aside.exists() or aside2.exists())
+
     @unittest.skipUnless(os.environ.get("AV1BATCH_TEST_OTHER_VOLUME"), "set AV1BATCH_TEST_OTHER_VOLUME to a folder on another volume")
     def test_move_to_backup_other_volume(self):
         other = Path(tempfile.mkdtemp(prefix="av1batch-test-", dir=os.environ["AV1BATCH_TEST_OTHER_VOLUME"]))
@@ -316,6 +385,95 @@ class ArchiveIsBackup(Tmp):
         self.assertEqual((archive / "sub" / "only-copy.mp4").read_bytes(), SRC_BYTES)
         self.assertFalse(self.kept.exists())
 
+    def real_archive(self):
+        if not shutil.which("powershell.exe"):
+            self.skipTest("needs Windows PowerShell")
+        if os.name != "nt" and not str(self.tmp).startswith("/mnt/"):
+            self.skipTest("PowerShell cannot see this temp folder; set TMPDIR to a /mnt/<drive> folder")
+        return self.tmp / "archive"
+
+    def archive_with_hook(self, archive, hook):
+        """archive_backups with PowerShell code run at the named points of the archive step
+        ('before-move', 'before-delete'), to put changes exactly at those moments."""
+        with mock.patch.dict(os.environ, {"AV1_TEST_HOOK": hook}):
+            av1batch.archive_backups(self.backup, av1batch.win_path(archive))
+
+    def test_same_size_and_mtime_other_bytes_is_not_archived(self):
+        # Codex P1 (follow-up): an archive file with the backup's size and mtime but other bytes
+        archive = self.real_archive()
+        other = self.write(archive / "sub" / "only-copy.mp4", bytes(b ^ 0xFF for b in SRC_BYTES))
+        st = self.kept.stat()
+        os.utime(other, (st.st_atime, st.st_mtime))
+        av1batch.archive_backups(self.backup, av1batch.win_path(archive))
+        self.assertEqual(self.kept.read_bytes(), SRC_BYTES)
+        self.assertEqual(other.read_bytes(), bytes(b ^ 0xFF for b in SRC_BYTES))
+        self.assertEqual(sorted(p.name for p in self.kept.parent.iterdir()), ["only-copy.mp4"])
+
+    @unittest.skipUnless(os.environ.get("AV1BATCH_TEST_OTHER_VOLUME"), "set AV1BATCH_TEST_OTHER_VOLUME to a folder on another volume")
+    def test_archive_to_other_volume(self):
+        self.real_archive()
+        archive = Path(tempfile.mkdtemp(prefix="av1batch-test-", dir=os.environ["AV1BATCH_TEST_OTHER_VOLUME"]))
+        self.addCleanup(shutil.rmtree, archive, ignore_errors=True)
+        av1batch.archive_backups(self.backup, av1batch.win_path(archive))
+        self.assertEqual((archive / "sub" / "only-copy.mp4").read_bytes(), SRC_BYTES)
+        self.assertFalse(self.kept.exists())
+
+    def test_identical_archive_copy_still_counts(self):
+        archive = self.real_archive()
+        self.write(archive / "sub" / "only-copy.mp4", SRC_BYTES)
+        av1batch.archive_backups(self.backup, av1batch.win_path(archive))
+        self.assertFalse(self.kept.exists())
+        self.assertEqual((archive / "sub" / "only-copy.mp4").read_bytes(), SRC_BYTES)
+
+    def junction_swap_hook(self, archive, marker):
+        """At the delete step: drop the archived copy and make archive/sub a junction to backup/sub.
+        Writes 'swapped' or 'refused' to marker, so the test knows the hook ran."""
+        sub, target = av1batch.win_path(archive / "sub"), av1batch.win_path(self.backup / "sub")
+        mark = av1batch.win_path(marker)
+        return ("param($at) if ($at -eq 'before-delete') { try { "
+                f"Remove-Item -LiteralPath '{sub}' -Recurse -Force -ErrorAction Stop; "
+                f"cmd /c mklink /J '{sub}' '{target}' | Out-Null; [IO.File]::WriteAllText('{mark}', 'swapped') "
+                f"}} catch {{ [IO.File]::WriteAllText('{mark}', 'refused') }} }}")
+
+    def test_junction_swapped_in_at_delete_keeps_a_copy(self):
+        # Codex P1 (follow-up): after the check, archive/sub becomes a junction to backup/sub
+        for existing in (False, True):  # a fresh copy (OK) and an identical one already there (SAME)
+            with self.subTest(existing=existing):
+                archive = self.real_archive() / str(existing)
+                self.write(self.kept, SRC_BYTES)
+                if existing:
+                    self.write(archive / "sub" / "only-copy.mp4", SRC_BYTES)
+                marker = self.tmp / f"hook-{existing}.txt"
+                self.archive_with_hook(archive, self.junction_swap_hook(archive, marker))
+                self.assertTrue(marker.exists(), "the hook did not run")
+                copies = [f for f in (self.kept, archive / "sub" / "only-copy.mp4") if f.is_file()]
+                self.assertTrue(copies)
+                self.assertTrue(all(f.read_bytes() == SRC_BYTES for f in copies))
+
+    def test_new_file_at_backup_path_after_check_is_kept(self):
+        # Codex P1 (follow-up): another file is put at the backup path once the copy was checked
+        archive = self.real_archive()
+        new = av1batch.win_path(self.kept)
+        self.archive_with_hook(archive, "param($at) if ($at -eq 'before-delete') { "
+                                        f"[IO.File]::WriteAllBytes('{new}', [byte[]](1,2,3)) }}")
+        self.assertEqual((archive / "sub" / "only-copy.mp4").read_bytes(), SRC_BYTES)
+        self.assertEqual(self.kept.read_bytes(), bytes([1, 2, 3]))
+
+    def test_archive_failure_puts_backup_back_then_retry(self):
+        # a file appears at the archive path just before the move: nothing archived, backup back
+        # under its name; once that file is gone a retry archives normally
+        archive = self.real_archive()
+        dst = av1batch.win_path(archive / "sub" / "only-copy.mp4")
+        self.archive_with_hook(archive, "param($at) if ($at -eq 'before-move') { "
+                                        f"[IO.File]::WriteAllBytes('{dst}', [byte[]](9)) }}")
+        self.assertEqual(self.kept.read_bytes(), SRC_BYTES)
+        self.assertEqual((archive / "sub" / "only-copy.mp4").read_bytes(), bytes([9]))
+        self.assertEqual(sorted(p.name for p in (archive / "sub").iterdir()), ["only-copy.mp4"])
+        (archive / "sub" / "only-copy.mp4").unlink()
+        av1batch.archive_backups(self.backup, av1batch.win_path(archive))
+        self.assertEqual((archive / "sub" / "only-copy.mp4").read_bytes(), SRC_BYTES)
+        self.assertFalse(self.kept.exists())
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "needs Windows PowerShell")
     def test_powershell_step_refuses_self_copy(self):
         # second line of defence, should the folder check above ever miss a spelling
@@ -334,9 +492,12 @@ class DupSelfMatch(Tmp):
         self.work.mkdir(parents=True)
         self.state = self.work / "state.tsv"
 
-    def done(self, rel, size, out_size=1):
+    def done(self, rel, size, out_size=1, out=None):
+        """A state.tsv done row; given the output's bytes it records out_md5, as runs now do.
+        Without, it is a row from before out_md5 was recorded."""
+        note = f"out_md5={hashlib.md5(out).hexdigest()}" if out is not None else ""
         with self.state.open("a", encoding="utf-8") as f:
-            f.write(f"{rel}\tdone\t{size}\t{out_size}\t\t0\t\n")
+            f.write(f"{rel}\tdone\t{size}\t{out_size}\t\t0\t{note}\n")
 
     def dups(self, files, delete):
         deleted = av1batch.find_dups(self.root, files, self.state, self.backup, None, self.work, delete)
@@ -382,7 +543,7 @@ class DupSelfMatch(Tmp):
     def test_path_in_two_groups_is_handled_once(self):
         # a by-name output that also matches by size (recorded output size == source size) puts z in a
         # 'same' group and a 'converted' group; it is deleted once, its twin kept, the report written
-        self.done("old/sample.mkv", len(SRC_BYTES), len(SRC_BYTES))
+        self.done("old/sample.mkv", len(SRC_BYTES), len(SRC_BYTES), out=SRC_BYTES)
         self.write(self.backup / "old" / "sample.mkv", SRC_BYTES)
         new = self.write(self.root / "new" / "sample.mkv", SRC_BYTES)
         z = self.write(self.root / "z" / "sample.mkv", SRC_BYTES)
@@ -402,7 +563,7 @@ class DupSelfMatch(Tmp):
 
     def test_copy_of_converted_original_still_deduplicated(self):
         # old/sample.mp4 was converted and its output later moved; other/sample.mp4 is a copy of the original
-        self.done("old/sample.mp4", len(SRC_BYTES), len(b"av1 output"))
+        self.done("old/sample.mp4", len(SRC_BYTES), len(b"av1 output"), out=b"av1 output")
         self.write(self.backup / "old" / "sample.mp4", SRC_BYTES)
         out = self.write(self.root / "moved" / "sample.mkv", b"av1 output")
         copy = self.write(self.root / "other" / "sample.mp4", SRC_BYTES)
@@ -410,6 +571,80 @@ class DupSelfMatch(Tmp):
         self.assertEqual(deleted, [copy])
         self.assertTrue(out.is_file())
         self.assertEqual([(r[0], r[3], r[4]) for r in rows], [("converted", "moved/sample.mkv", "other/sample.mp4")])
+
+    def test_converted_copy_in_place_output_still_deduplicated(self):
+        # output where the run wrote it; a row from before out_md5 (6 fields, no note) still reads
+        with self.state.open("a", encoding="utf-8") as f:
+            f.write(f"old/sample.mp4\tdone\t{len(SRC_BYTES)}\t10\t0.000\t5\n")
+        self.write(self.backup / "old" / "sample.mp4", SRC_BYTES)
+        out = self.write(self.root / "old" / "sample.mkv", b"av1 output")
+        copy = self.write(self.root / "other" / "sample.mp4", SRC_BYTES)
+        deleted, rows = self.dups([copy, out], True)
+        self.assertEqual(deleted, [copy])
+        self.assertTrue(out.is_file())
+
+    def test_same_name_and_size_is_not_proof_of_output(self):
+        # Codex P1 (follow-up): output gone; z/sample.mkv has its name and its exact recorded size, but
+        # other bytes. Not the output, with out_md5 recorded or (old row) without: the copy is kept
+        self.write(self.backup / "old" / "sample.mkv", SRC_BYTES)
+        new = self.write(self.root / "new" / "sample.mkv", SRC_BYTES)
+        other = self.write(self.root / "z" / "sample.mkv", os.urandom(400_000))
+        for recorded in (os.urandom(400_000), None):
+            self.state.unlink(missing_ok=True)
+            self.done("old/sample.mkv", len(SRC_BYTES), 400_000, out=recorded)
+            for delete in (False, True):
+                deleted, rows = self.dups([new, other], delete)
+                self.assertEqual(deleted, [])
+                self.assertEqual([(r[0], r[4], r[5]) for r in rows], [("unconfirmed", "new/sample.mkv", "output not found")])
+                self.assertEqual(new.read_bytes(), SRC_BYTES)
+                self.assertTrue(other.is_file())
+
+    def test_in_place_file_with_other_bytes_is_not_the_output(self):
+        # a file at the output's own path that is not the bytes recorded for it proves nothing either
+        self.done("old/sample.mp4", len(SRC_BYTES), 400_000, out=os.urandom(400_000))
+        self.write(self.backup / "old" / "sample.mp4", SRC_BYTES)
+        other = self.write(self.root / "old" / "sample.mkv", os.urandom(400_000))
+        copy = self.write(self.root / "other" / "sample.mp4", SRC_BYTES)
+        deleted, rows = self.dups([copy, other], True)
+        self.assertEqual(deleted, [])
+        self.assertTrue(copy.is_file())
+
+    def swap_on_set_aside(self, target, data):
+        """Replace target with other bytes the moment it is about to be set aside for deletion,
+        i.e. after every check of it (Codex P1: swap right after p.is_file())."""
+        real = os.rename
+
+        def rename(a, b, *x, **kw):
+            if Path(a) == target and av1batch.QUARANTINE[0] in str(b) and not target.with_name("swapped").exists():
+                fresh = self.write(target.with_name("swapped"), data)
+                os.replace(fresh, target)
+            return real(a, b, *x, **kw)
+        return mock.patch.object(av1batch.os, "rename", rename)
+
+    def test_file_swapped_before_dup_delete_is_kept(self):
+        keep = self.write(self.root / "a" / "x.mp4", SRC_BYTES)
+        dup = self.write(self.root / "b" / "deeper" / "x.mp4", SRC_BYTES)
+        intruder = os.urandom(5000)
+        with self.swap_on_set_aside(dup, intruder):
+            deleted, rows = self.dups([keep, dup], True)
+        self.assertEqual(deleted, [])
+        self.assertEqual(dup.read_bytes(), intruder)
+        self.assertEqual(keep.read_bytes(), SRC_BYTES)
+        self.assertEqual(sorted(p.name for p in dup.parent.iterdir()), ["x.mp4"])  # nothing left aside
+        self.assertNotIn("dup_deleted", self.state.read_text(encoding="utf-8") if self.state.exists() else "")
+
+    def test_keeper_swapped_before_dup_delete_keeps_copy(self):
+        keep = self.write(self.root / "a" / "x.mp4", SRC_BYTES)
+        dup = self.write(self.root / "b" / "deeper" / "x.mp4", SRC_BYTES)
+        real = av1batch.remove_verified
+
+        def swap_keep_first(path, expect, also=None):
+            os.replace(self.write(self.tmp / "other.bin", os.urandom(5000)), keep)
+            return real(path, expect, also)
+        with mock.patch.object(av1batch, "remove_verified", swap_keep_first):
+            deleted, _ = self.dups([keep, dup], True)
+        self.assertEqual(deleted, [])
+        self.assertEqual(dup.read_bytes(), SRC_BYTES)
 
 
 if __name__ == "__main__":

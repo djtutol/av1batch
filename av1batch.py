@@ -6,7 +6,7 @@ duration, audio count, size ratio) -> move original to backup dir (or delete
 with --delete-original) -> rename result to <name>.mkv (mtime preserved).
 Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
 """
-import argparse, base64, collections, hashlib, json, ntpath, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, hashlib, json, ntpath, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time
 try:
     import fcntl
 except ImportError:  # Windows
@@ -195,6 +195,51 @@ def same_file(a, b):
         return False
 
 
+def file_id(st):
+    """Identity of a file from its stat: the same file object (NTFS/exFAT file ID, inode) unchanged."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+QUARANTINE = (".av1del-", ".av1arch-")  # name suffixes of files set aside while they are checked
+
+
+def remove_verified(path, expect, also=None):
+    """Delete path only if it is still the file that was checked (file_id expect) and also() holds.
+    The file is first renamed to a name nobody else uses, so what is checked is what gets deleted,
+    even if path is swapped meanwhile. Otherwise it goes back unchanged. Returns True when deleted."""
+    q = path.with_name(f"{path.name}{QUARANTINE[0]}{os.getpid()}-{secrets.token_hex(4)}")
+    try:
+        os.rename(path, q)
+    except FileNotFoundError:
+        return False
+    try:
+        ok = file_id(os.stat(q)) == expect and (also is None or also())
+        if ok:
+            try:
+                q.unlink()
+            except PermissionError:
+                os.chmod(q, 0o666)  # Windows refuses to delete a read-only file
+                q.unlink()
+            return True
+    except OSError:
+        pass
+    if not move_to_backup(q, path):  # no-replace: a file put at path meanwhile is kept too
+        say(f"    kept {q}: {path} was taken meanwhile")
+    return False
+
+
+def restore_quarantined(folder):
+    """Give files left set aside by an interrupted run their names back (never over another file)."""
+    for q in folder.rglob("*.av1*-*") if folder.is_dir() else []:
+        for tag in QUARANTINE:
+            name, sep, token = q.name.rpartition(tag)
+            if sep and name and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and q.is_file():
+                if move_to_backup(q, q.with_name(name)):
+                    say(f"    restored {q.with_name(name)} (set aside by an interrupted run)")
+                else:
+                    say(f"    kept {q}: {name} is taken")
+
+
 def find_dups(root, files, state_path, backup, archive, work, delete):
     """Find video files with the same content and write them to <work>/duplicates.tsv.
     Two kinds: identical files under root (same size and MD5), and a file not yet converted that is
@@ -217,8 +262,11 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
         return c[2]
 
+    ids = {}  # path -> file_id when it was hashed or chosen: a delete must find that same file
+
     def md5(p):
         st = p.stat()
+        ids[p] = file_id(st)
         return cached(str(p), st.st_size, int(st.st_mtime), lambda: md5_file(p))
 
     def orig_md5(d, size):
@@ -254,7 +302,8 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
                                  "same name and size, content differs"))
 
     # converted sources: state.tsv keeps their size; the output may have been moved by collect
-    done, out_size, status = {}, {}, {}
+    # (rows written before out_md5 was recorded have none: their outputs are only found in place)
+    done, out_size, out_md5, status = {}, {}, {}, {}
     for line in state_path.read_text(encoding="utf-8").splitlines() if state_path.exists() else []:
         f = line.split("\t")
         if len(f) >= 3:
@@ -262,6 +311,8 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             if f[1] == "done":
                 done[f[0]] = int(f[2] or 0)
                 out_size[f[0]] = int(f[3]) if len(f) > 3 and f[3].isdigit() else 0
+                m = re.search(r"\bout_md5=([0-9a-f]{32})\b", f[6]) if len(f) > 6 else None
+                out_md5[f[0]] = m.group(1) if m else None
     by_name = collections.defaultdict(list)
     for p in files:
         by_name[p.name].append(p)
@@ -273,10 +324,13 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             if d == rel(p) or Path(d).name != p.name or dsize != size:
                 continue
             out = root / Path(d).with_suffix(".mkv")
-            # the output may have been moved (collect): a file of the same name counts as it only with the
-            # output size state.tsv recorded, so neither an unrelated video nor p itself is taken for it
-            outs = [out] if out.is_file() else [o for o in by_name.get(out.name, []) if not same_file(o, p)
-                                                and out_size[d] and o.stat().st_size == out_size[d]]
+            # the output may have been moved (collect): a file elsewhere counts as it only with the bytes
+            # state.tsv recorded for it (out_md5). Name, size or codec prove nothing: an unrelated video,
+            # or p itself, could match them. A file in place must match out_md5 too, when there is one.
+            proven = lambda o: (not same_file(o, p) and out_md5[d] and o.stat().st_size == out_size[d]
+                                and md5(o) == out_md5[d])
+            outs = ([out] if not out_md5[d] or proven(out) else []) if out.is_file() \
+                else [o for o in by_name.get(out.name, []) if proven(o)]
             h = orig_md5(d, size)
             if h and len(outs) == 1 and h == md5(p):
                 groups.append(("converted", h, [outs[0], p]))
@@ -320,8 +374,14 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             result = "kept (report only)"
             size = p.stat().st_size
             dup_bytes += size
-            if delete and keep.is_file() and p.is_file():
-                p.unlink()
+            for f in (keep, p):
+                ids.setdefault(f, file_id(f.stat()))
+            # deleted only if p is still the file checked, and keep still the file it was compared with
+            keep_same = lambda: file_id(os.stat(keep)) == ids[keep]
+            if delete and not remove_verified(p, ids[p], also=keep_same):
+                result = "kept: changed since it was checked"
+                say(f"    dup: kept {rel(p)}, it or {rel(keep)} changed since it was checked")
+            elif delete:
                 deleted.append(p)
                 append_state(state_path, rel(p), "dup_deleted", size, 0, 0, f"same as {rel(keep)}")
                 for d in p.parents:  # drop emptied folders, up to root
@@ -561,35 +621,64 @@ def same_location(backup, archive):
 
 
 # Runs in Windows: the archive drive need not be mounted in WSL, and the copy goes at native speed.
-# Copies to <dst>.av1part, checks size and mtime, then renames. Prints one status word.
+# AV1_SRC is the backup file under a name only this run uses (archive_backups sets it aside first).
+# It is held open throughout, so nobody can change, rename or delete it. Copies to a new part file
+# while hashing, checks the archived copy by reading it back (MD5), and deletes the source only while
+# it holds that copy open, so the copy cannot be removed or swapped (e.g. for a junction) meanwhile.
+# An existing archive file counts only with the same bytes. Prints one status word.
 ARCHIVE_PS = r"""
 $ErrorActionPreference = 'Stop'
-$src = [IO.FileInfo]::new($env:AV1_SRC); $dst = $env:AV1_DST; $part = $dst + '.av1part'
-function Same($p) { $d = [IO.FileInfo]::new($p); $d.Exists -and $d.Length -eq $src.Length -and
-    [math]::Abs(($d.LastWriteTimeUtc - $src.LastWriteTimeUtc).TotalSeconds) -le 2 }
-# $p is the source file itself (other spelling, junction, hard link) when it cannot be opened while the
-# source is held open without sharing; a file another program holds open also counts, and is left alone
-function IsSrc($p) { $h = [IO.File]::Open($src.FullName, 'Open', 'Read', 'None')
-    try { ([IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')).Close(); $false }
-    catch [IO.IOException] { $true } finally { $h.Close() } }
-if ([IO.File]::Exists($dst)) { if (IsSrc $dst) { 'SELF' } elseif (Same $dst) { 'SAME' } else { 'CONFLICT' }; exit }
-$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($dst))
-if ($drive.AvailableFreeSpace -lt $src.Length + 20GB) { 'NOSPACE'; exit }
-[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
-[IO.File]::Copy($src.FullName, $part, $true)
-if (-not (Same $part)) { 'BADCOPY'; exit }
-[IO.File]::Move($part, $dst)
-'OK'
+$srcPath = $env:AV1_SRC; $dst = $env:AV1_DST; $part = $dst + '.av1part-' + $env:AV1_TOKEN
+function Hook($at) { if ($env:AV1_TEST_HOOK) { & ([scriptblock]::Create($env:AV1_TEST_HOOK)) $at } }
+function Md5($fs) { [void]$fs.Seek(0, 'Begin'); $m = [Security.Cryptography.MD5]::Create()
+    try { [BitConverter]::ToString($m.ComputeHash($fs)) } finally { $m.Dispose() } }
+# share 'None' cannot be granted while the source is open: $p is then the source itself (junction,
+# hard link, other spelling) or held open by another program; either way it is left alone
+function OpenOnly($p) { try { [IO.File]::Open($p, 'Open', 'Read', 'None') } catch [IO.IOException] { $null } }
+function Archive {
+    if ([IO.File]::Exists($dst)) {
+        $d = OpenOnly $dst
+        if (-not $d) { return 'SELF' }
+        try {
+            if ($d.Length -ne $s.Length -or (Md5 $d) -ne (Md5 $s)) { return 'CONFLICT' }
+            Hook 'before-delete'
+            $s.Close(); [IO.File]::Delete($srcPath); return 'SAME'
+        } finally { $d.Close() }
+    }
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($dst))
+    if ($drive.AvailableFreeSpace -lt $s.Length + 20GB) { return 'NOSPACE' }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
+    $p = [IO.File]::Open($part, 'CreateNew', 'Write', 'None')
+    $m = [Security.Cryptography.MD5]::Create(); $buf = New-Object byte[] (8MB)
+    try {
+        while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) { [void]$m.TransformBlock($buf, 0, $n, $null, 0); $p.Write($buf, 0, $n) }
+        [void]$m.TransformFinalBlock($buf, 0, 0); $h = [BitConverter]::ToString($m.Hash); $p.Flush($true)
+    } catch { $p.Close(); [IO.File]::Delete($part); throw } finally { $p.Close(); $m.Dispose() }
+    [IO.File]::SetLastWriteTimeUtc($part, [IO.File]::GetLastWriteTimeUtc($srcPath))
+    Hook 'before-move'
+    try { [IO.File]::Move($part, $dst) } catch [IO.IOException] { [IO.File]::Delete($part); return 'CONFLICT' }
+    $d = OpenOnly $dst
+    if (-not $d) { return 'BUSY' }
+    try {
+        if ((Md5 $d) -ne $h) { return 'BADCOPY' }
+        Hook 'before-delete'
+        $s.Close(); [IO.File]::Delete($srcPath); return 'OK'
+    } finally { $d.Close() }
+}
+$s = [IO.File]::Open($srcPath, 'Open', 'Read', 'Read')
+try { Archive } finally { $s.Close() }
 """
 
 
 def archive_backups(backup, archive):
     """Move every file under the backup dir to the same relative path under archive (a Windows path).
-    The backup copy is deleted only after the archived copy is in place with matching size and mtime."""
+    The backup copy is deleted only after the archived copy is in place with the same bytes (MD5)."""
     if same_location(backup, archive):  # each backup would be its own archived copy, then deleted
         say(f"    archive: skipped, {archive} is the backup folder {backup} itself; backups kept")
         return
-    files = sorted(p for p in backup.rglob("*") if p.is_file()) if backup.is_dir() else []
+    restore_quarantined(backup)
+    files = sorted(p for p in backup.rglob("*") if p.is_file()
+                   and not any(t in p.name for t in QUARANTINE)) if backup.is_dir() else []
     enc = base64.b64encode(ARCHIVE_PS.encode("utf-16-le")).decode()
     for p in files:
         rel = p.relative_to(backup).as_posix()
@@ -597,19 +686,29 @@ def archive_backups(backup, archive):
         if same_file(p, local_path(dst)):  # e.g. a junction in the archive leading back into the backup
             say(f"    archive: kept on backup disk, {rel}: the archive path is this backup file itself")
             continue
-        env = {**os.environ, "AV1_SRC": win_path(p), "AV1_DST": dst, "WSLENV": "AV1_SRC:AV1_DST"}
+        # set aside under a name only this run uses: what PowerShell checks is what it deletes, and a
+        # file put at p meanwhile is a new one, never deleted
+        token = secrets.token_hex(4)
+        q = p.with_name(f"{p.name}{QUARANTINE[1]}{token}")
         try:
-            # a copy at 10 MB/s plus 10 min; a PowerShell that hangs after copying is given up on
+            size = p.stat().st_size
+            os.rename(p, q)
+        except OSError as e:
+            say(f"    archive: kept on backup disk, {rel}: {e}")
+            continue
+        env = {**os.environ, "AV1_SRC": win_path(q), "AV1_DST": dst, "AV1_TOKEN": token,
+               "WSLENV": "AV1_SRC:AV1_DST:AV1_TOKEN:AV1_TEST_HOOK"}
+        try:
+            # a copy and a read-back at 10 MB/s plus 10 min; a PowerShell that hangs is given up on
             r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
                                env=env, capture_output=True, stdin=subprocess.DEVNULL,
-                               timeout=600 + p.stat().st_size / 10e6)
+                               timeout=600 + 2 * size / 10e6)
             out = r.stdout.decode(errors="replace").split()
             word, err = (out[-1] if out else ""), r.stderr.decode(errors="replace").strip()[-200:]
         except (OSError, subprocess.TimeoutExpired) as e:
             word, err = "ERROR", str(e)
-        if word in ("OK", "SAME"):
+        if word in ("OK", "SAME") and not q.exists():
             try:
-                p.unlink(missing_ok=True)  # may already be gone if it was moved by hand meanwhile
                 for d in p.parents:  # drop emptied folders, up to the backup root
                     if d == backup or any(d.iterdir()):
                         break
@@ -617,11 +716,14 @@ def archive_backups(backup, archive):
             except OSError:
                 pass
             say(f"    archive: {rel} -> {archive}" + (" (already there)" if word == "SAME" else ""))
-        else:
-            why = {"CONFLICT": "a different file with this name is already there",
-                   "SELF": "the archive path is this backup file itself (or is held open by another program)",
-                   "NOSPACE": "not enough free space", "BADCOPY": "copy size/mtime mismatch"}.get(word, err)
-            say(f"    archive: kept on backup disk, {rel}: {why}")
+            continue
+        if q.exists() and not move_to_backup(q, p):  # back under its name, never over a new file at p
+            say(f"    archive: {rel} kept as {q.name}: a new file is at {p.name}")
+        why = {"CONFLICT": "a different file with this name is already there",
+               "SELF": "the archive path is this backup file itself (or is held open by another program)",
+               "BUSY": "the archived copy is held open by another program",
+               "NOSPACE": "not enough free space", "BADCOPY": "archived copy differs from the backup"}.get(word, err)
+        say(f"    archive: kept on backup disk, {rel}: {why}")
 
 
 BACKUP_TAKEN = "a file is already at the backup path"
@@ -633,40 +735,53 @@ def move_to_backup(src, dst):
     # Not shutil.move: it replaces an existing dst (on Windows by falling back to a copy), and a check
     # before it leaves a window for another process (another root sharing the backup folder) to write
     # there. Each step below fails by itself when dst exists, however late dst appeared.
+    # src is removed only through remove_verified: what was linked or copied is what gets removed,
+    # and only while dst still is that link or copy. Raises OSError when it cannot tell (both kept).
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         if os.name == "nt":
             os.rename(src, dst)  # on Windows a rename never replaces
             return True
+        src_id = file_id(os.stat(src))
         os.link(src, dst)  # elsewhere rename does replace; a hard link does not
     except FileExistsError:
         return False
     except OSError:  # another volume, or no hard links on this file system: copy below
         pass
     else:
-        try:
-            src.unlink()
-        except OSError:
-            dst.unlink()  # the link just made; src is still in place
-            raise
+        linked = lambda: file_id(os.stat(dst))[:2] == src_id[:2]
+        if not remove_verified(src, src_id, also=linked):
+            if linked():
+                remove_verified(dst, file_id(os.stat(dst)))  # the extra name just made; src is unchanged
+            raise OSError(f"{src} changed while it was being moved to the backup; left in place")
         return True
     try:
         fo = open(dst, "xb")  # exclusive create: fails if anything is at dst
     except FileExistsError:
         return False
+    made = file_id(os.fstat(fo.fileno()))[:2]  # the file this call created (volume, file ID)
+    is_made = lambda: file_id(os.stat(dst))[:2] == made
     try:
-        with fo, open(src, "rb") as fi:
-            shutil.copyfileobj(fi, fo, 8 << 20)
-        shutil.copystat(src, dst)
-        if os.path.getsize(dst) != os.path.getsize(src):
-            raise OSError(f"backup copy of {src} is incomplete")
-        try:
-            src.unlink()
-        except PermissionError:
-            os.chmod(src, 0o666)  # Windows refuses to delete a read-only file
-            src.unlink()
+        with fo:
+            with open(src, "rb") as fi:
+                src_id = file_id(os.fstat(fi.fileno()))
+                shutil.copyfileobj(fi, fo, 8 << 20)
+            fo.flush()
+            # fo stays open: on Windows nobody can replace dst meanwhile (no delete sharing)
+            shutil.copystat(src, dst)
+            if not is_made():
+                raise OSError(f"{dst} was replaced while the backup copy was made; {src} left in place")
+            if os.fstat(fo.fileno()).st_size != src_id[2]:
+                raise OSError(f"backup copy of {src} is incomplete")
+        if not remove_verified(src, src_id, also=is_made):
+            raise OSError(f"{src} or its backup copy changed meanwhile; both left in place")
     except BaseException:
-        dst.unlink(missing_ok=True)  # only the copy this call created; src is still in place
+        try:  # remove only the copy this call made, never a file put at dst since
+            st = os.stat(dst)
+            if file_id(st)[:2] == made:
+                remove_verified(dst, file_id(st))
+        except OSError:
+            pass
         raise
     return True
 
@@ -770,6 +885,8 @@ def main():
     if not report_only:  # a dry run must not touch the temp output of a run in progress
         for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run
             t.unlink(missing_ok=True)
+        restore_quarantined(root)  # files an interrupted run had set aside to check before deleting
+        restore_quarantined(backup)
 
     files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
              and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
@@ -954,6 +1071,8 @@ def main():
 
         st = src.stat()
         os.utime(tmp, (st.st_atime, st.st_mtime))
+        # the output's bytes, so --delete-dups can later tell it from another file of its name and size
+        out_hash = md5_file(tmp)
         if delete:
             # commit the output first, so a crash here never loses both files
             os.replace(tmp, final)
@@ -999,7 +1118,7 @@ def main():
         speed = (d_src or 0) / secs if secs else 0
         say(f"    done: {size / 1e9:.2f} -> {out_size / 1e9:.2f} GB ({ratio:.0%}), "
               f"{secs / 60:.1f} min ({speed:.2f}x realtime), saved so far {saved / 1e9:.1f} GB")
-        append_state(state_path, rel, "done", size, out_size, secs)
+        append_state(state_path, rel, "done", size, out_size, secs, f"out_md5={out_hash}")
 
     if prev is not None:
         settle(prev)
