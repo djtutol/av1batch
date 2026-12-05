@@ -848,7 +848,11 @@ def main():
             # commit the output first, so a crash here never loses both files
             os.replace(tmp, final)
             if final != src:
-                src.unlink()
+                try:
+                    src.unlink()
+                except PermissionError:
+                    os.chmod(src, 0o666)  # Windows refuses to delete a read-only file
+                    src.unlink()
         else:
             dst = backup / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
