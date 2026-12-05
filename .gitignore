@@ -5,6 +5,7 @@
 !/README.md
 !/skills/
 !/claude-plugin/
+!/tests/
 # written by Claude Code when it loads the plugin
 /claude-plugin/*/.claude-plugin/types/
 __pycache__/

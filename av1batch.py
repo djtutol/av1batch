@@ -6,7 +6,7 @@ duration, audio count, size ratio) -> move original to backup dir (or delete
 with --delete-original) -> rename result to <name>.mkv (mtime preserved).
 Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
 """
-import argparse, base64, collections, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, hashlib, json, ntpath, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
 try:
     import fcntl
 except ImportError:  # Windows
@@ -185,6 +185,16 @@ def win_md5(winpath):
     return out[-1].lower() if out and len(out[-1]) == 32 else None
 
 
+def same_file(a, b):
+    """True when paths a and b name the same file (also through case, links or another spelling)."""
+    if a == b:
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def find_dups(root, files, state_path, backup, archive, work, delete):
     """Find video files with the same content and write them to <work>/duplicates.tsv.
     Two kinds: identical files under root (same size and MD5), and a file not yet converted that is
@@ -262,7 +272,8 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             if d == rel(p) or Path(d).name != p.name or dsize != size:
                 continue
             out = root / Path(d).with_suffix(".mkv")
-            outs = [out] if out.is_file() else by_name.get(out.name, [])
+            # the output may have been moved: look for it by name, but never take p itself for it
+            outs = [o for o in ([out] if out.is_file() else by_name.get(out.name, [])) if not same_file(o, p)]
             h = orig_md5(d, size)
             if h and len(outs) == 1 and h == md5(p):
                 groups.append(("converted", h, [outs[0], p]))
@@ -295,6 +306,8 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
     for kind, h, g in groups:
         keep = g[0]
         for p in g[1:]:
+            if same_file(keep, p):  # one file is never its own duplicate
+                continue
             result = "kept (report only)"
             size = p.stat().st_size
             dup_bytes += size
@@ -516,6 +529,27 @@ def win_path(p):
     return s.rstrip("\\/")
 
 
+def local_path(winpath):
+    """A Windows path as this system sees it: as is on Windows, 'D:\\a' -> '/mnt/d/a' elsewhere."""
+    if os.name == "nt":
+        return Path(winpath)
+    m = re.match(r"([A-Za-z]):[\\/]*(.*)", str(winpath))
+    return Path(f"/mnt/{m.group(1).lower()}", *re.split(r"[\\/]+", m.group(2))) if m else Path(winpath)
+
+
+def same_location(backup, archive):
+    """True when the backup dir and the archive dir (a Windows path) are one folder: the archive step
+    would then find each backup 'already there' and delete it. Catches other spellings (case, '/' or
+    '\\', trailing separator, '..', WSL's /mnt/d for D:) and, when the folders exist, links and junctions."""
+    norm = lambda p: ntpath.normpath(win_path(p)).rstrip("\\").casefold()
+    if norm(backup) == norm(archive):
+        return True
+    try:
+        return os.path.samefile(backup, local_path(archive))
+    except (OSError, ValueError):
+        return False
+
+
 # Runs in Windows: the archive drive need not be mounted in WSL, and the copy goes at native speed.
 # Copies to <dst>.av1part, checks size and mtime, then renames. Prints one status word.
 ARCHIVE_PS = r"""
@@ -523,6 +557,7 @@ $ErrorActionPreference = 'Stop'
 $src = [IO.FileInfo]::new($env:AV1_SRC); $dst = $env:AV1_DST; $part = $dst + '.av1part'
 function Same($p) { $d = [IO.FileInfo]::new($p); $d.Exists -and $d.Length -eq $src.Length -and
     [math]::Abs(($d.LastWriteTimeUtc - $src.LastWriteTimeUtc).TotalSeconds) -le 2 }
+if ([string]::Equals([IO.Path]::GetFullPath($dst), $src.FullName, 'OrdinalIgnoreCase')) { 'SELF'; exit }
 if ([IO.File]::Exists($dst)) { if (Same $dst) { 'SAME' } else { 'CONFLICT' }; exit }
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($dst))
 if ($drive.AvailableFreeSpace -lt $src.Length + 20GB) { 'NOSPACE'; exit }
@@ -537,6 +572,9 @@ if (-not (Same $part)) { 'BADCOPY'; exit }
 def archive_backups(backup, archive):
     """Move every file under the backup dir to the same relative path under archive (a Windows path).
     The backup copy is deleted only after the archived copy is in place with matching size and mtime."""
+    if same_location(backup, archive):  # each backup would be its own archived copy, then deleted
+        say(f"    archive: skipped, {archive} is the backup folder {backup} itself; backups kept")
+        return
     files = sorted(p for p in backup.rglob("*") if p.is_file()) if backup.is_dir() else []
     enc = base64.b64encode(ARCHIVE_PS.encode("utf-16-le")).decode()
     for p in files:
@@ -564,8 +602,24 @@ def archive_backups(backup, archive):
             say(f"    archive: {rel} -> {archive}" + (" (already there)" if word == "SAME" else ""))
         else:
             why = {"CONFLICT": "a different file with this name is already there",
+                   "SELF": "the archive path is this backup file itself",
                    "NOSPACE": "not enough free space", "BADCOPY": "copy size/mtime mismatch"}.get(word, err)
             say(f"    archive: kept on backup disk, {rel}: {why}")
+
+
+BACKUP_TAKEN = "a file is already at the backup path"
+
+
+def move_to_backup(src, dst):
+    """Move original src to backup path dst. Never replaces a file already there (an earlier backup
+    with the same relative path): returns False and leaves both files as they are."""
+    # shutil.move replaces an existing dst (on Windows by falling back to a copy), so check first;
+    # the run lock keeps another av1batch from writing here in between
+    if os.path.lexists(dst):
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    return True
 
 
 class Archiver:
@@ -638,6 +692,9 @@ def main():
     skip_codecs.discard("none")
     root = args.root.resolve()
     backup = (args.backup_dir or root.with_name(root.name + "_orig")).resolve()
+    if args.archive_dir and same_location(backup, args.archive_dir):
+        sys.exit(f"--archive-dir {args.archive_dir} is the backup folder {backup} itself; the archive step would "
+                 "delete the only copy of each original. Give --archive-dir another folder, or leave it out.")
     work = root / ".av1batch"
     (work / "logs").mkdir(parents=True, exist_ok=True)
     state_path = work / "state.tsv"
@@ -751,6 +808,12 @@ def main():
             say(f"    skip: {final.name} already exists")
             append_state(state_path, rel, "skip_conflict", size)
             continue
+        vr = is_vr(rel, vs)
+        delete = args.delete_original and (args.delete_vr_original or not vr)
+        if not delete and os.path.lexists(backup / rel):  # checked again at the move; this saves the encode
+            say(f"    skip: {BACKUP_TAKEN} ({backup / rel}); move or rename it, then re-run with --retry-failed")
+            append_state(state_path, rel, "fail", size, 0, 0, BACKUP_TAKEN)
+            continue
         free = shutil.disk_usage(src.parent).free
         if free - size < args.min_free_gb * 1e9:
             say(f"\nStopping: only {free / 1e9:.0f} GB free on target disk "
@@ -842,8 +905,6 @@ def main():
 
         st = src.stat()
         os.utime(tmp, (st.st_atime, st.st_mtime))
-        vr = is_vr(rel, vs)
-        delete = args.delete_original and (args.delete_vr_original or not vr)
         if delete:
             # commit the output first, so a crash here never loses both files
             os.replace(tmp, final)
@@ -854,9 +915,11 @@ def main():
                     os.chmod(src, 0o666)  # Windows refuses to delete a read-only file
                     src.unlink()
         else:
-            dst = backup / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
+            if not move_to_backup(src, backup / rel):
+                tmp.unlink(missing_ok=True)
+                say(f"    FAIL: {BACKUP_TAKEN} ({backup / rel}); original left in place, both kept")
+                append_state(state_path, rel, "fail", size, out_size, secs, BACKUP_TAKEN)
+                continue
             tmp.rename(final)
             archiver.start()  # moves this backup on while the next file encodes
         say(f"    output: {final}")
