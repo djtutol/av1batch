@@ -596,13 +596,74 @@ class DupSelfMatch(Tmp):
     def test_stale_cached_hash_of_converted_twins_is_not_ground_for_delete(self):
         # two conversions of same-named, same-size originals the cache says are equal: they are not
         for d, data in (("a/sample.mp4", SRC_BYTES), ("b/sample.mp4", bytes(b ^ 0xFF for b in SRC_BYTES))):
-            self.done(d, len(SRC_BYTES), 10)
+            out = b"output " + d[0].encode()
+            self.done(d, len(SRC_BYTES), len(out), out=out)  # outputs are as recorded: only the originals differ
             self.write(self.backup / d, data)
         outs = [self.write(self.root / d / "sample.mkv", b"output " + d.encode()) for d in ("a", "b")]
         self.stale_cache(self.backup / "a/sample.mp4", self.backup / "b/sample.mp4")
         deleted, rows = self.dups(outs, True)
         self.assertEqual(deleted, [])
         self.assertTrue(all(o.is_file() for o in outs))
+
+    def twins(self, recorded=True, a_out=b"output a", b_out=b"output bb"):
+        """a/sample.mp4 and b/sample.mp4 converted from one original (backups identical), outputs in
+        place; recorded=False writes the rows as runs did before out_md5 was kept."""
+        for d, out in (("a", b"output a"), ("b", b"output bb")):  # sizes differ: no byte-dup scan of them
+            self.done(f"{d}/sample.mp4", len(SRC_BYTES), len(out), out=out if recorded else None)
+            self.write(self.backup / d / "sample.mp4", SRC_BYTES)
+        return [self.write(self.root / "a" / "sample.mkv", a_out), self.write(self.root / "b" / "sample.mkv", b_out)]
+
+    def test_converted_twice_outputs_as_recorded_deduplicated(self):
+        a, b = self.twins()
+        deleted, rows = self.dups([a, b], True)
+        self.assertEqual(deleted, [b])
+        self.assertEqual(a.read_bytes(), b"output a")
+        self.assertEqual([(r[0], r[3], r[4], r[5]) for r in rows], [("converted", "a/sample.mkv", "b/sample.mkv", "deleted")])
+
+    def test_converted_twice_output_not_as_recorded_is_kept(self):
+        # Codex (314f42a): equal originals alone used to delete an output; either output not being the
+        # bytes its run recorded (replaced by another video of that name) now keeps both
+        for a_out, b_out in ((b"output a", b"another video"), (b"another video", b"output bb")):
+            with self.subTest(a=a_out, b=b_out):
+                shutil.rmtree(self.root / "a", ignore_errors=True)
+                shutil.rmtree(self.root / "b", ignore_errors=True)
+                self.state.unlink(missing_ok=True)
+                a, b = self.twins(a_out=a_out, b_out=b_out)
+                deleted, rows = self.dups([a, b], True)
+                self.assertEqual(deleted, [])
+                self.assertEqual((a.read_bytes(), b.read_bytes()), (a_out, b_out))
+                self.assertEqual([r[5] for r in rows], ["kept: not confirmed by reading the files again"])
+
+    def test_converted_twice_without_out_md5_is_kept(self):
+        # rows from before out_md5 (still read): nothing shows the files are those outputs
+        a, b = self.twins(recorded=False)
+        for delete in (False, True):
+            deleted, rows = self.dups([a, b], delete)
+            self.assertEqual(deleted, [])
+            self.assertTrue(a.is_file() and b.is_file())
+        self.assertEqual([r[5] for r in rows], ["kept: not confirmed by reading the files again"])
+
+    def test_converted_twice_unreadable_output_is_kept(self):
+        a, b = self.twins()
+        real = av1batch.md5_file
+
+        def unreadable_b(p):
+            if Path(p) == b:
+                raise OSError(5, "read error")
+            return real(p)
+        with mock.patch.object(av1batch, "md5_file", unreadable_b):
+            deleted, rows = self.dups([a, b], True)
+        self.assertEqual(deleted, [])
+        self.assertTrue(a.is_file() and b.is_file())
+
+    def test_byte_duplicates_still_removed_beside_unproven_twins(self):
+        # ordinary same-bytes copies are removed as before, next to twins that are kept
+        a, b = self.twins(recorded=False)
+        keep = self.write(self.root / "c" / "x.mp4", SRC_BYTES)
+        dup = self.write(self.root / "d" / "deeper" / "x.mp4", SRC_BYTES)
+        deleted, rows = self.dups([keep, dup, a, b], True)
+        self.assertEqual(deleted, [dup])
+        self.assertTrue(keep.is_file() and a.is_file() and b.is_file())
 
     def test_failed_reread_deletes_nothing(self):
         # true duplicates, hashed earlier (cache); reading them again before the delete fails

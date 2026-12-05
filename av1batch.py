@@ -379,10 +379,14 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             if h and out.is_file():
                 by_md5[h].append(out)
                 src_of[out] = d
+        # equal originals say only that the two conversions began alike: each output must also still be
+        # the bytes its run recorded (out_md5), read now; without that record nothing is deleted for it
+        is_output = lambda o, d: bool(out_md5[d]) and fresh_md5(o) == out_md5[d]
         for h, g in by_md5.items():
             if len(g) > 1 and not grouped & set(g):
                 groups.append(("converted", h, sorted(g, key=keep_first), lambda keep, p, h=h, src_of=src_of: (
-                    fresh_orig_md5(src_of[p]) == h and fresh_orig_md5(src_of[keep]) == h)))
+                    fresh_orig_md5(src_of[p]) == h and fresh_orig_md5(src_of[keep]) == h
+                    and is_output(p, src_of[p]) and is_output(keep, src_of[keep]))))
 
     confirmed = {rel(p) for _, _, g, _ in groups for p in g}
     rows = [r for r in rows if r[4] not in confirmed]
