@@ -254,13 +254,14 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
                                  "same name and size, content differs"))
 
     # converted sources: state.tsv keeps their size; the output may have been moved by collect
-    done, status = {}, {}
+    done, out_size, status = {}, {}, {}
     for line in state_path.read_text(encoding="utf-8").splitlines() if state_path.exists() else []:
         f = line.split("\t")
         if len(f) >= 3:
             status[f[0]] = f[1]
             if f[1] == "done":
                 done[f[0]] = int(f[2] or 0)
+                out_size[f[0]] = int(f[3]) if len(f) > 3 and f[3].isdigit() else 0
     by_name = collections.defaultdict(list)
     for p in files:
         by_name[p.name].append(p)
@@ -272,8 +273,10 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             if d == rel(p) or Path(d).name != p.name or dsize != size:
                 continue
             out = root / Path(d).with_suffix(".mkv")
-            # the output may have been moved: look for it by name, but never take p itself for it
-            outs = [o for o in ([out] if out.is_file() else by_name.get(out.name, [])) if not same_file(o, p)]
+            # the output may have been moved (collect): a file of the same name counts as it only with the
+            # output size state.tsv recorded, so neither an unrelated video nor p itself is taken for it
+            outs = [out] if out.is_file() else [o for o in by_name.get(out.name, []) if not same_file(o, p)
+                                                and out_size[d] and o.stat().st_size == out_size[d]]
             h = orig_md5(d, size)
             if h and len(outs) == 1 and h == md5(p):
                 groups.append(("converted", h, [outs[0], p]))
@@ -302,12 +305,18 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
     confirmed = {rel(p) for _, _, g in groups for p in g}
     rows = [r for r in rows if r[4] not in confirmed]
 
-    deleted, dup_bytes = [], 0
+    # a path met in several groups is listed for removal once at most, and a file listed for removal is
+    # never another group's keeper (nor the other way round): no double delete, no copy left keepless
+    deleted, dup_bytes, gone, kept = [], 0, set(), set()
     for kind, h, g in groups:
         keep = g[0]
+        if keep in gone:
+            continue
         for p in g[1:]:
-            if same_file(keep, p):  # one file is never its own duplicate
+            if same_file(keep, p) or p in gone or p in kept:  # one file is never its own duplicate
                 continue
+            gone.add(p)
+            kept.add(keep)
             result = "kept (report only)"
             size = p.stat().st_size
             dup_bytes += size
@@ -326,7 +335,7 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
         f.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} kind\tmd5\tsize_gb\tkeep\tduplicate\tresult\n")
         for r in rows:
             f.write("\t".join(r) + "\n")
-    n = sum(len(g) - 1 for _, _, g in groups)
+    n = len(gone)
     say(f"duplicates: {n} file(s), {dup_bytes / 1e9:.1f} GB" + (f", {len(deleted)} deleted" if delete else "")
         + (f", {sum(r[0] == 'unconfirmed' for r in rows)} unconfirmed" if any(r[0] == "unconfirmed" for r in rows) else "")
         + f" -> {work / 'duplicates.tsv'}")
@@ -534,7 +543,8 @@ def local_path(winpath):
     if os.name == "nt":
         return Path(winpath)
     m = re.match(r"([A-Za-z]):[\\/]*(.*)", str(winpath))
-    return Path(f"/mnt/{m.group(1).lower()}", *re.split(r"[\\/]+", m.group(2))) if m else Path(winpath)
+    return Path(f"/mnt/{m.group(1).lower()}", *re.split(r"[\\/]+", m.group(2))) if m \
+        else Path(str(winpath).replace("\\", "/"))
 
 
 def same_location(backup, archive):
@@ -557,8 +567,12 @@ $ErrorActionPreference = 'Stop'
 $src = [IO.FileInfo]::new($env:AV1_SRC); $dst = $env:AV1_DST; $part = $dst + '.av1part'
 function Same($p) { $d = [IO.FileInfo]::new($p); $d.Exists -and $d.Length -eq $src.Length -and
     [math]::Abs(($d.LastWriteTimeUtc - $src.LastWriteTimeUtc).TotalSeconds) -le 2 }
-if ([string]::Equals([IO.Path]::GetFullPath($dst), $src.FullName, 'OrdinalIgnoreCase')) { 'SELF'; exit }
-if ([IO.File]::Exists($dst)) { if (Same $dst) { 'SAME' } else { 'CONFLICT' }; exit }
+# $p is the source file itself (other spelling, junction, hard link) when it cannot be opened while the
+# source is held open without sharing; a file another program holds open also counts, and is left alone
+function IsSrc($p) { $h = [IO.File]::Open($src.FullName, 'Open', 'Read', 'None')
+    try { ([IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')).Close(); $false }
+    catch [IO.IOException] { $true } finally { $h.Close() } }
+if ([IO.File]::Exists($dst)) { if (IsSrc $dst) { 'SELF' } elseif (Same $dst) { 'SAME' } else { 'CONFLICT' }; exit }
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($dst))
 if ($drive.AvailableFreeSpace -lt $src.Length + 20GB) { 'NOSPACE'; exit }
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
@@ -580,6 +594,9 @@ def archive_backups(backup, archive):
     for p in files:
         rel = p.relative_to(backup).as_posix()
         dst = archive + "\\" + rel.replace("/", "\\")
+        if same_file(p, local_path(dst)):  # e.g. a junction in the archive leading back into the backup
+            say(f"    archive: kept on backup disk, {rel}: the archive path is this backup file itself")
+            continue
         env = {**os.environ, "AV1_SRC": win_path(p), "AV1_DST": dst, "WSLENV": "AV1_SRC:AV1_DST"}
         try:
             # a copy at 10 MB/s plus 10 min; a PowerShell that hangs after copying is given up on
@@ -602,7 +619,7 @@ def archive_backups(backup, archive):
             say(f"    archive: {rel} -> {archive}" + (" (already there)" if word == "SAME" else ""))
         else:
             why = {"CONFLICT": "a different file with this name is already there",
-                   "SELF": "the archive path is this backup file itself",
+                   "SELF": "the archive path is this backup file itself (or is held open by another program)",
                    "NOSPACE": "not enough free space", "BADCOPY": "copy size/mtime mismatch"}.get(word, err)
             say(f"    archive: kept on backup disk, {rel}: {why}")
 
@@ -613,12 +630,44 @@ BACKUP_TAKEN = "a file is already at the backup path"
 def move_to_backup(src, dst):
     """Move original src to backup path dst. Never replaces a file already there (an earlier backup
     with the same relative path): returns False and leaves both files as they are."""
-    # shutil.move replaces an existing dst (on Windows by falling back to a copy), so check first;
-    # the run lock keeps another av1batch from writing here in between
-    if os.path.lexists(dst):
-        return False
+    # Not shutil.move: it replaces an existing dst (on Windows by falling back to a copy), and a check
+    # before it leaves a window for another process (another root sharing the backup folder) to write
+    # there. Each step below fails by itself when dst exists, however late dst appeared.
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(src), str(dst))
+    try:
+        if os.name == "nt":
+            os.rename(src, dst)  # on Windows a rename never replaces
+            return True
+        os.link(src, dst)  # elsewhere rename does replace; a hard link does not
+    except FileExistsError:
+        return False
+    except OSError:  # another volume, or no hard links on this file system: copy below
+        pass
+    else:
+        try:
+            src.unlink()
+        except OSError:
+            dst.unlink()  # the link just made; src is still in place
+            raise
+        return True
+    try:
+        fo = open(dst, "xb")  # exclusive create: fails if anything is at dst
+    except FileExistsError:
+        return False
+    try:
+        with fo, open(src, "rb") as fi:
+            shutil.copyfileobj(fi, fo, 8 << 20)
+        shutil.copystat(src, dst)
+        if os.path.getsize(dst) != os.path.getsize(src):
+            raise OSError(f"backup copy of {src} is incomplete")
+        try:
+            src.unlink()
+        except PermissionError:
+            os.chmod(src, 0o666)  # Windows refuses to delete a read-only file
+            src.unlink()
+    except BaseException:
+        dst.unlink(missing_ok=True)  # only the copy this call created; src is still in place
+        raise
     return True
 
 
@@ -915,10 +964,14 @@ def main():
                     os.chmod(src, 0o666)  # Windows refuses to delete a read-only file
                     src.unlink()
         else:
-            if not move_to_backup(src, backup / rel):
+            try:
+                why = None if move_to_backup(src, backup / rel) else BACKUP_TAKEN
+            except OSError as e:
+                why = f"backup move failed: {e}"
+            if why:
                 tmp.unlink(missing_ok=True)
-                say(f"    FAIL: {BACKUP_TAKEN} ({backup / rel}); original left in place, both kept")
-                append_state(state_path, rel, "fail", size, out_size, secs, BACKUP_TAKEN)
+                say(f"    FAIL: {why} ({backup / rel}); original left in place")
+                append_state(state_path, rel, "fail", size, out_size, secs, why)
                 continue
             tmp.rename(final)
             archiver.start()  # moves this backup on while the next file encodes
