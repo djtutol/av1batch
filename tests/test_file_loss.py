@@ -3,7 +3,7 @@
 ffmpeg/ffprobe are replaced by stubs, so no real video, encoder or batch folder is needed.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import hashlib, os, shutil, subprocess, sys, tempfile, unittest
+import hashlib, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -560,6 +560,71 @@ class DupSelfMatch(Tmp):
         self.assertTrue(keep.is_file())
         self.assertFalse(dup.exists())
         self.assertEqual([r[0] for r in rows], ["same"])
+
+    def stale_cache(self, *paths, h="0123456789abcdef0123456789abcdef"):
+        """hash_cache.json entries giving these files one MD5 for their current size and mtime: the
+        value a cache keeps when a file is replaced by one of the same name, size and mtime."""
+        cache = {str(p): [p.stat().st_size, int(p.stat().st_mtime), h] for p in paths}
+        (self.work / "hash_cache.json").write_text(json.dumps(cache), encoding="utf-8")
+
+    def test_stale_cached_hash_is_not_ground_for_dup_delete(self):
+        # two same-size files with other bytes, which the cache says are equal
+        keep = self.write(self.root / "a" / "x.mp4", SRC_BYTES)
+        other = bytes(b ^ 0xFF for b in SRC_BYTES)
+        dup = self.write(self.root / "b" / "deeper" / "x.mp4", other)
+        self.stale_cache(keep, dup)
+        deleted, rows = self.dups([keep, dup], True)
+        self.assertEqual(deleted, [])
+        self.assertEqual(keep.read_bytes(), SRC_BYTES)
+        self.assertEqual(dup.read_bytes(), other)
+        self.assertEqual([r[5] for r in rows], ["kept: not confirmed by reading the files again"])
+        self.assertNotIn("dup_deleted", self.state.read_text(encoding="utf-8") if self.state.exists() else "")
+
+    def test_stale_cached_original_hash_is_not_ground_for_delete(self):
+        # the cache says other/sample.mp4 has the bytes of old/sample.mp4's original: it has not
+        self.done("old/sample.mp4", len(SRC_BYTES), len(b"av1 output"), out=b"av1 output")
+        orig = self.write(self.backup / "old" / "sample.mp4", SRC_BYTES)
+        out = self.write(self.root / "moved" / "sample.mkv", b"av1 output")
+        other = bytes(b ^ 0xFF for b in SRC_BYTES)
+        copy = self.write(self.root / "other" / "sample.mp4", other)
+        self.stale_cache(orig, copy)
+        deleted, rows = self.dups([copy, out], True)
+        self.assertEqual(deleted, [])
+        self.assertEqual(copy.read_bytes(), other)
+        self.assertTrue(out.is_file())
+
+    def test_stale_cached_hash_of_converted_twins_is_not_ground_for_delete(self):
+        # two conversions of same-named, same-size originals the cache says are equal: they are not
+        for d, data in (("a/sample.mp4", SRC_BYTES), ("b/sample.mp4", bytes(b ^ 0xFF for b in SRC_BYTES))):
+            self.done(d, len(SRC_BYTES), 10)
+            self.write(self.backup / d, data)
+        outs = [self.write(self.root / d / "sample.mkv", b"output " + d.encode()) for d in ("a", "b")]
+        self.stale_cache(self.backup / "a/sample.mp4", self.backup / "b/sample.mp4")
+        deleted, rows = self.dups(outs, True)
+        self.assertEqual(deleted, [])
+        self.assertTrue(all(o.is_file() for o in outs))
+
+    def test_failed_reread_deletes_nothing(self):
+        # true duplicates, hashed earlier (cache); reading them again before the delete fails
+        keep = self.write(self.root / "a" / "x.mp4", SRC_BYTES)
+        dup = self.write(self.root / "b" / "deeper" / "x.mp4", SRC_BYTES)
+        self.stale_cache(keep, dup, h=hashlib.md5(SRC_BYTES).hexdigest())
+        with mock.patch.object(av1batch, "md5_file", side_effect=OSError(5, "read error")):
+            deleted, rows = self.dups([keep, dup], True)
+        self.assertEqual(deleted, [])
+        self.assertTrue(keep.is_file() and dup.is_file())
+        deleted, rows = self.dups([keep, dup], True)  # once it reads, the duplicate goes as before
+        self.assertEqual(deleted, [dup])
+        self.assertTrue(keep.is_file())
+
+    def test_correct_cached_hash_still_deletes_after_reread(self):
+        # a cache entry that is right does not block the delete: the read confirms it
+        keep = self.write(self.root / "a" / "x.mp4", SRC_BYTES)
+        dup = self.write(self.root / "b" / "deeper" / "x.mp4", SRC_BYTES)
+        self.stale_cache(keep, dup, h=hashlib.md5(SRC_BYTES).hexdigest())
+        deleted, rows = self.dups([keep, dup], True)
+        self.assertEqual(deleted, [dup])
+        self.assertEqual([r[5] for r in rows], ["deleted"])
 
     def test_copy_of_converted_original_still_deduplicated(self):
         # old/sample.mp4 was converted and its output later moved; other/sample.mp4 is a copy of the original

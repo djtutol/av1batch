@@ -269,6 +269,26 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
         ids[p] = file_id(st)
         return cached(str(p), st.st_size, int(st.st_mtime), lambda: md5_file(p))
 
+    def fresh_md5(p):
+        """MD5 read from p's bytes now, never from the cache (whose entry a file of the same name, size
+        and mtime would reuse): the ground for a delete. None if unreadable or changed while read."""
+        try:
+            before = file_id(p.stat())
+            h = md5_file(p)
+            if file_id(p.stat()) != before:
+                return None
+        except OSError:
+            return None
+        ids[p] = before  # remove_verified then deletes only this file, as it was read
+        return h
+
+    def fresh_orig_md5(d):
+        """fresh_md5 of the original of converted file d (backup dir, else read in the archive)."""
+        orig = backup / d
+        if orig.is_file():
+            return fresh_md5(orig)
+        return win_md5(archive + "\\" + d.replace("/", "\\")) if archive else None
+
     def orig_md5(d, size):
         """MD5 of the original of converted file d, from the backup dir or the archive."""
         orig = backup / d
@@ -281,7 +301,9 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
 
     rel = lambda p: p.relative_to(root).as_posix()
     keep_first = lambda p: (p.relative_to(root).parts[0].lower() != "vr", len(p.parts), rel(p))
-    rows, groups = [], []  # groups: (kind, md5, [keep, *remove])
+    # groups: (kind, md5, [keep, *remove], check); check(keep, p) re-reads the files a delete of p
+    # relies on and tells whether they still show p is a duplicate (the md5s above may be cached)
+    rows, groups = [], []
     by_size = collections.defaultdict(list)
     for p in files:
         by_size[p.stat().st_size].append(p)
@@ -293,7 +315,8 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             by_md5[md5(p)].append(p)
         for h, g in by_md5.items():
             if len(g) > 1:
-                groups.append(("same", h, sorted(g, key=keep_first)))
+                groups.append(("same", h, sorted(g, key=keep_first),
+                               lambda keep, p, h=h: fresh_md5(p) == h and fresh_md5(keep) == h))
         if len(by_md5) > 1:  # same name and size but other bytes: maybe a damaged copy, left to a person
             for name in {p.name for p in ps}:
                 g = sorted((p for p in ps if p.name == name), key=keep_first)
@@ -333,7 +356,10 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
                 else [o for o in by_name.get(out.name, []) if proven(o)]
             h = orig_md5(d, size)
             if h and len(outs) == 1 and h == md5(p):
-                groups.append(("converted", h, [outs[0], p]))
+                # p is a copy of d's original; the output kept must be d's (out_md5), when that is known
+                groups.append(("converted", h, [outs[0], p], lambda keep, p, h=h, d=d: (
+                    fresh_md5(p) == h and fresh_orig_md5(d) == h
+                    and (not out_md5[d] or fresh_md5(keep) == out_md5[d]))))
             else:
                 why = "original not found" if not h else "content differs" if h != md5(p) else "output not found"
                 rows.append(("unconfirmed", h or "", f"{size / 1e9:.2f}", d, rel(p), why))
@@ -342,27 +368,29 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
     twins = collections.defaultdict(list)
     for d, dsize in done.items():
         twins[(Path(d).name, dsize)].append(d)
-    grouped = {p for _, _, g in groups for p in g}
+    grouped = {p for _, _, g, _ in groups for p in g}
     for (name, dsize), ds in twins.items():
         if len(ds) < 2:
             continue
-        by_md5 = collections.defaultdict(list)
+        by_md5, src_of = collections.defaultdict(list), {}
         for d in ds:
             out = root / Path(d).with_suffix(".mkv")
             h = orig_md5(d, dsize)
             if h and out.is_file():
                 by_md5[h].append(out)
+                src_of[out] = d
         for h, g in by_md5.items():
             if len(g) > 1 and not grouped & set(g):
-                groups.append(("converted", h, sorted(g, key=keep_first)))
+                groups.append(("converted", h, sorted(g, key=keep_first), lambda keep, p, h=h, src_of=src_of: (
+                    fresh_orig_md5(src_of[p]) == h and fresh_orig_md5(src_of[keep]) == h)))
 
-    confirmed = {rel(p) for _, _, g in groups for p in g}
+    confirmed = {rel(p) for _, _, g, _ in groups for p in g}
     rows = [r for r in rows if r[4] not in confirmed]
 
     # a path met in several groups is listed for removal once at most, and a file listed for removal is
     # never another group's keeper (nor the other way round): no double delete, no copy left keepless
     deleted, dup_bytes, gone, kept = [], 0, set(), set()
-    for kind, h, g in groups:
+    for kind, h, g, check in groups:
         keep = g[0]
         if keep in gone:
             continue
@@ -378,7 +406,10 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
                 ids.setdefault(f, file_id(f.stat()))
             # deleted only if p is still the file checked, and keep still the file it was compared with
             keep_same = lambda: file_id(os.stat(keep)) == ids[keep]
-            if delete and not remove_verified(p, ids[p], also=keep_same):
+            if delete and not check(keep, p):  # read again now; a failed or differing read deletes nothing
+                result = "kept: not confirmed by reading the files again"
+                say(f"    dup: kept {rel(p)}, reading it and {rel(keep)} again did not confirm a duplicate")
+            elif delete and not remove_verified(p, ids[p], also=keep_same):
                 result = "kept: changed since it was checked"
                 say(f"    dup: kept {rel(p)}, it or {rel(keep)} changed since it was checked")
             elif delete:
