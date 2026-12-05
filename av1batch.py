@@ -973,7 +973,24 @@ def main():
                 say(f"    FAIL: {why} ({backup / rel}); original left in place")
                 append_state(state_path, rel, "fail", size, out_size, secs, why)
                 continue
-            tmp.rename(final)
+            try:
+                tmp.rename(final)
+            except OSError as e:
+                # the original is already in the backup: put it back, so a retry finds it where it was
+                # (a re-run deletes the leftover temp output anyway)
+                tmp.unlink(missing_ok=True)
+                try:
+                    restored = move_to_backup(backup / rel, src)
+                except OSError:
+                    restored = False
+                why = f"output rename failed: {e}"
+                if restored:
+                    say(f"    FAIL: {why}; original moved back to {src}")
+                    append_state(state_path, rel, "fail", size, out_size, secs, why)
+                else:
+                    say(f"    FAIL: {why}; original kept at {backup / rel}, move it back by hand")
+                    append_state(state_path, rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
+                continue
             archiver.start()  # moves this backup on while the next file encodes
         say(f"    output: {final}")
         say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))

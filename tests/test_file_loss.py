@@ -149,18 +149,50 @@ class BackupCollision(Tmp):
         self.assertTrue((self.root / "sample.mkv").is_file())
         self.assertEqual(state_rows(self.root)[-1][:2], ["sample.mp4", "done"])
 
-    def test_failed_output_rename_leaves_original_in_backup(self):
-        # pre-existing order, checked so the new move does not make it worse: the original is in the
-        # backup, byte for byte, when publishing the output fails right after the move
+    def refuse_output_rename(self):
         real = Path.rename
 
         def refuse_final(path, target):
             if Path(target) == self.root / "sample.mkv":
                 raise PermissionError(13, "output in use")
             return real(path, target)
-        with mock.patch.object(Path, "rename", refuse_final), self.assertRaises(PermissionError):
+        return mock.patch.object(Path, "rename", refuse_final)
+
+    def test_failed_output_rename_puts_original_back_then_retry(self):
+        # the original was already in the backup when publishing the output failed: it goes back to
+        # its place, the run carries on, and --retry-failed converts it
+        mtime = self.src.stat().st_mtime
+        with self.refuse_output_rename():
+            self.convert()
+        self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+        self.assertAlmostEqual(self.src.stat().st_mtime, mtime, delta=2)
+        self.assertFalse(self.backup.exists())
+        self.assertFalse((self.root / "sample.mkv").exists())
+        self.assertEqual(list(self.root.glob("*" + av1batch.TMP_SUFFIX)), [])
+        row = state_rows(self.root)[-1]
+        self.assertEqual(row[:2], ["sample.mp4", "fail"])
+        self.assertIn("output rename failed", row[-1])
+
+        self.convert("--retry-failed")
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+        self.assertTrue((self.root / "sample.mkv").is_file())
+        self.assertEqual(state_rows(self.root)[-1][:2], ["sample.mp4", "done"])
+
+    def test_failed_output_rename_and_failed_restore_keeps_backup(self):
+        # if the original cannot go back either, it stays in the backup and state.tsv says where
+        real = av1batch.move_to_backup
+
+        def no_restore(src, dst):
+            if Path(dst) == self.src:
+                raise PermissionError(13, "folder locked")
+            return real(src, dst)
+        with self.refuse_output_rename(), mock.patch.object(av1batch, "move_to_backup", no_restore):
             self.convert()
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+        self.assertEqual(list(self.root.glob("*" + av1batch.TMP_SUFFIX)), [])
+        row = state_rows(self.root)[-1]
+        self.assertEqual(row[:2], ["sample.mp4", "fail"])
+        self.assertIn(str(self.backup), row[-1])
 
     def test_move_to_backup_copy_path(self):
         # the path taken across volumes (and where hard links are missing): exclusive create, no replace
