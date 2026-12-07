@@ -66,7 +66,13 @@ ls /mnt/d/Videos_orig/sub/      # clip.mkv still listed: it was not moved
 ```
 
 - The restored original stays `done` in `state.tsv`, so a re-run does not convert it again; the set-aside `clip.av1.mkv` is already AV1 and is skipped. Delete it yourself if you do not want it.
-- With `--archive-dir`, the original is under that folder instead of `_orig`.
+- Where the original is now: the **last** line for that file in `<folder>\.av1batch\originals.tsv` (columns: path, `backup`/`archive`/`deleted`, location, size). Use that location instead of `D:\Videos_orig\...` above.
+  ```powershell
+  Select-String -LiteralPath 'D:\Videos\.av1batch\originals.tsv' -SimpleMatch 'sub/clip.mkv' | Select-Object -Last 1
+  ```
+  - Moved on with `--archive-dir`: it says `archive` and the full archive path, the same as the log's `archive: <file> -> <path>` line.
+  - If the archive step could not move it (another file of that name already there, not enough space), the original stays in `_orig` and the record stays `backup` (log: `archive: kept on backup disk`). A same-named file in the archive folder is then not this original; do not restore from it.
+  - Files converted before this record existed: use the log's `original:` line and any `archive:` line after it.
 
 ## Reading the space report
 

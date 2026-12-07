@@ -83,7 +83,13 @@ ls /mnt/d/Videos_orig/sub/      # clip.mkv 가 남아 있으면 옮겨지지 않
 ```
 
 - 되돌린 원본은 `state.tsv` 에 `done` 으로 남아 있어 다시 실행해도 변환하지 않습니다. 비켜 둔 `clip.av1.mkv` 는 이미 AV1 이라 건너뜁니다. 필요 없으면 직접 지우세요.
-- `--archive-dir` 를 썼다면 원본은 `_orig` 대신 그 폴더의 같은 경로에 있습니다.
+- 원본이 지금 어디 있는지는 `<폴더>\.av1batch\originals.tsv` 에서 그 파일의 **마지막 줄**로 확인합니다. 열은 경로, 상태(`backup`·`archive`·`deleted`), 원본 위치, 크기입니다. 위 예의 `D:\Videos_orig\...` 대신 이 위치를 쓰세요.
+  ```powershell
+  Select-String -LiteralPath 'D:\Videos\.av1batch\originals.tsv' -SimpleMatch 'sub/clip.mkv' | Select-Object -Last 1
+  ```
+  - `--archive-dir` 로 옮겨졌으면 `archive` 와 아카이브 쪽 전체 경로가 적힙니다. 로그의 `archive: <파일> -> <경로>` 줄도 같은 경로입니다.
+  - 아카이브에 이름이 같은 다른 파일이 있거나 공간이 모자라 옮기지 못하면, 원본은 `_orig` 에 남고 기록도 `backup` 그대로입니다(로그 `archive: kept on backup disk`). 이때 아카이브 폴더의 같은 이름 파일은 이 원본이 아니니 되돌리는 데 쓰지 마세요.
+  - 이 기록 파일이 생기기 전에 변환한 파일은 로그의 `original:` 줄과 그 뒤의 `archive:` 줄로 찾습니다.
 
 ## 준비물
 
@@ -313,8 +319,11 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 | 줄 | 뜻 |
 |---|---|
 | `완료 N개 · 영상 A → B GB (−C GB, %)` | `state.tsv` 에 기록된 모든 실행의 변환 전후 크기 합. 영상이 줄어든 양이며 디스크 여유 공간 변화가 아님 |
-| `원본 보관 N개 X GB (같은 드라이브)` | 변환된 파일의 원본 중 지금 백업 폴더에 있는 것. 같은 드라이브면 그만큼 공간을 계속 차지함. 백업 폴더는 마지막 실행 로그의 `backup_dir=` 에서 읽음 |
+| `원본 보관 N개 X GB (같은 드라이브)` · `아카이브 N개` · `위치 확인 불가 N개` · `기록된 위치에 없음 N개` | 변환된 파일의 원본이 지금 어디 있는지, `originals.tsv` 에 기록된 위치를 확인한 결과. 백업 폴더가 실행마다 달라도 각각 셈. 백업에 있는 원본 중 같은 드라이브에 있는 것은 그만큼 공간을 계속 차지함. 드라이브에 접근할 수 없으면(마운트되지 않은 아카이브 등) `위치 확인 불가` 로 셈. 기록이 생기기 전의 변환은 로그에 나온 백업 폴더들에서 찾고, 없으면 `위치 확인 불가` |
 | `여유 N GB (지금)` | 변환 폴더 드라이브의 현재 여유 공간(측정값). 백업이 다른 드라이브면 그 드라이브 여유도 표시 |
+| `전체 남은 시간` | 마지막 실행의 인코더 설정으로 끝낸 파일에서 잰 속도로 계산. SVT 로 아직 끝낸 파일이 없으면 GPU 속도를 빌려 쓰지 않고 `알 수 없음` 으로 표시 |
+
+`--collect-vr` 로 파일을 옮기면 `state.tsv` 에 `moved from` 줄이 생기지만, 변환 개수와 영상 감소량에는 넣지 않습니다.
 
 설정은 Claude Code 사용자 설정 파일(Windows `%USERPROFILE%\.claude\settings.json`, 그 밖 `~/.claude/settings.json`)에 두 항목을 넣습니다. 이미 있는 `env` 나 `pluginConfigs` 가 있으면 그 안에 항목만 추가합니다.
 

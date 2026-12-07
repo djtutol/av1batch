@@ -4,6 +4,8 @@
 Work is counted in pixels (width x height x fps x duration), since NVENC time tracks that.
 The encode rate per preset comes from finished files (pixels over encode seconds in state.tsv);
 status.py adds a per-file overhead for sample estimate and verify. Probes are cached in probe_cache.json.
+Rates are kept per encoder setting: NVENC presets p1..p7, SVT as svt<preset>. Pending work is classed with
+the encoder of the last run, so SVT work is never timed with an NVENC rate; the plan records that encoder.
 """
 import json, os, re, shutil, subprocess, sys, time
 
@@ -42,6 +44,18 @@ def save(path, obj):
     os.replace(tmp, path)
 
 
+def run_encoder(lines):
+    """(encoder, svt preset) of the last run, from its 'encoder=' line; NVENC before any run (the old default)."""
+    enc, preset = "nvenc", "6"
+    for l in lines:
+        m = re.match(r"\s*encoder=(\w+)", l[20:])
+        if m:
+            enc = m.group(1)
+            pm = re.search(r"preset=(\d+)", l)
+            preset = pm.group(1) if pm else "6"
+    return enc, preset
+
+
 def main():
     try:
         cache = json.load(open(CACHE, encoding="utf-8"))
@@ -78,6 +92,11 @@ def main():
             c = cache[rel] = [st.st_size, int(st.st_mtime), *(pr or [None, 0, 0, 0, 0])]
         return c
 
+    try:
+        lines = open(LOG, encoding="utf-8").read().splitlines()
+    except OSError:
+        lines = []
+    encoder, svt_preset = run_encoder(lines)
     work = {}  # rel -> [pixels, preset, size in GB]
     for i, path in enumerate(files):
         rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
@@ -87,16 +106,13 @@ def main():
         if not c or c[0] <= 1_000_000 or c[2] in SKIP_CODECS or c[2] is None:
             continue
         w, h, fps, dur = c[3:7]
-        work[rel] = [w * h * fps * dur, "p1" if max(w, h) >= 2560 else "p2", c[0] / 1e9]
+        key = ("p1" if max(w, h) >= 2560 else "p2") if encoder == "nvenc" else "svt" + svt_preset
+        work[rel] = [w * h * fps * dur, key, c[0] / 1e9]
         if i % 50 == 0:
             save(CACHE, cache)
 
     # rate per preset: preset from the log, pixels from the output .mkv, encode seconds from state.tsv
     px, secs, cur = {}, {}, None
-    try:
-        lines = open(LOG, encoding="utf-8").read().splitlines()
-    except OSError:
-        lines = []
     for l in lines:
         try:
             t = time.mktime(time.strptime(l[:19], "%Y-%m-%d %H:%M:%S"))
@@ -108,6 +124,8 @@ def main():
             cur = {"rel": m.group(1)}
         elif cur and ", preset p" in msg:
             cur["preset"] = msg.split()[-1]
+        elif cur and ", svt preset " in msg:
+            cur["preset"] = "svt" + msg.split()[-1]
         elif cur and msg.strip().startswith("done:") and "preset" in cur:
             out = os.path.join(ROOT, os.path.splitext(cur["rel"])[0] + ".mkv")
             c = info(out) if os.path.exists(out) else None
@@ -118,7 +136,7 @@ def main():
             cur = None
     rate = {p: px[p] / secs[p] for p in px if secs[p] > 0}
     save(CACHE, cache)
-    save(PLAN, {"updated": time.time(), "work": work, "rate": rate})
+    save(PLAN, {"updated": time.time(), "work": work, "rate": rate, "encoder": encoder})
 
 
 if __name__ == "__main__":

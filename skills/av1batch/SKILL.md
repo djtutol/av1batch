@@ -43,7 +43,8 @@ Only one real run per root is allowed. A second one exits with "Another av1batch
 ## Progress, stop, resume
 
 - Log: `<root>/.av1batch/av1batch.log`. Show the last lines: the current `[i/N] file` line, then `done:`, `skip:` or `FAIL` lines.
-- Per-file results: `<root>/.av1batch/state.tsv`, tab separated: path, status, source bytes, output bytes, ratio, encode seconds, note. To summarize, count rows by status, and add up the source and output bytes of the `done` rows. That difference is the video size reduction over all runs, not free space gained.
+- Per-file results: `<root>/.av1batch/state.tsv`, tab separated: path, status, source bytes, output bytes, ratio, encode seconds, note. To summarize, count rows by status, and add up the source and output bytes of the `done` rows. That difference is the video size reduction over all runs, not free space gained. Leave out `done` rows whose note starts with `moved from `: `--collect-vr` wrote them for a file it moved, not a conversion.
+- Where each original is now: `<root>/.av1batch/originals.tsv`, tab separated: path, `deleted`|`backup`|`archive`, location, source bytes; the last row for a path is current. Use it, not a guessed `_orig` or archive path, when telling the user where an original is or how to restore it. An archive conflict leaves the original in the backup folder, and the record says `backup`. Files converted before this record existed: read the log's `original:` and `archive:` lines.
 - Status values:
   - `done`: converted.
   - `skip_av1`: already AV1.

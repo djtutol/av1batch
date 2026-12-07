@@ -87,6 +87,18 @@ def is_vr(rel, vs):
     return "vr" in rel.lower() or (w >= 3840 and w == 2 * h) or (w >= 2160 and w == h)
 
 
+MOVED = "moved from "  # note of a state.tsv row written for a file collect_group moved; it is not a conversion
+
+ORIGINALS = "originals.tsv"  # where each converted file's original went: rel, deleted|backup|archive, path, size
+LEDGER_LOCK = threading.Lock()
+
+
+def record_original(work, rel, where, path, size):
+    """Append where the original of rel is now; the last row for rel is the current one."""
+    with LEDGER_LOCK, (work / ORIGINALS).open("a", encoding="utf-8") as f:
+        f.write("\t".join((rel, where, str(path), str(size))) + "\n")
+
+
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
 NAME_KEY = re.compile(r"(?<![a-z])([a-z]{2,})[-_ ]?(\d{2,5})(?!\d)", re.I)
 
@@ -144,9 +156,10 @@ def collect_group(root, key, dirs, state, state_path):
             continue
         p.rename(dst)  # same drive: a rename
         rel, new_rel = p.relative_to(root).as_posix(), dst.relative_to(root).as_posix()
-        if rel in state:  # keep its result, so a moved skip/fail is not tried again
+        if rel in state:  # keep its result, so a moved skip/fail is not tried again. A move, not a conversion:
+            # readers leave rows noted MOVED out of conversion totals (the row at rel keeps the sizes)
             state[new_rel] = state[rel]
-            append_state(state_path, new_rel, state[rel], dst.stat().st_size, 0, 0, f"moved from {rel}")
+            append_state(state_path, new_rel, state[rel], dst.stat().st_size, 0, 0, f"{MOVED}{rel}")
         moved += 1
     for d in folders - {target}:
         try:
@@ -705,9 +718,11 @@ try { Archive } finally { $s.Close() }
 """
 
 
-def archive_backups(backup, archive):
+def archive_backups(backup, archive, on_done=None):
     """Move every file under the backup dir to the same relative path under archive (a Windows path).
-    The backup copy is deleted only after the archived copy is in place with the same bytes (MD5)."""
+    The backup copy is deleted only after the archived copy is in place with the same bytes (MD5).
+    on_done(rel, word, dst, size) is called for each file that left the backup: word 'OK' (copied to the
+    archive) or 'SAME' (the archive already held these bytes, so nothing new was written there)."""
     if same_location(backup, archive):  # each backup would be its own archived copy, then deleted
         say(f"    archive: skipped, {archive} is the backup folder {backup} itself; backups kept")
         return
@@ -750,7 +765,9 @@ def archive_backups(backup, archive):
                     d.rmdir()
             except OSError:
                 pass
-            say(f"    archive: {rel} -> {archive}" + (" (already there)" if word == "SAME" else ""))
+            say(f"    archive: {rel} -> {dst}" + (" (already there)" if word == "SAME" else ""))
+            if on_done:
+                on_done(rel, word, dst, size)
             continue
         if q.exists() and not move_to_backup(q, p):  # back under its name, never over a new file at p
             say(f"    archive: {rel} kept as {q.name}: a new file is at {p.name}")
@@ -926,6 +943,19 @@ def volume_of(path):
     return None
 
 
+def dev_of(path):
+    """(volume id, the existing folder it was read from) for path or its nearest existing parent, following
+    links and junctions, so a folder mounted from another drive reports that drive; None if unreadable."""
+    p = Path(path)
+    for q in (p, *p.parents):
+        try:
+            if q.exists():
+                return os.stat(q).st_dev, q
+        except OSError:
+            return None
+    return None
+
+
 def drive_visible(path):
     """True when the drive of path (a local_path of a Windows path) is itself reachable here. In WSL an
     unmounted E: has no /mnt/e mount, and measuring a parent folder would measure another disk."""
@@ -937,85 +967,120 @@ class Space:
     """What one run did to disk space, kept apart: the logical video reduction (sum of original minus output
     size), where the originals went, the free-space change expected on each drive from those sizes, and the
     change observed there (free space at start and end, which also counts any other writes meanwhile).
-    Drives are told apart by volume id, so a drive holding both the folder and the backup counts once.
-    Only this run's files are counted, never earlier runs' rows in state.tsv."""
+    Each path that takes part (the folder of every source and its output, every backup path, the archive) is
+    charged to its own volume, so a folder mounted from another drive (a junction) counts on that drive, and
+    a drive holding several of them counts once. A volume that cannot be read keeps a line of its own,
+    marked not available. Only this run's files are counted, never earlier runs' rows in state.tsv."""
 
-    def __init__(self, root, backup, archive):
-        self.places = [("root", root), ("backup", backup)]
-        self.labels = {"root": str(root), "backup": str(backup), "archive": archive}
+    def __init__(self, places, archive=None):
+        """places: (label, path) pairs whose drives are sampled now, before anything is moved."""
+        self.vols = collections.OrderedDict()  # key -> {"labels", "path", "start"}
+        self.lock = threading.Lock()
+        self.expect = collections.defaultdict(int)
+        self.files = self.src = self.out = self.deleted = self.archived = self.already = 0
+        self.backed = {}  # rel -> (size, volume key of its backup path)
+        self.archive = archive
+        for label, path in places:
+            self.key(path, label)
+        self.archive_key = None
         if archive:
             arch = local_path(archive)
-            self.places.append(("archive", arch if drive_visible(arch) else None))
-        self.archive = archive
-        self.start = {name: volume_of(path) for name, path in self.places}
-        self.files, self.src, self.out, self.deleted, self.backed = 0, 0, 0, 0, []
+            self.archive_key = self.key(arch, archive) if drive_visible(arch) else self.unknown(archive)
 
-    def converted(self, rel, size, out_size, deleted):
-        self.files += 1
-        self.src += size
-        self.out += out_size
-        if deleted:
-            self.deleted += size
-        else:
-            self.backed.append((rel, size))
+    def unknown(self, label):
+        k = ("?", label)
+        self.vols.setdefault(k, {"labels": [label], "path": None, "start": None})
+        return k
 
-    def report(self, backup):
+    def key(self, path, label=None):
+        """Volume key of path (or its nearest existing parent): the volume id, ('?', label) if unreadable."""
+        named, label = label is not None, label or str(path)  # only named places add to a drive's label
+        found = dev_of(path)
+        if found is None:
+            return self.unknown(label)
+        dev, q = found
+        v = self.vols.get(dev)
+        if v is None:
+            free = volume_of(q)
+            self.vols[dev] = {"labels": [label], "path": q, "start": free[1] if free else None}
+        elif named and label not in v["labels"] and len(v["labels"]) < 3:
+            v["labels"].append(label)
+        return dev
+
+    def converted(self, rel, final, size, out_size, backup_path=None):
+        """final: the output, in the source's folder. backup_path: where the original went (None: deleted)."""
+        with self.lock:
+            self.files += 1
+            self.src += size
+            self.out += out_size
+            self.expect[self.key(final.parent)] += size - out_size  # the original left, the output came
+            if backup_path is None:
+                self.deleted += size
+            else:
+                k = self.key(backup_path)
+                self.expect[k] -= size
+                self.backed[rel] = (size, k)
+
+    def archived_one(self, rel, word):
+        """The archive step moved the backup of rel on: 'OK' wrote it to the archive, 'SAME' found it there."""
+        with self.lock:
+            if rel not in self.backed:  # a backup from an earlier run: not this run's to count
+                return
+            size, k = self.backed.pop(rel)
+            self.expect[k] += size
+            if word == "OK":
+                self.archived += size
+                self.expect[self.archive_key] -= size
+            else:
+                self.already += size
+
+    def report(self, root, backup):
         """Lines for the end of the run; call after the archive step has finished."""
         g = lambda b: f"{b / 1e9:.2f} GB"
-        end = {name: volume_of(path) for name, path in self.places}
-        kept = sum(s for rel, s in self.backed if (backup / rel).exists())
-        moved = sum(s for rel, s in self.backed) - kept  # backups the archive step moved on
-        vol = lambda name: (self.start[name] or end[name] or (None,))[0]
+        sg = lambda b: ("+" if b >= 0 else "-") + g(abs(b))
         lines = [f"Space this run ({self.files} file(s) converted; only this run's files are counted):",
                  f"  video size: {g(self.src)} -> {g(self.out)} ({g(self.src - self.out)} smaller; from file sizes)"]
+        root_key = self.key(root, str(root))
         where = []
         if self.deleted:
             where.append(f"{g(self.deleted)} deleted")
+        kept = sum(sz for sz, _ in self.backed.values())
         if kept:
-            same = vol("root") is not None and vol("root") == vol("backup")
+            same = sum(sz for sz, k in self.backed.values() if k == root_key and not isinstance(k, tuple))
             where.append(f"{g(kept)} kept in {backup}" + (" (same drive as the folder: this space is still used)"
-                                                         if same else ""))
-        if moved:
-            where.append(f"{g(moved)} moved on to {self.archive}" if self.archive
-                         else f"{g(moved)} no longer in {backup} (moved or deleted meanwhile)")
+                                                         if same == kept else f" ({g(same)} on the folder's drive)"
+                                                         if same else " (not on the folder's drive)"))
+        if self.archived:
+            where.append(f"{g(self.archived)} moved on to {self.archive}")
+        if self.already:
+            where.append(f"{g(self.already)} already in {self.archive} (only the backup copy was removed)")
         lines.append("  originals: " + ("; ".join(where) or "none"))
-        # expected free-space change per drive from the sizes: the folder loses the original and gains the
-        # output; the backup drive gains the originals kept or moved through it; the archive the ones moved
-        expect = collections.defaultdict(int)
-        expect[vol("root")] += self.src - self.out
-        expect[vol("backup")] -= kept
-        if moved and self.archive:
-            expect[vol("archive")] -= moved
-        drives = collections.OrderedDict()  # volume id -> names of the places on it
-        for name, _ in self.places:
-            drives.setdefault(vol(name), []).append(name)
-        label = lambda names: "drive of " + " and ".join(self.labels[n] for n in names)
-        for v, names in drives.items():
-            if v is None:
-                lines.append(f"  {label(names)}: free space not available (drive not reachable from here)")
+        for k, v in self.vols.items():
+            e = self.expect.get(k, 0)
+            name = "drive of " + " and ".join(v["labels"])
+            end = volume_of(v["path"]) if v["path"] is not None else None
+            if v["start"] is None or end is None:
+                lines.append(f"  {name}: expected {sg(e)} free from file sizes; observed: not available "
+                             "(drive not reachable from here)")
                 continue
-            e = expect.get(v, 0)
-            s, t = (self.start[names[0]] or (None, None))[1], (end[names[0]] or (None, None))[1]
-            obs = (f"observed {t / 1e9:.1f} GB free (was {s / 1e9:.1f} GB, {'+' if t >= s else '-'}"
-                   f"{g(abs(t - s))}; includes any other writes to that drive)" if s is not None and t is not None
-                   else "observed: not available")
-            lines.append(f"  {label(names)}: expected {'+' if e >= 0 else '-'}{g(abs(e))} free from file sizes, {obs}")
-        if expect.get(None):
-            lines.append(f"  a drive not reachable from here: expected -{g(-expect[None])} free from file sizes")
+            t, st = end[1], v["start"]
+            lines.append(f"  {name}: expected {sg(e)} free from file sizes, observed {t / 1e9:.1f} GB free "
+                         f"(was {st / 1e9:.1f} GB, {sg(t - st)}; includes any other writes to that drive)")
         return lines
 
 
 class Archiver:
     """Runs archive_backups in the background, one pass at a time."""
 
-    def __init__(self, backup, archive):
-        self.backup, self.archive, self.thread = backup, archive, None
+    def __init__(self, backup, archive, on_done=None):
+        self.backup, self.archive, self.on_done, self.thread = backup, archive, on_done, None
 
     def start(self):
         if not self.archive:
             return
         self.wait()
-        self.thread = threading.Thread(target=archive_backups, args=(self.backup, self.archive), daemon=True)
+        self.thread = threading.Thread(target=archive_backups, args=(self.backup, self.archive, self.on_done),
+                                       daemon=True)
         self.thread.start()
 
     def wait(self):
@@ -1162,8 +1227,16 @@ def main():
             say(f"  {p.stat().st_size / 1e9:7.2f} GB  {p.relative_to(root)}")
         return
 
-    space = Space(root, backup, archive)  # free space before anything moves, the archive step included
-    archiver = Archiver(backup, archive)
+    # free space before anything moves, the archive step included: every folder a source sits in (one may be
+    # a junction to another drive) and every backup path, each sampled once per volume
+    space = Space([(str(root), root), (str(backup), backup)]
+                  + [(None, d) for d in sorted({p.parent for p in todo})]
+                  + [(None, d) for d in sorted({(backup / p.relative_to(root)).parent for p in todo})], archive)
+
+    def archived(rel, word, dst, size):  # the archive step's outcome, from its thread
+        record_original(work, rel, "archive", dst, size)
+        space.archived_one(rel, word)
+    archiver = Archiver(backup, archive, archived)
     archiver.start()  # backups left from earlier runs
 
     # VR groups over several folders are gathered into one once their last file has been handled
@@ -1361,7 +1434,8 @@ def main():
             archiver.start()  # moves this backup on while the next file encodes
         say(f"    output: {final}")
         say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
-        space.converted(rel, size, out_size, delete)
+        space.converted(rel, final, size, out_size, None if delete else backup / rel)
+        record_original(work, rel, "deleted" if delete else "backup", "" if delete else backup / rel, size)
         converted += 1
         speed = (d_src or 0) / secs if secs else 0
         # video size only: a kept original still takes its space (see the space report at the end)
@@ -1375,7 +1449,7 @@ def main():
         say(f"Waiting for the move to {archive} to finish...")
         archiver.wait()
     say("")
-    for line in space.report(backup):
+    for line in space.report(root, backup):
         say(line)
     say(f"Finished. Video size -{(space.src - space.out) / 1e9:.1f} GB this run (not the same as free space: "
         f"see above). State: {state_path}")
