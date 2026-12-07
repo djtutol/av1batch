@@ -6,7 +6,7 @@ import type { Status } from '../types'
 const PANE = 'av1-progress'
 const TITLE = 'AV1 변환'
 // Bump the tag when Status changes shape: it declines what an older version stored.
-const status = atom({ plugin: 'av1-progress', key: 'status' } as const, null, { shape: 'status-7' })
+const status = atom({ plugin: 'av1-progress', key: 'status' } as const, null, { shape: 'status-8' })
 // Session-only toggle: file names stay hidden until asked for.
 const showName = atom({ plugin: 'av1-progress', key: 'showName' } as const, false)
 
@@ -34,8 +34,20 @@ const shrink = (src: number, out: number) =>
 const originalsLine = (t: Status['totals']) => {
   const parts: string[] = []
   if (t.kept_files > 0) {
+    // a drive that could not be identified is said so, never taken for another drive
+    const unknown = t.kept_files - t.kept_same_files - t.kept_other_files
     const where =
-      t.kept_same_gb >= t.kept_gb - 0.05 ? ' (같은 드라이브)' : t.kept_same_gb > 0.05 ? ` (같은 드라이브 ${t.kept_same_gb.toFixed(1)} GB)` : ' (다른 드라이브)'
+      t.kept_same_files === t.kept_files
+        ? ' (같은 드라이브)'
+        : t.kept_other_files === t.kept_files
+          ? ' (다른 드라이브)'
+          : ` (${[
+              t.kept_same_files ? `같은 드라이브 ${t.kept_same_files}개 ${t.kept_same_gb.toFixed(1)} GB` : '',
+              t.kept_other_files ? `다른 드라이브 ${t.kept_other_files}개` : '',
+              unknown ? `드라이브 확인 불가 ${unknown}개` : '',
+            ]
+              .filter(Boolean)
+              .join(', ')})`
     parts.push(`원본 보관 ${t.kept_files}개 ${t.kept_gb.toFixed(1)} GB${where}`)
   }
   if (t.archived_files > 0) parts.push(`아카이브 ${t.archived_files}개 ${t.archived_gb.toFixed(1)} GB`)
@@ -180,7 +192,7 @@ function emptyStatus(): Status {
     stop_pending: false,
     updated: '',
     current: null,
-    totals: { done: 0, vr_kept: 0, skip_ratio: 0, fail: 0, video_saved_gb: 0, src_gb: 0, out_gb: 0, kept_files: 0, kept_gb: 0, kept_same_gb: 0,
+    totals: { done: 0, vr_kept: 0, skip_ratio: 0, fail: 0, video_saved_gb: 0, src_gb: 0, out_gb: 0, kept_files: 0, kept_gb: 0, kept_same_gb: 0, kept_same_files: 0, kept_other_files: 0,
       archived_files: 0, archived_gb: 0, missing_files: 0, unknown_files: 0, unknown_gb: 0 },
     free_gb: 0,
     run_start: null,

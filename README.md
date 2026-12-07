@@ -65,31 +65,52 @@
 
 ### 원본 되돌리기
 
-변환본을 다른 이름으로 비켜 둔 뒤 원본을 제자리로 옮깁니다. 원본이 `clip.mkv` 처럼 변환본과 이름이 같은 경우도 이 순서면 안전합니다. `Rename-Item` 과 `Move-Item` 은 `-Force` 없이 쓰면 대상에 파일이 있을 때 실패하고 아무것도 덮어쓰지 않습니다.
+원본이 지금 어디 있는지는 `<폴더>\.av1batch\originals.tsv` 에 적혀 있습니다. 열은 원본의 경로, 상태(`backup`·`archive`·`deleted`), 원본 위치, 크기이고, 한 파일에 줄이 여러 개면 **마지막 줄**이 지금 위치입니다. 아래 명령은 첫 열이 정확히 같은 줄만 골라 그 위치에 크기가 같은 파일이 있는지 확인한 뒤, 변환본을 `<이름>.av1.mkv` 로 비켜 두고 원본을 제자리로 옮깁니다. 확인되지 않거나 대상에 이미 파일이 있으면 아무것도 덮어쓰지 않고 멈춥니다. 원본이 `clip.mkv` 처럼 변환본과 이름이 같아도 됩니다.
+
+`$root` 와 `$rel` 두 줄만 바꿔 PowerShell 에 통째로 붙여 넣습니다.
 
 ```powershell
-# 1) 변환본을 비켜 둠: clip.mkv -> clip.av1.mkv
-Rename-Item -LiteralPath 'D:\Videos\sub\clip.mkv' -NewName 'clip.av1.mkv'
-# 2) 원본을 제자리로 (원본이 clip.mp4 였다면 두 경로 모두 clip.mp4)
-Move-Item -LiteralPath 'D:\Videos_orig\sub\clip.mkv' -Destination 'D:\Videos\sub\clip.mkv'
+& {
+  $root = 'D:\Videos'        # 변환한 폴더
+  $rel  = 'sub/clip.mkv'     # 원본의 경로: state.tsv 첫 열, / 로 구분
+  $list = Join-Path $root '.av1batch\originals.tsv'
+  $row  = Get-Content -LiteralPath $list -Encoding UTF8 |
+          Where-Object { ($_ -split "`t")[0] -ceq $rel } | Select-Object -Last 1
+  $f = @(if ($row) { $row -split "`t" })
+  if ($f.Count -lt 4 -or $f[1] -eq 'deleted' -or -not (Test-Path -LiteralPath $f[2] -PathType Leaf) -or
+      (Get-Item -LiteralPath $f[2]).Length -ne [long]$f[3]) { throw "원본을 확인하지 못해 아무것도 바꾸지 않음: $row" }
+  $orig  = $f[2]
+  $dst   = Join-Path $root $rel.Replace('/', '\')
+  $out   = [IO.Path]::ChangeExtension($dst, '.mkv')          # 변환본
+  $aside = [IO.Path]::ChangeExtension($dst, '.av1.mkv')
+  Rename-Item -LiteralPath $out -NewName (Split-Path $aside -Leaf) -ErrorAction Stop
+  Move-Item -LiteralPath $orig -Destination $dst -ErrorAction Stop
+  "restored $dst <- $orig (output: $aside)"
+}
 ```
 
-Linux·WSL·macOS 에서는 `mv -n`(덮어쓰지 않음)을 씁니다. 대상이 이미 있으면 옮기지 않고 넘어가므로, 원본이 `_orig` 에 남아 있는지 `ls` 로 확인하세요.
+Linux·WSL·macOS 에서는 `root` 와 `rel` 만 바꿔 붙여 넣습니다. 기록된 경로가 이 시스템에서 보이는 경로여야 합니다(WSL 실행의 기록은 WSL 에서, Windows 실행의 기록은 PowerShell 에서).
 
 ```bash
-mv -n /mnt/d/Videos/sub/clip.mkv /mnt/d/Videos/sub/clip.av1.mkv
-mv -n /mnt/d/Videos_orig/sub/clip.mkv /mnt/d/Videos/sub/clip.mkv
-ls /mnt/d/Videos_orig/sub/      # clip.mkv 가 남아 있으면 옮겨지지 않은 것
+(
+  root=/mnt/d/Videos        # 변환한 폴더
+  rel='sub/clip.mkv'        # 원본의 경로: state.tsv 첫 열, / 로 구분
+  row=$(awk -F'\t' -v r="$rel" '$1 == r' "$root/.av1batch/originals.tsv" | tail -n 1)
+  where=$(printf '%s\n' "$row" | cut -f2); orig=$(printf '%s\n' "$row" | cut -f3); size=$(printf '%s\n' "$row" | cut -f4)
+  if [ -z "$row" ] || [ "$where" = deleted ] || [ ! -f "$orig" ] || [ "$(wc -c < "$orig")" -ne "$size" ]; then
+    echo "원본을 확인하지 못해 아무것도 바꾸지 않음: $row" >&2; exit 1
+  fi
+  dst="$root/$rel"; out="${dst%.*}.mkv"; aside="${dst%.*}.av1.mkv"
+  if [ -e "$aside" ] || ! mv -n "$out" "$aside" || [ -e "$out" ]; then echo "변환본을 비켜 두지 못함: 아무것도 옮기지 않음" >&2; exit 1; fi
+  if [ -e "$dst" ] || ! mv -n "$orig" "$dst" || [ -e "$orig" ]; then echo "원본을 옮기지 못함: 변환본은 .av1.mkv 로 비켜 둔 채 남음" >&2; exit 1; fi
+  echo "restored $dst <- $orig (output: $aside)"
+)
 ```
 
-- 되돌린 원본은 `state.tsv` 에 `done` 으로 남아 있어 다시 실행해도 변환하지 않습니다. 비켜 둔 `clip.av1.mkv` 는 이미 AV1 이라 건너뜁니다. 필요 없으면 직접 지우세요.
-- 원본이 지금 어디 있는지는 `<폴더>\.av1batch\originals.tsv` 에서 그 파일의 **마지막 줄**로 확인합니다. 열은 경로, 상태(`backup`·`archive`·`deleted`), 원본 위치, 크기입니다. 위 예의 `D:\Videos_orig\...` 대신 이 위치를 쓰세요.
-  ```powershell
-  Select-String -LiteralPath 'D:\Videos\.av1batch\originals.tsv' -SimpleMatch 'sub/clip.mkv' | Select-Object -Last 1
-  ```
-  - `--archive-dir` 로 옮겨졌으면 `archive` 와 아카이브 쪽 전체 경로가 적힙니다. 로그의 `archive: <파일> -> <경로>` 줄도 같은 경로입니다.
-  - 아카이브에 이름이 같은 다른 파일이 있거나 공간이 모자라 옮기지 못하면, 원본은 `_orig` 에 남고 기록도 `backup` 그대로입니다(로그 `archive: kept on backup disk`). 이때 아카이브 폴더의 같은 이름 파일은 이 원본이 아니니 되돌리는 데 쓰지 마세요.
-  - 이 기록 파일이 생기기 전에 변환한 파일은 로그의 `original:` 줄과 그 뒤의 `archive:` 줄로 찾습니다.
+- 되돌린 원본은 `state.tsv` 에 `done` 으로 남아 있어 다시 실행해도 변환하지 않습니다. 비켜 둔 `.av1.mkv` 는 이미 AV1 이라 건너뜁니다. 필요 없으면 직접 지우세요.
+- `--archive-dir` 로 옮겨졌으면 기록은 `archive` 와 아카이브 쪽 전체 경로입니다. 로그의 `archive: <파일> -> <경로>` 줄과 같습니다.
+- 아카이브에 이름이 같은 다른 파일이 있거나 공간이 모자라 옮기지 못하면 원본은 백업 폴더에 남고 기록도 `backup` 그대로입니다(로그 `archive: kept on backup disk`). 그 사이 새 파일이 원래 이름을 차지했다면 원본은 `<이름>.av1arch-<번호>` 로 남고, 기록도 그 이름입니다. 아카이브 폴더의 같은 이름 파일은 이때 이 원본이 아닙니다.
+- `deleted` 는 `--delete-original` 로 지운 원본이라 되돌릴 수 없습니다. 이 기록 파일이 생기기 전에 변환한 파일은 로그의 `original:` 줄과 그 뒤의 `archive:` 줄로 찾습니다.
 
 ## 준비물
 

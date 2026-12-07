@@ -5,7 +5,7 @@ regrouping only on request, and encoder diagnosis / automatic choice.
 ffmpeg/ffprobe are replaced by stubs, so no real video, encoder or GPU is needed.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import io, json, os, subprocess, sys, unittest
+import io, json, os, re, shutil, subprocess, sys, threading, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -177,7 +177,7 @@ class SpaceReport(unittest.TestCase):
         lines = drive_lines(self.report(d, sp))
         self.assertIn("expected +6.00 GB", lines[0])
         self.assertIn("expected -10.00 GB", lines[1])
-        self.assertIn("kept in " + str(BACKUP) + " (not on the folder's drive)", self.report(d, sp))
+        self.assertIn("kept in " + str(BACKUP) + " (10.00 GB on another drive)", self.report(d, sp))
 
     def test_unreadable_drive_keeps_the_sign(self):
         # review finding 7: a positive change on an unreadable drive printed "expected --6.00 GB"
@@ -439,6 +439,7 @@ def ledger(root):
     return rows
 
 
+@unittest.skipUnless(os.name == "nt", "--archive-dir takes a Windows path; these runs give it a local folder")
 class ArchiveOutcome(Run):
     """Review findings 1 and 2: where an original ends up is recorded from the archive step's real outcome."""
 
@@ -479,7 +480,7 @@ class ArchiveOutcome(Run):
 
     def test_archived_original_is_recorded_at_its_archive_path(self):
         self.convert()
-        where, path, size = ledger(self.root)["sub/clip.mkv"]
+        where, path, size = ledger(self.root)["sub/clip.mkv"][:3]
         self.assertEqual(where, "archive")
         self.assertEqual(av1batch.local_path(path).read_bytes(), SRC_BYTES)
         self.assertIn("archive: sub/clip.mkv -> " + path, self.log())
@@ -491,7 +492,7 @@ class ArchiveOutcome(Run):
         self.word = "CONFLICT"
         other = self.write(self.arch / "sub" / "clip.mkv", b"unrelated bytes")
         self.convert()
-        where, path, size = ledger(self.root)["sub/clip.mkv"]
+        where, path, size = ledger(self.root)["sub/clip.mkv"][:3]
         self.assertEqual(where, "backup")
         self.assertEqual(Path(path).read_bytes(), SRC_BYTES)
         self.assertEqual(other.read_bytes(), b"unrelated bytes")
@@ -555,8 +556,8 @@ class PanelOriginals(Run):
             f.write("old.mp4\tdone\t5000000\t1000000\t0.200\t1\tout_md5=x\n")  # a row from before originals.tsv
             f.write("far.mp4\tdone\t3000000\t1000000\t0.333\t1\t\n")
             f.write("gone.mp4\tdone\t2000000\t1000000\t0.500\t1\t\n")
-        av1batch.record_original(work, "far.mp4", "archive", free[0] + ":\\Videos_orig\\far.mp4", 3000000)
-        av1batch.record_original(work, "gone.mp4", "deleted", "", 2000000)
+        av1batch.Originals(work).record("far.mp4", "archive", free[0] + ":\\Videos_orig\\far.mp4", 3000000)
+        av1batch.Originals(work).record("gone.mp4", "deleted", "", 2000000)
         t = status(self.root)["totals"]
         self.assertEqual(t["done"], 4)
         self.assertEqual(t["kept_files"], 1)  # a.mp4, at its recorded backup path
@@ -656,6 +657,298 @@ class SvtEta(Tmp):
         (self.work / "eta_plan.json").write_text(json.dumps(
             {"updated": 4e9, "work": {"pending.mp4": [1.55e9, "p1", 0.002]}, "rate": {}}), encoding="utf-8")
         self.assertAlmostEqual(status(self.root)["eta"]["remaining_s"], 1 + 25 + 3.5 * 0.002, places=3)
+
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def doc_block(readme, lang):
+    """The restore block of a README in the given fence language (the one that reads originals.tsv)."""
+    text = (REPO / readme).read_text(encoding="utf-8")
+    blocks = re.findall(r"```" + lang + r"\n(.*?)```", text, re.S)
+    return next(b for b in blocks if "originals.tsv" in b and ("& {" in b or b.startswith("(")))
+
+
+class RestoreDocs:
+    """Review finding 4: the copyable restore picks the exact record and fails closed, run as written."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "My Videos 한글"
+        self.work = self.root / ".av1batch"
+        self.work.mkdir(parents=True)
+        self.led = av1batch.Originals(self.work)
+
+    def original(self, rel, data, where="backup"):
+        p = self.write(self.tmp / "orig" / rel, data)
+        self.led.record(rel, where, p, len(data), p.stat().st_mtime_ns)
+        return p
+
+    def restore(self, rel, readme="README.md"):
+        raise NotImplementedError
+
+
+    def test_exact_path_is_chosen_over_a_longer_match(self):
+        for readme in ("README.md", "README.en.md"):
+            with self.subTest(readme=readme):
+                mine = self.original("sub/clip.mkv", b"mine" * 1000)
+                self.original("other/sub/clip.mkv", b"other video" * 1000)
+                out = self.write(self.root / "sub" / "clip.mkv", b"av1 output")
+                r = self.restore("sub/clip.mkv", readme)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(out.read_bytes(), b"mine" * 1000)
+                self.assertEqual((self.root / "sub" / "clip.av1.mkv").read_bytes(), b"av1 output")
+                self.assertFalse(mine.exists())
+                self.assertTrue((self.tmp / "orig" / "other" / "sub" / "clip.mkv").exists())
+                for p in (self.root / "sub" / "clip.av1.mkv",):
+                    p.unlink()
+                (self.root / "sub" / "clip.mkv").unlink()
+                (self.work / av1batch.ORIGINALS).unlink()
+                self.led = av1batch.Originals(self.work)
+
+    def test_mp4_original_next_to_its_output(self):
+        self.original("a b/클립.mp4", b"x" * 500)
+        self.write(self.root / "a b" / "클립.mkv", b"out")
+        r = self.restore("a b/클립.mp4")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.root / "a b" / "클립.mp4").read_bytes(), b"x" * 500)
+        self.assertEqual((self.root / "a b" / "클립.av1.mkv").read_bytes(), b"out")
+
+    def test_fails_closed_without_changing_anything(self):
+        out = self.write(self.root / "sub" / "clip.mkv", b"av1 output")
+        cases = {"no record": None, "deleted": "deleted", "size differs": "size"}
+        for name, kind in cases.items():
+            with self.subTest(name):
+                if kind == "deleted":
+                    self.led.record("sub/clip.mkv", "deleted", "", 10)
+                elif kind == "size":
+                    p = self.original("sub/clip.mkv", b"orig" * 100)
+                    p.write_bytes(b"replaced")  # another file now at the recorded place
+                r = self.restore("sub/clip.mkv")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(out.read_bytes(), b"av1 output")
+                self.assertFalse((self.root / "sub" / "clip.av1.mkv").exists())
+
+    def test_existing_aside_name_stops_before_moving_the_original(self):
+        orig = self.original("sub/clip.mkv", b"orig" * 100)
+        self.write(self.root / "sub" / "clip.mkv", b"av1 output")
+        self.write(self.root / "sub" / "clip.av1.mkv", b"something else")
+        r = self.restore("sub/clip.mkv")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(orig.read_bytes(), b"orig" * 100)
+        self.assertEqual((self.root / "sub" / "clip.av1.mkv").read_bytes(), b"something else")
+
+
+@unittest.skipUnless(os.name == "nt", "the PowerShell restore reads records a Windows run wrote, with Windows paths")
+class RestoreDocsPowerShell(RestoreDocs, Tmp):
+    def restore(self, rel, readme="README.md"):
+        block = doc_block(readme, "powershell")
+        block = re.sub(r"\$root = '[^']*'", lambda m: "$root = '" + str(self.root).replace("'", "''") + "'", block)
+        block = re.sub(r"\$rel  = '[^']*'", lambda m: "$rel  = '" + rel + "'", block)
+        script = self.tmp / "restore.ps1"
+        script.write_text("\ufeff" + block, encoding="utf-8")
+        exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+        return subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                              capture_output=True, text=True, timeout=120)
+
+
+@unittest.skipUnless(os.name != "nt" and shutil.which("awk"), "the shell restore runs on Linux, WSL and macOS")
+class RestoreDocsShell(RestoreDocs, Tmp):
+    def restore(self, rel, readme="README.md"):
+        block = doc_block(readme, "bash")
+        block = re.sub(r"root=\S+", lambda m: "root='" + str(self.root) + "'", block, count=1)
+        block = re.sub(r"rel='[^']*'", lambda m: "rel='" + rel + "'", block, count=1)
+        return subprocess.run(["bash", "-c", block], capture_output=True, text=True, timeout=60)
+
+
+class RecordIdentity(Tmp):
+    """Review findings 1 and 3: only the backup file a record names advances that record."""
+
+    def setUp(self):
+        super().setUp()
+        self.work = self.tmp / "A" / ".av1batch"
+        self.work.mkdir(parents=True)
+        self.led = av1batch.Originals(self.work)
+        self.bak = self.write(self.tmp / "A_orig" / "clip.mkv", b"A original")
+        st = self.bak.stat()
+        self.led.record("clip.mkv", "backup", self.bak, st.st_size, st.st_mtime_ns)
+        self.id = (st.st_size, st.st_mtime_ns)
+
+    def rows(self):
+        return ledger(self.tmp / "A")
+
+    def test_another_roots_backup_of_the_same_name_does_not_advance(self):
+        other = self.tmp / "B_orig" / "clip.mkv"
+        self.assertIsNone(self.led.moved(other, "archive", "D:\\arch\\clip.mkv", *self.id))
+        self.assertIsNone(av1batch.Originals(self.work).moved(other, "archive", "D:\\arch\\clip.mkv", *self.id))
+        self.assertEqual(self.rows()["clip.mkv"][:2], ["backup", str(self.bak)])
+
+    def test_replaced_bytes_at_the_path_do_not_advance(self):
+        self.assertIsNone(self.led.moved(self.bak, "archive", "x", self.id[0] + 1, self.id[1]))
+        self.assertIsNone(self.led.moved(self.bak, "archive", "x", self.id[0], self.id[1] + 1))
+        self.assertEqual(self.rows()["clip.mkv"][0], "backup")
+
+    def test_record_advances_once_and_survives_a_new_run(self):
+        led = av1batch.Originals(self.work)  # a later run reads the record back
+        self.assertEqual(led.moved(self.bak, "archive", "E:\\a\\clip.mkv", *self.id), "clip.mkv")
+        self.assertEqual(self.rows()["clip.mkv"][:2], ["archive", "E:\\a\\clip.mkv"])
+        self.assertIsNone(led.moved(self.bak, "archive", "E:\\a\\clip.mkv", *self.id))
+
+    def test_set_aside_original_is_recorded_under_its_real_name(self):
+        q = self.bak.with_name("clip.mkv.av1arch-1234abcd")
+        self.assertEqual(self.led.moved(self.bak, "backup", q, *self.id), "clip.mkv")
+        self.assertEqual(self.rows()["clip.mkv"][:2], ["backup", str(q)])
+
+
+class ArchiveSchedules(ArchiveOutcome):
+    """Review findings 1-3 through main(): shared backup folders, archive racing the record, set-aside names."""
+
+    def test_shared_backup_scan_leaves_other_roots_record_alone(self):
+        # root A converted earlier (original in A_orig); now A runs with B's backup folder, where B's clip waits
+        self.convert()  # with OK: A's clip archived; start over with a backup record in A_orig instead
+        (self.root / ".av1batch" / av1batch.ORIGINALS).unlink()
+        led = av1batch.Originals(self.root / ".av1batch")
+        a_orig = self.write(self.tmp / "Videos_orig" / "sub" / "clip.mkv", b"A's original")
+        led.record("sub/clip.mkv", "backup", a_orig, a_orig.stat().st_size, a_orig.stat().st_mtime_ns)
+        b_bak = self.tmp / "B_orig"
+        self.write(b_bak / "sub" / "clip.mkv", b"B's different video")
+        argv = [self.root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", "--archive-dir", str(self.arch),
+                "--backup-dir", b_bak]
+        with mock.patch.object(av1batch.shutil, "which", lambda n, **k: "powershell.exe"), \
+                mock.patch.object(av1batch.subprocess, "run", self.powershell), \
+                mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]), redirect_stdout(io.StringIO()):
+            av1batch.main()
+        self.assertIn("archive: sub/clip.mkv ->", self.log())  # B's clip was archived ...
+        self.assertEqual(ledger(self.root)["sub/clip.mkv"][:2], ["backup", str(a_orig)])  # ... A's record stays
+        self.assertEqual(status(self.root)["totals"]["archived_files"], 0)
+
+    def test_archive_pass_running_during_the_move_records_after_it(self):
+        # an archive pass already running takes the new backup the moment it appears: its record must follow
+        real_move = av1batch.move_to_backup
+        done = threading.Event()
+
+        def move_then_archive(src, dst):
+            ok = real_move(src, dst)
+            if dst.parent.name == "sub":  # the conversion's own move into the backup
+                t = threading.Thread(target=lambda: (av1batch.archive_backups(
+                    self.tmp / "Videos_orig", str(self.arch), self.callback, self.guard), done.set()))
+                t.start()
+                t.join(0.5)  # it waits for the run's record before picking the file up
+                self.assertFalse(done.is_set())
+            return ok
+        self.hook_main(move_then_archive)
+        done.wait(10)
+        rows = (self.root / ".av1batch" / av1batch.ORIGINALS).read_text(encoding="utf-8").splitlines()
+        self.assertEqual([r.split("\t")[1] for r in rows], ["backup", "archive"])
+        self.assertTrue((self.arch / "sub" / "clip.mkv").is_file())
+
+    def test_archive_after_the_record(self):
+        self.convert()
+        rows = (self.root / ".av1batch" / av1batch.ORIGINALS).read_text(encoding="utf-8").splitlines()
+        self.assertEqual([r.split("\t")[1] for r in rows], ["backup", "archive"])
+
+    def hook_main(self, move):
+        """Run main() with move_to_backup replaced, catching the archiver's callback and lock to reuse."""
+        real_archiver = av1batch.Archiver
+
+        def archiver(backup, archive, on_done=None, guard=None):
+            self.callback, self.guard = on_done, guard
+            a = real_archiver(backup, archive, on_done, guard)
+            a.start = lambda: None  # the test runs the pass itself
+            return a
+        with mock.patch.object(av1batch, "move_to_backup", move), mock.patch.object(av1batch, "Archiver", archiver):
+            self.convert()
+
+    def test_set_aside_after_a_conflict_is_recorded(self):
+        # the archive refuses and, meanwhile, a new file takes the backup's name: the original stays set aside
+        self.word = "CONFLICT"
+        real = self.powershell
+
+        def conflict_and_replace(cmd, *a, env=None, **kw):
+            r = real(cmd, *a, env=env, **kw)
+            if env and "AV1_SRC" in env:
+                src = Path(env["AV1_SRC"])
+                Path(str(src).split(av1batch.QUARANTINE[1])[0]).write_bytes(b"new")
+            return r
+        self.powershell = conflict_and_replace
+        self.convert()
+        where, path = ledger(self.root)["sub/clip.mkv"][:2]
+        self.assertEqual(where, "backup")
+        self.assertIn(av1batch.QUARANTINE[1], path)
+        self.assertEqual(Path(path).read_bytes(), SRC_BYTES)
+        t = status(self.root)["totals"]
+        self.assertEqual((t["kept_files"], t["missing_files"]), (1, 0))
+
+    def test_panel_does_not_take_a_wrong_size_file_for_the_original(self):
+        self.word = "CONFLICT"
+        self.convert()
+        path = Path(ledger(self.root)["sub/clip.mkv"][1])
+        path.write_bytes(b"abc")  # replaced since
+        t = status(self.root)["totals"]
+        self.assertEqual((t["kept_files"], t["missing_files"]), (0, 1))
+
+
+class SpaceFindings(SpaceReport):
+    def test_nested_archive_folder_on_another_drive_is_charged_there(self):
+        # review finding 5: <archive>\sub is mounted from drive 4
+        arch = str(av1batch.local_path(ARCHIVE))
+        d = FakeDrives({"/v": 1, arch: 3, os.path.join(arch, "sub"): 4}, {1: 100 * GB, 3: 900 * GB, 4: 50 * GB})
+        sp = self.space(d, extra=[(None, Path(arch) / "sub")], archive=ARCHIVE)
+        with d.patch():
+            sp.converted("sub/a.mp4", ROOT / "sub" / "a.mkv", 10 * GB, 4 * GB, BACKUP / "sub" / "a.mp4")
+            sp.archived_one("sub/a.mp4", "OK", ARCHIVE + "\\sub\\a.mp4")
+        lines = drive_lines(self.report(d, sp))
+        self.assertEqual(len(lines), 3, lines)
+        by = {l.split(": expected", 1)[0]: l for l in lines}
+        top, sub = by["drive of " + ARCHIVE], by["drive of " + os.path.join(arch, "sub")]
+        self.assertIn("expected +0.00 GB", top)  # the archive's top folder got nothing
+        self.assertIn("expected -10.00 GB", sub)
+        self.assertIn("(was 50.0 GB", sub)  # sampled before the write
+
+    def test_unidentified_backup_drive_is_not_called_another_drive(self):
+        # review finding 7
+        d = FakeDrives({"/v/Videos": 1, "/v/Videos_orig": None}, {1: 100 * GB})
+        sp = self.space(d)
+        with d.patch():
+            sp.converted("a.mp4", ROOT / "a.mkv", 10 * GB, 4 * GB, BACKUP / "a.mp4")
+        r = self.report(d, sp)
+        self.assertIn("10.00 GB on a drive that could not be identified", r)
+        self.assertNotIn("another drive", r)
+
+
+class SvtEtaSettings(SvtEta):
+    """Review finding 6: the SVT preset is read, plans hold only for their settings, no rate is unknown."""
+
+    def test_preset_is_read_from_the_run(self):
+        self.prepare(svt_done=False)
+        self.log(encoder="encoder=svt crf=30 preset=10 max_ratio=0.85 skip_codec=hevc")
+        plan = self.plan()
+        self.assertEqual(plan["work"]["pending.mp4"][1], "svt10")
+        self.assertEqual(plan["settings"], "svt10")
+
+    def test_plan_for_another_preset_is_not_reused(self):
+        self.prepare()  # finished at preset 6: a preset-6 rate
+        self.plan()
+        self.log(encoder="encoder=svt crf=30 preset=3 max_ratio=0.85 skip_codec=hevc")
+        (self.work / "eta_plan.building").write_text("")
+        self.assertEqual(status(self.root)["eta"], {"pending": True})
+
+    def test_active_file_without_rate_or_speed_is_unknown(self):
+        self.prepare(svt_done=False)
+        self.log("[1/1] pending.mp4 (0.00 GB)", "    h264 1280x720, svt preset 6")
+        self.plan()
+        (self.work / "eta_plan.building").write_text("")
+        with mock.patch.dict(os.environ):
+            eta = status(self.root)["eta"]
+        self.assertNotEqual(eta.get("remaining_s"), 0)
+        self.assertTrue(eta.get("unknown") or eta.get("remaining_s") is None, eta)
+
+
+# the classes above that extend a fixture run only their own tests, not the ones they inherit again
+for _sub, _base in ((ArchiveSchedules, ArchiveOutcome), (SpaceFindings, SpaceReport), (SvtEtaSettings, SvtEta)):
+    for _n in dir(_base):
+        if _n.startswith("test_") and _n not in _sub.__dict__:
+            setattr(_sub, _n, None)
 
 
 if __name__ == "__main__":

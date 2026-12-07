@@ -42,6 +42,9 @@ export type Status = {
     kept_files: number
     kept_gb: number
     kept_same_gb: number
+    // kept originals on the folder's drive, on another drive; the rest are on a drive that could not be identified
+    kept_same_files: number
+    kept_other_files: number
     archived_files: number
     archived_gb: number
     missing_files: number

@@ -51,7 +51,7 @@ def run_encoder(lines):
         m = re.match(r"\s*encoder=(\w+)", l[20:])
         if m:
             enc = m.group(1)
-            pm = re.search(r"preset=(\d+)", l)
+            pm = re.search(r"\bpreset=(\d+)", l)
             preset = pm.group(1) if pm else "6"
     return enc, preset
 
@@ -136,7 +136,9 @@ def main():
             cur = None
     rate = {p: px[p] / secs[p] for p in px if secs[p] > 0}
     save(CACHE, cache)
-    save(PLAN, {"updated": time.time(), "work": work, "rate": rate, "encoder": encoder})
+    # the plan holds only for these encoder settings: status.py rebuilds it when the run's settings change
+    save(PLAN, {"updated": time.time(), "work": work, "rate": rate, "encoder": encoder,
+                "settings": encoder if encoder == "nvenc" else f"svt{svt_preset}"})
 
 
 if __name__ == "__main__":

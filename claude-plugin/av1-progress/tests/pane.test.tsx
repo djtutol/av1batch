@@ -19,7 +19,7 @@ const STATUS = {
   stop_pending: false,
   updated: '12:00:00',
   current: { idx: 6, total: 872, rel: 'VR/sample/movie.mp4', size_gb: 10, phase: '인코딩', pct: 48.2, speed: '3.21x', file_left_s: 754, file_end: '12:13' },
-  totals: { done: 2, vr_kept: 1, skip_ratio: 0, fail: 0, video_saved_gb: 18, src_gb: 35, out_gb: 17, kept_files: 1, kept_gb: 20, kept_same_gb: 20, archived_files: 0, archived_gb: 0, missing_files: 0, unknown_files: 0, unknown_gb: 0 },
+  totals: { done: 2, vr_kept: 1, skip_ratio: 0, fail: 0, video_saved_gb: 18, src_gb: 35, out_gb: 17, kept_files: 1, kept_gb: 20, kept_same_gb: 20, kept_same_files: 1, kept_other_files: 0, archived_files: 0, archived_gb: 0, missing_files: 0, unknown_files: 0, unknown_gb: 0 },
   free_gb: 390,
   backup_same_drive: true,
   backup_free_gb: null,
@@ -176,7 +176,7 @@ test('a session that never types /av1 opens nothing and runs nothing', { options
 })
 
 test('originals on another drive show that drive and its free space', { options: { root: 'D:\Videos' } }, async ($, on) => {
-  const status = { ...STATUS, totals: { ...STATUS.totals, kept_same_gb: 0 }, backup_same_drive: false, backup_free_gb: 812.4 }
+  const status = { ...STATUS, totals: { ...STATUS.totals, kept_same_gb: 0, kept_same_files: 0, kept_other_files: 1 }, backup_same_drive: false, backup_free_gb: 812.4 }
   on('command.register', () => ({ value: { command: 'av1' } }))
   on('session.info', () => ({ value: { platform: 'windows' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -207,7 +207,7 @@ test('with no original kept the pane says so, apart from the video reduction', {
 })
 
 test('archived, unknown and mixed-drive originals are each shown as checked', { options: { root: '/mnt/d/Videos' } }, async ($, on) => {
-  const totals = { ...STATUS.totals, kept_files: 2, kept_gb: 30, kept_same_gb: 10, archived_files: 1, archived_gb: 20, unknown_files: 3, unknown_gb: 9 }
+  const totals = { ...STATUS.totals, kept_files: 2, kept_gb: 30, kept_same_gb: 10, kept_same_files: 1, kept_other_files: 0, archived_files: 1, archived_gb: 20, unknown_files: 3, unknown_gb: 9 }
   const status = { ...STATUS, totals }
   on('command.register', () => ({ value: { command: 'av1' } }))
   on('session.info', () => ({ value: { platform: 'linux' } }))
@@ -218,7 +218,7 @@ test('archived, unknown and mixed-drive originals are each shown as checked', { 
   await $.command.run({ command: 'av1', args: '' })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /^원본 보관/ }))?.text).toBe(
-    '원본 보관 2개 30.0 GB (같은 드라이브 10.0 GB) · 아카이브 1개 20.0 GB · 위치 확인 불가 3개',
+    '원본 보관 2개 30.0 GB (같은 드라이브 1개 10.0 GB, 드라이브 확인 불가 1개) · 아카이브 1개 20.0 GB · 위치 확인 불가 3개',
   )
   await ui.unmount()
 })

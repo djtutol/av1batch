@@ -89,14 +89,55 @@ def is_vr(rel, vs):
 
 MOVED = "moved from "  # note of a state.tsv row written for a file collect_group moved; it is not a conversion
 
-ORIGINALS = "originals.tsv"  # where each converted file's original went: rel, deleted|backup|archive, path, size
-LEDGER_LOCK = threading.Lock()
+# where each converted file's original went: rel, deleted|backup|archive, path, size, mtime_ns (may be empty)
+ORIGINALS = "originals.tsv"
 
 
-def record_original(work, rel, where, path, size):
-    """Append where the original of rel is now; the last row for rel is the current one."""
-    with LEDGER_LOCK, (work / ORIGINALS).open("a", encoding="utf-8") as f:
-        f.write("\t".join((rel, where, str(path), str(size))) + "\n")
+class Originals:
+    """originals.tsv of one root: the last row for a rel says where its original is. A later step (the archive
+    step, or setting a backup aside) advances a record only for the very backup file the record names: same
+    path, size and modification time. A backup of another root sharing the backup folder, or a file that
+    replaced it, is never taken for this root's original. Hold .lock from moving an original into the backup
+    until its record is written, so an archive pass already running cannot record its move first."""
+
+    def __init__(self, work):
+        self.path = work / ORIGINALS
+        self.lock = threading.RLock()
+        self.held = {}  # normalised backup path -> (rel, size, mtime_ns) of originals recorded there
+        last = {}
+        try:
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                f = line.split("\t")
+                if len(f) >= 4:
+                    last[f[0]] = f
+        except OSError:
+            pass
+        for rel, f in last.items():
+            if f[1] == "backup" and len(f) >= 5 and f[3].isdigit() and f[4].isdigit():
+                self.held[self.norm(f[2])] = (rel, int(f[3]), int(f[4]))
+
+    @staticmethod
+    def norm(path):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+    def record(self, rel, where, path, size, mtime_ns=""):
+        with self.lock:
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write("\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n")
+            if where == "backup":
+                self.held[self.norm(path)] = (rel, size, mtime_ns)
+
+    def moved(self, src, where, dst, size, mtime_ns):
+        """The backup file src (size, mtime_ns as read before it moved) is now at dst: 'archive' or a 'backup'
+        under another name. Returns the rel whose record advanced, or None if src was not one of ours."""
+        with self.lock:
+            k = self.norm(src)
+            h = self.held.get(k)
+            if not h or h[1:] != (size, mtime_ns):
+                return None
+            del self.held[k]
+            self.record(h[0], where, dst, size, mtime_ns)
+            return h[0]
 
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
@@ -718,11 +759,14 @@ try { Archive } finally { $s.Close() }
 """
 
 
-def archive_backups(backup, archive, on_done=None):
+def archive_backups(backup, archive, on_done=None, guard=None):
     """Move every file under the backup dir to the same relative path under archive (a Windows path).
     The backup copy is deleted only after the archived copy is in place with the same bytes (MD5).
-    on_done(rel, word, dst, size) is called for each file that left the backup: word 'OK' (copied to the
-    archive) or 'SAME' (the archive already held these bytes, so nothing new was written there)."""
+    on_done(path, word, dst, size, mtime_ns) is called for each backup file at path that did not stay there,
+    with size and mtime_ns as read before the move: word 'OK' (copied to the archive at dst), 'SAME' (the
+    archive at dst already held these bytes, nothing new was written there) or 'RENAMED' (kept in the backup,
+    but under the name dst, because a new file took its name meanwhile). guard, a lock, is held while a backup
+    file is picked up: the run holds it from moving an original into the backup until it has recorded it."""
     if same_location(backup, archive):  # each backup would be its own archived copy, then deleted
         say(f"    archive: skipped, {archive} is the backup folder {backup} itself; backups kept")
         return
@@ -741,8 +785,10 @@ def archive_backups(backup, archive, on_done=None):
         token = secrets.token_hex(4)
         q = p.with_name(f"{p.name}{QUARANTINE[1]}{token}")
         try:
-            size = p.stat().st_size
-            os.rename(p, q)
+            with guard or threading.Lock():
+                st = p.stat()
+                size, mtime_ns = st.st_size, st.st_mtime_ns
+                os.rename(p, q)
         except OSError as e:
             say(f"    archive: kept on backup disk, {rel}: {e}")
             continue
@@ -767,10 +813,12 @@ def archive_backups(backup, archive, on_done=None):
                 pass
             say(f"    archive: {rel} -> {dst}" + (" (already there)" if word == "SAME" else ""))
             if on_done:
-                on_done(rel, word, dst, size)
+                on_done(p, word, dst, size, mtime_ns)
             continue
         if q.exists() and not move_to_backup(q, p):  # back under its name, never over a new file at p
             say(f"    archive: {rel} kept as {q.name}: a new file is at {p.name}")
+            if on_done:
+                on_done(p, "RENAMED", q, size, mtime_ns)
         why = {"CONFLICT": "a different file with this name is already there",
                "SELF": "the archive path is this backup file itself (or is held open by another program)",
                "BUSY": "the archived copy is held open by another program",
@@ -992,8 +1040,9 @@ class Space:
         self.vols.setdefault(k, {"labels": [label], "path": None, "start": None})
         return k
 
-    def key(self, path, label=None):
-        """Volume key of path (or its nearest existing parent): the volume id, ('?', label) if unreadable."""
+    def key(self, path, label=None, late=False):
+        """Volume key of path (or its nearest existing parent): the volume id, ('?', label) if unreadable.
+        late: first seen after something was written there, so its start free space is not known."""
         named, label = label is not None, label or str(path)  # only named places add to a drive's label
         found = dev_of(path)
         if found is None:
@@ -1001,7 +1050,7 @@ class Space:
         dev, q = found
         v = self.vols.get(dev)
         if v is None:
-            free = volume_of(q)
+            free = None if late else volume_of(q)
             self.vols[dev] = {"labels": [label], "path": q, "start": free[1] if free else None}
         elif named and label not in v["labels"] and len(v["labels"]) < 3:
             v["labels"].append(label)
@@ -1021,8 +1070,15 @@ class Space:
                 self.expect[k] -= size
                 self.backed[rel] = (size, k)
 
-    def archived_one(self, rel, word):
-        """The archive step moved the backup of rel on: 'OK' wrote it to the archive, 'SAME' found it there."""
+    def archive_key_of(self, dst):
+        """Volume of an archive destination (a Windows path): a folder inside the archive may be mounted from
+        another drive. Unknown when this system cannot see the archive drive."""
+        arch = local_path(dst)
+        return self.key(arch, late=True) if drive_visible(arch) else self.archive_key or self.unknown(self.archive)
+
+    def archived_one(self, rel, word, dst=None):
+        """The archive step moved the backup of rel on: 'OK' wrote it to the archive at dst, 'SAME' found it
+        there (nothing new written)."""
         with self.lock:
             if rel not in self.backed:  # a backup from an earlier run: not this run's to count
                 return
@@ -1030,7 +1086,7 @@ class Space:
             self.expect[k] += size
             if word == "OK":
                 self.archived += size
-                self.expect[self.archive_key] -= size
+                self.expect[self.archive_key_of(dst) if dst else self.archive_key] -= size
             else:
                 self.already += size
 
@@ -1046,10 +1102,19 @@ class Space:
             where.append(f"{g(self.deleted)} deleted")
         kept = sum(sz for sz, _ in self.backed.values())
         if kept:
-            same = sum(sz for sz, k in self.backed.values() if k == root_key and not isinstance(k, tuple))
-            where.append(f"{g(kept)} kept in {backup}" + (" (same drive as the folder: this space is still used)"
-                                                         if same == kept else f" ({g(same)} on the folder's drive)"
-                                                         if same else " (not on the folder's drive)"))
+            # a drive that cannot be read is unknown, never taken as "another drive"
+            unknown = lambda k: isinstance(k, tuple) or isinstance(root_key, tuple)
+            same = sum(sz for sz, k in self.backed.values() if not unknown(k) and k == root_key)
+            unk = sum(sz for sz, k in self.backed.values() if unknown(k))
+            other = kept - same - unk
+            if same == kept:
+                tail = " (same drive as the folder: this space is still used)"
+            else:
+                parts = [f"{g(same)} on the folder's drive" if same else "",
+                         f"{g(other)} on another drive" if other else "",
+                         f"{g(unk)} on a drive that could not be identified" if unk else ""]
+                tail = " (" + ", ".join(x for x in parts if x) + ")"
+            where.append(f"{g(kept)} kept in {backup}" + tail)
         if self.archived:
             where.append(f"{g(self.archived)} moved on to {self.archive}")
         if self.already:
@@ -1072,14 +1137,14 @@ class Space:
 class Archiver:
     """Runs archive_backups in the background, one pass at a time."""
 
-    def __init__(self, backup, archive, on_done=None):
-        self.backup, self.archive, self.on_done, self.thread = backup, archive, on_done, None
+    def __init__(self, backup, archive, on_done=None, guard=None):
+        self.backup, self.archive, self.on_done, self.guard, self.thread = backup, archive, on_done, guard, None
 
     def start(self):
         if not self.archive:
             return
         self.wait()
-        self.thread = threading.Thread(target=archive_backups, args=(self.backup, self.archive, self.on_done),
+        self.thread = threading.Thread(target=archive_backups, args=(self.backup, self.archive, self.on_done, self.guard),
                                        daemon=True)
         self.thread.start()
 
@@ -1229,14 +1294,20 @@ def main():
 
     # free space before anything moves, the archive step included: every folder a source sits in (one may be
     # a junction to another drive) and every backup path, each sampled once per volume
+    # (a folder inside the archive may also be mounted from another drive)
+    arch_dirs = [(None, local_path(archive + "\\" + p.relative_to(root).as_posix().replace("/", "\\")).parent)
+                 for p in todo] if archive and drive_visible(local_path(archive)) else []
     space = Space([(str(root), root), (str(backup), backup)]
                   + [(None, d) for d in sorted({p.parent for p in todo})]
-                  + [(None, d) for d in sorted({(backup / p.relative_to(root)).parent for p in todo})], archive)
+                  + [(None, d) for d in sorted({(backup / p.relative_to(root)).parent for p in todo})]
+                  + sorted(set(arch_dirs)), archive)
+    originals = Originals(work)
 
-    def archived(rel, word, dst, size):  # the archive step's outcome, from its thread
-        record_original(work, rel, "archive", dst, size)
-        space.archived_one(rel, word)
-    archiver = Archiver(backup, archive, archived)
+    def archived(path, word, dst, size, mtime_ns):  # the archive step's outcome, from its thread
+        rel = originals.moved(path, "backup" if word == "RENAMED" else "archive", dst, size, mtime_ns)
+        if rel and word != "RENAMED":
+            space.archived_one(rel, word, dst)
+    archiver = Archiver(backup, archive, archived, originals.lock)
     archiver.start()  # backups left from earlier runs
 
     # VR groups over several folders are gathered into one once their last file has been handled
@@ -1404,11 +1475,15 @@ def main():
                     os.chmod(src, 0o666)  # Windows refuses to delete a read-only file
                     src.unlink()
         else:
+            # held until the backup is recorded below: an archive pass already running cannot pick the file up
+            # (and record its move) before the record of the move into the backup is written
+            originals.lock.acquire()
             try:
                 why = None if move_to_backup(src, backup / rel) else BACKUP_TAKEN
             except OSError as e:
                 why = f"backup move failed: {e}"
             if why:
+                originals.lock.release()
                 tmp.unlink(missing_ok=True)
                 say(f"    FAIL: {why} ({backup / rel}); original left in place")
                 append_state(state_path, rel, "fail", size, out_size, secs, why)
@@ -1423,6 +1498,7 @@ def main():
                     restored = move_to_backup(backup / rel, src)
                 except OSError:
                     restored = False
+                originals.lock.release()
                 why = f"output rename failed: {e}"
                 if restored:
                     say(f"    FAIL: {why}; original moved back to {src}")
@@ -1431,11 +1507,19 @@ def main():
                     say(f"    FAIL: {why}; original kept at {backup / rel}, move it back by hand")
                     append_state(state_path, rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
                 continue
-            archiver.start()  # moves this backup on while the next file encodes
         say(f"    output: {final}")
         say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
         space.converted(rel, final, size, out_size, None if delete else backup / rel)
-        record_original(work, rel, "deleted" if delete else "backup", "" if delete else backup / rel, size)
+        if delete:
+            originals.record(rel, "deleted", "", size)
+        else:
+            try:
+                kept_mtime = os.stat(backup / rel).st_mtime_ns  # the archive pass cannot have taken it yet
+            except OSError:
+                kept_mtime = ""  # unreadable: no later step can match it, the record stays as written
+            originals.record(rel, "backup", backup / rel, size, kept_mtime)
+            originals.lock.release()
+            archiver.start()  # moves this backup on while the next file encodes
         converted += 1
         speed = (d_src or 0) / secs if secs else 0
         # video size only: a kept original still takes its space (see the space report at the end)

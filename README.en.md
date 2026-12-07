@@ -48,31 +48,52 @@ Linux, WSL and macOS work the same with `python3` and paths such as `/mnt/d/Vide
 
 ## Restore an original
 
-Move the output aside first, then put the original back. This also works when the original has the output's name (an H.264 `clip.mkv`). Without `-Force`, `Rename-Item` and `Move-Item` fail when the target exists, and overwrite nothing.
+`<folder>\.av1batch\originals.tsv` records where each original is. Columns: the original's path, `backup`/`archive`/`deleted`, location, size; with several lines for one file, the **last** one is current. The commands below take only lines whose first column is exactly the given path, check that a file of the recorded size is at the recorded location, move the output aside to `<name>.av1.mkv`, and move the original back. If anything cannot be confirmed, or a target already exists, they stop without overwriting anything. This also works when the original has the output's name (an H.264 `clip.mkv`).
+
+Change only the `$root` and `$rel` lines, then paste the whole block into PowerShell.
 
 ```powershell
-# 1) move the output aside: clip.mkv -> clip.av1.mkv
-Rename-Item -LiteralPath 'D:\Videos\sub\clip.mkv' -NewName 'clip.av1.mkv'
-# 2) put the original back (for an original clip.mp4, use clip.mp4 in both paths)
-Move-Item -LiteralPath 'D:\Videos_orig\sub\clip.mkv' -Destination 'D:\Videos\sub\clip.mkv'
+& {
+  $root = 'D:\Videos'        # the converted folder
+  $rel  = 'sub/clip.mkv'     # the original's path: first column of state.tsv, / separated
+  $list = Join-Path $root '.av1batch\originals.tsv'
+  $row  = Get-Content -LiteralPath $list -Encoding UTF8 |
+          Where-Object { ($_ -split "`t")[0] -ceq $rel } | Select-Object -Last 1
+  $f = @(if ($row) { $row -split "`t" })
+  if ($f.Count -lt 4 -or $f[1] -eq 'deleted' -or -not (Test-Path -LiteralPath $f[2] -PathType Leaf) -or
+      (Get-Item -LiteralPath $f[2]).Length -ne [long]$f[3]) { throw "original not confirmed; nothing changed: $row" }
+  $orig  = $f[2]
+  $dst   = Join-Path $root $rel.Replace('/', '\')
+  $out   = [IO.Path]::ChangeExtension($dst, '.mkv')          # the output
+  $aside = [IO.Path]::ChangeExtension($dst, '.av1.mkv')
+  Rename-Item -LiteralPath $out -NewName (Split-Path $aside -Leaf) -ErrorAction Stop
+  Move-Item -LiteralPath $orig -Destination $dst -ErrorAction Stop
+  "restored $dst <- $orig (output: $aside)"
+}
 ```
 
-On Linux, WSL and macOS use `mv -n` (never overwrites). It skips silently when the target exists, so check that the original has left `_orig`:
+On Linux, WSL and macOS change `root` and `rel`. The recorded location must be a path this system sees (a record made by a WSL run, from WSL; one made in Windows, from PowerShell).
 
 ```bash
-mv -n /mnt/d/Videos/sub/clip.mkv /mnt/d/Videos/sub/clip.av1.mkv
-mv -n /mnt/d/Videos_orig/sub/clip.mkv /mnt/d/Videos/sub/clip.mkv
-ls /mnt/d/Videos_orig/sub/      # clip.mkv still listed: it was not moved
+(
+  root=/mnt/d/Videos        # the converted folder
+  rel='sub/clip.mkv'        # the original's path: first column of state.tsv, / separated
+  row=$(awk -F'\t' -v r="$rel" '$1 == r' "$root/.av1batch/originals.tsv" | tail -n 1)
+  where=$(printf '%s\n' "$row" | cut -f2); orig=$(printf '%s\n' "$row" | cut -f3); size=$(printf '%s\n' "$row" | cut -f4)
+  if [ -z "$row" ] || [ "$where" = deleted ] || [ ! -f "$orig" ] || [ "$(wc -c < "$orig")" -ne "$size" ]; then
+    echo "original not confirmed; nothing changed: $row" >&2; exit 1
+  fi
+  dst="$root/$rel"; out="${dst%.*}.mkv"; aside="${dst%.*}.av1.mkv"
+  if [ -e "$aside" ] || ! mv -n "$out" "$aside" || [ -e "$out" ]; then echo "could not move the output aside; nothing moved" >&2; exit 1; fi
+  if [ -e "$dst" ] || ! mv -n "$orig" "$dst" || [ -e "$orig" ]; then echo "could not move the original back; the output stays as .av1.mkv" >&2; exit 1; fi
+  echo "restored $dst <- $orig (output: $aside)"
+)
 ```
 
-- The restored original stays `done` in `state.tsv`, so a re-run does not convert it again; the set-aside `clip.av1.mkv` is already AV1 and is skipped. Delete it yourself if you do not want it.
-- Where the original is now: the **last** line for that file in `<folder>\.av1batch\originals.tsv` (columns: path, `backup`/`archive`/`deleted`, location, size). Use that location instead of `D:\Videos_orig\...` above.
-  ```powershell
-  Select-String -LiteralPath 'D:\Videos\.av1batch\originals.tsv' -SimpleMatch 'sub/clip.mkv' | Select-Object -Last 1
-  ```
-  - Moved on with `--archive-dir`: it says `archive` and the full archive path, the same as the log's `archive: <file> -> <path>` line.
-  - If the archive step could not move it (another file of that name already there, not enough space), the original stays in `_orig` and the record stays `backup` (log: `archive: kept on backup disk`). A same-named file in the archive folder is then not this original; do not restore from it.
-  - Files converted before this record existed: use the log's `original:` line and any `archive:` line after it.
+- The restored original stays `done` in `state.tsv`, so a re-run does not convert it again; the set-aside `.av1.mkv` is already AV1 and is skipped. Delete it yourself if you do not want it.
+- Moved on with `--archive-dir`: the record says `archive` and the full archive path, the same as the log's `archive: <file> -> <path>` line.
+- If the archive step could not move it (another file of that name already there, not enough space), the original stays in the backup folder and the record stays `backup` (log: `archive: kept on backup disk`). If a new file took its name meanwhile, the original is kept as `<name>.av1arch-<token>` and the record names that file. A same-named file in the archive folder is then not this original.
+- `deleted` means `--delete-original` removed it; it cannot be restored. Files converted before this record existed: use the log's `original:` line and any `archive:` line after it.
 
 ## Reading the space report
 

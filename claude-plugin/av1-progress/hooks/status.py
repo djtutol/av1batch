@@ -147,7 +147,8 @@ def originals(converted, ledger, backups):
     bytes. A location recorded in originals.tsv is looked at; a row from before that file (no record) is
     looked for in the backup folders the log names. Not counted as kept: deleted, missing at the recorded
     place, or unknown (drive not reachable, or an old row found in no backup folder)."""
-    t = {k: 0 for k in ("kept_files", "kept_gb", "kept_same_gb", "archived_files", "archived_gb",
+    t = {k: 0 for k in ("kept_files", "kept_gb", "kept_same_gb", "kept_same_files", "kept_other_files",
+                        "archived_files", "archived_gb",
                         "missing_files", "unknown_files", "unknown_gb")}
     try:
         root_dev = os.stat(ROOT).st_dev
@@ -158,22 +159,28 @@ def originals(converted, ledger, backups):
         t[kind + "_files"] += 1
         if kind + "_gb" in t:
             t[kind + "_gb"] += size / 1e9
-        if kind == "kept":
+        if kind == "kept":  # same drive, another drive, or (neither counted) a drive that cannot be identified
             try:
-                if os.stat(path).st_dev == root_dev:
-                    t["kept_same_gb"] += size / 1e9
+                dev = os.stat(path).st_dev
             except OSError:
-                pass
+                return
+            if root_dev is None:
+                return
+            if dev == root_dev:
+                t["kept_same_files"] += 1
+                t["kept_same_gb"] += size / 1e9
+            else:
+                t["kept_other_files"] += 1
     for rel, size in converted.items():
         rec = ledger.get(rel)
         if rec:
-            where, path, _ = rec
+            where, path, rec_size = rec
             if where == "deleted":
                 continue
             path = here_path(path)
             if not reachable(path):
                 add("unknown", size)
-            elif os.path.isfile(path):
+            elif os.path.isfile(path) and os.path.getsize(path) == rec_size:  # another file there is not it
                 add("kept" if where == "backup" else "archived", size, path)
             else:
                 add("missing", size)
@@ -235,7 +242,7 @@ def duration(rel):
         return None
 
 
-def eta(now, last, cur, encoder="nvenc"):
+def eta(now, last, cur, encoder="nvenc", settings=None):
     """Time left for the whole run: work list from eta_plan.py (rebuilt in the background every 10 min).
     A plan made for another encoder is rebuilt. Work with no rate measured for its encoder settings (SVT
     before any SVT file finished) leaves the total unknown rather than borrowing the GPU's speed."""
@@ -243,7 +250,10 @@ def eta(now, last, cur, encoder="nvenc"):
         plan = json.load(open(PLAN, encoding="utf-8"))
     except (OSError, ValueError):
         plan = None
-    if plan and plan.get("encoder", "nvenc") != encoder:  # older plans have no encoder: they were NVENC
+    # a plan for other encoder settings (another encoder, or another SVT preset) is not used; older plans
+    # without settings were NVENC
+    settings = settings or encoder
+    if plan and plan.get("settings", plan.get("encoder", "nvenc")) != settings:
         plan = None
     stale = not plan or now - plan["updated"] > 600
     if not os.path.isdir(WORK):  # no run yet (a dry run makes no state folder): nothing to plan
@@ -276,8 +286,10 @@ def eta(now, last, cur, encoder="nvenc"):
         w = plan["work"].get(cur["rel"])
         if w and w[1] in rate:
             secs += cost(w[0], w[1], w[2]) * (1 - (cur.get("pct") or 0) / 100)
-        else:
-            secs += cur.get("eta_s") or 0
+        elif cur.get("eta_s") is not None:  # the current file's own speed, from its ffmpeg log
+            secs += cur["eta_s"]
+        else:  # neither a rate nor a live speed: not zero seconds, but unknown
+            return {"unknown": True, "files": files + 1}
         files += 1
     return {"remaining_s": secs, "files": files, "end": time.strftime("%m/%d %H:%M", time.localtime(now + secs))}
 
@@ -430,7 +442,8 @@ def main():
                         item["phase"] = "검증"
         item["phase_s"] = now - item.get("enc_start", item["started"])
         res["current"] = item
-    res["eta"] = eta(now, last, res["current"], run_encoder(log)[0])
+    enc, preset = run_encoder(log)
+    res["eta"] = eta(now, last, res["current"], enc, enc if enc == "nvenc" else f"svt{preset or 6}")
     print(json.dumps(res))  # ASCII escapes: a Windows console code page cannot print every file name
 
 
