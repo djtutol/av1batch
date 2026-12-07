@@ -19,8 +19,10 @@ const STATUS = {
   stop_pending: false,
   updated: '12:00:00',
   current: { idx: 6, total: 872, rel: 'VR/sample/movie.mp4', size_gb: 10, phase: '인코딩', pct: 48.2, speed: '3.21x', file_left_s: 754, file_end: '12:13' },
-  totals: { done: 2, vr_kept: 1, skip_ratio: 0, fail: 0, saved_gb: 3, src_gb: 35, out_gb: 17 },
+  totals: { done: 2, vr_kept: 1, skip_ratio: 0, fail: 0, video_saved_gb: 18, src_gb: 35, out_gb: 17, kept_files: 1, kept_gb: 20 },
   free_gb: 390,
+  backup_same_drive: true,
+  backup_free_gb: null,
   eta: { remaining_s: 213840, files: 708, end: '11/15 09:30' },
   last_done: { rel: 'VR/prev/done.mp4', src_gb: 10.66, out_gb: 5.25 },
   run_start: '11-11 15:31',
@@ -42,8 +44,10 @@ test('file name is hidden until the toggle is pressed', { options: { root: '/mnt
   expect((await ui.find({ type: 'Text', text: /48\.2%/ }))?.text).toContain('48.2% · 3.21x')
   expect((await ui.find({ type: 'Text', text: /현재 파일/ }))?.text).toBe('현재 파일 13분 남음 · 12:13 완료 예정')
   expect(await ui.find({ type: 'Text', text: /movie\.mp4/ })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /^완료/ }))?.text).toBe('완료 2개 · 35.0 → 17.0 GB (−18.0 GB, 49%)')
-  expect((await ui.find({ type: 'Text', text: /^확보/ }))?.text).toBe('확보 +3.0 GB · 여유 390 GB')
+  expect((await ui.find({ type: 'Text', text: /^완료/ }))?.text).toBe('완료 2개 · 영상 35.0 → 17.0 GB (−18.0 GB, 49%)')
+  expect((await ui.find({ type: 'Text', text: /^원본 보관/ }))?.text).toBe('원본 보관 1개 20.0 GB (같은 드라이브)')
+  expect((await ui.find({ type: 'Text', text: /^여유/ }))?.text).toBe('여유 390 GB (지금)')
+  expect(await ui.find({ type: 'Text', text: /^확보/ })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /전체 남은/ }))?.text).toBe('전체 남은 시간 59시간 24분 · 11/15 09:30 종료 예정 · 708개')
   expect((await ui.find({ type: 'Text', text: /직전 파일/ }))?.text).toBe('직전 파일 10.7 → 5.3 GB (−5.4 GB, 49%)')
   expect(await ui.find({ type: 'Text', text: /done\.mp4/ })).toBeUndefined()
@@ -169,4 +173,35 @@ test('a session that never types /av1 opens nothing and runs nothing', { options
   await $.command.run({ command: 'av1', args: '' })
   expect(opened).toEqual(['av1-progress'])
   expect(runs.length).toBe(1)
+})
+
+test('originals on another drive show that drive and its free space', { options: { root: 'D:\Videos' } }, async ($, on) => {
+  const status = { ...STATUS, backup_same_drive: false, backup_free_gb: 812.4 }
+  on('command.register', () => ({ value: { command: 'av1' } }))
+  on('session.info', () => ({ value: { platform: 'windows' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(status), stderr: '' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'av1', args: '' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^원본 보관/ }))?.text).toBe('원본 보관 1개 20.0 GB (다른 드라이브)')
+  expect((await ui.find({ type: 'Text', text: /^여유/ }))?.text).toBe('여유 390 GB (지금) · 백업 드라이브 812 GB')
+  await ui.unmount()
+})
+
+test('with no original kept the pane says so, apart from the video reduction', { options: { root: '/mnt/d/Videos' } }, async ($, on) => {
+  const status = { ...STATUS, totals: { ...STATUS.totals, kept_files: 0, kept_gb: 0 }, backup_same_drive: null }
+  on('command.register', () => ({ value: { command: 'av1' } }))
+  on('session.info', () => ({ value: { platform: 'linux' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(status), stderr: '' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'av1', args: '' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /원본/ }))?.text).toBe('보관 중인 원본 없음')
+  expect((await ui.find({ type: 'Text', text: /^완료/ }))?.text).toContain('−18.0 GB')
+  await ui.unmount()
 })

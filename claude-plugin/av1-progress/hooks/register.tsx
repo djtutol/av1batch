@@ -6,7 +6,7 @@ import type { Status } from '../types'
 const PANE = 'av1-progress'
 const TITLE = 'AV1 변환'
 // Bump the tag when Status changes shape: it declines what an older version stored.
-const status = atom({ plugin: 'av1-progress', key: 'status' } as const, null, { shape: 'status-5' })
+const status = atom({ plugin: 'av1-progress', key: 'status' } as const, null, { shape: 'status-6' })
 // Session-only toggle: file names stay hidden until asked for.
 const showName = atom({ plugin: 'av1-progress', key: 'showName' } as const, false)
 
@@ -29,6 +29,9 @@ const hm = (secs: number) => {
 // "144.7 → 69.1 GB (−75.6 GB, 48%)"
 const shrink = (src: number, out: number) =>
   `${src.toFixed(1)} → ${out.toFixed(1)} GB (−${(src - out).toFixed(1)} GB, ${src > 0 ? Math.round((out / src) * 100) : 0}%)`
+
+// where kept originals sit: on the folder's drive they still take its space
+const KEPT_WHERE: Record<string, string> = { true: ' (같은 드라이브)', false: ' (다른 드라이브)', null: '', undefined: '' }
 
 const WHERE: Record<string, string> = { Windows: '  (Windows 실행)', other: '  (다른 환경에서 실행 중)' }
 
@@ -107,15 +110,19 @@ export const register: Register = (on, options) => {
         {isNameShown && c && <Text dimColor>{fit(c.rel, cols)}</Text>}
         {t.done > 0 && (
           <Text>
-            완료 {t.done}개 · {shrink(t.src_gb, t.out_gb)}
+            완료 {t.done}개 · 영상 {shrink(t.src_gb, t.out_gb)}
           </Text>
         )}
         {t.done > 0 && (
           <Text>
-            확보 {t.saved_gb >= 0 ? '+' : '−'}
-            {Math.abs(t.saved_gb).toFixed(1)} GB · 여유 {Math.round(s.free_gb)} GB
+            {t.kept_files > 0 ? `원본 보관 ${t.kept_files}개 ${t.kept_gb.toFixed(1)} GB` : '보관 중인 원본 없음'}
+            {t.kept_files > 0 ? KEPT_WHERE[String(s.backup_same_drive)] : ''}
           </Text>
         )}
+        <Text>
+          여유 {Math.round(s.free_gb)} GB (지금)
+          {s.backup_free_gb != null ? ` · 백업 드라이브 ${Math.round(s.backup_free_gb)} GB` : ''}
+        </Text>
         {s.eta?.pending && <Text dimColor>전체 남은 시간 계산 중…</Text>}
         {s.eta && s.eta.remaining_s !== undefined && (
           <Text>
@@ -162,7 +169,7 @@ function emptyStatus(): Status {
     stop_pending: false,
     updated: '',
     current: null,
-    totals: { done: 0, vr_kept: 0, skip_ratio: 0, fail: 0, saved_gb: 0, src_gb: 0, out_gb: 0 },
+    totals: { done: 0, vr_kept: 0, skip_ratio: 0, fail: 0, video_saved_gb: 0, src_gb: 0, out_gb: 0, kept_files: 0, kept_gb: 0 },
     free_gb: 0,
     run_start: null,
     recent: [],

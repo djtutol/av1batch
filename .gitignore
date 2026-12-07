@@ -3,6 +3,7 @@
 !/.gitignore
 !/av1batch.py
 !/README.md
+!/README.en.md
 !/skills/
 !/claude-plugin/
 !/tests/

@@ -1,25 +1,89 @@
 # av1batch
 
+[English quick start](README.en.md)
+
 폴더 안의 H.264 등 동영상을 AV1(MKV)로 한꺼번에 변환해 디스크 용량을 줄이는 Python 스크립트입니다. 변환본을 검증한 뒤에만 원본을 옮기거나 지웁니다.
 
 - 큰 파일부터 처리하고, 중간에 멈춰도 다시 실행하면 이어서 처리합니다.
 - 샘플을 먼저 인코딩해 보고, 용량이 충분히 줄지 않을 파일은 건너뜁니다.
 - 변환본의 코덱, 길이, 트랙 수, 프레임 수를 확인하고 실제로 디코딩해 본 뒤에만 원본을 지웁니다.
-- VR 영상 원본은 기본으로 보존합니다. 다른 드라이브로 옮겨 둘 수도 있습니다.
+- 원본은 기본으로 지우지 않고 `<폴더>_orig` 로 옮겨 둡니다. 지우는 것은 옵션을 붙였을 때뿐이고, VR 원본은 그때도 보존합니다. 다른 드라이브로 옮겨 둘 수도 있습니다.
+- 쓸 수 있는 인코더를 짧은 시험 인코딩으로 확인해 NVIDIA GPU(NVENC)나 CPU(SVT-AV1)를 자동으로 고릅니다.
+- 끝나면 영상 크기가 줄어든 양과 디스크 여유 공간의 실제 변화를 따로 보여 줍니다.
 - 내용이 같은 중복 파일을 찾아 리포트하고, 원하면 하나만 남기고 지웁니다.
 - Claude Code와 Codex CLI에서 쓸 수 있는 skill이 들어 있습니다([AI CLI에서 쓰기](#ai-cli에서-쓰기-claude-code--codex-cli)).
 
 ## 목차
 
+0. [빠른 시작 (Windows)](#빠른-시작-windows)
 1. [준비물](#준비물)
 2. [환경별 설정](#환경별-설정): [Windows](#windows) · [WSL](#wsl-windows-의-linux) · [Linux](#linux) · [macOS](#macos)
 3. [설치 확인](#설치-확인)
 4. [처음 사용하기](#처음-사용하기)
 5. [AI CLI에서 쓰기 (Claude Code / Codex CLI)](#ai-cli에서-쓰기-claude-code--codex-cli)
-6. [동작 상세](#동작-상세)
+6. [동작 상세](#동작-상세) · [공간 변화 읽기](#공간-변화-읽기)
 7. [옵션](#옵션)
 8. [실측 예](#실측-예-rtx-40-시리즈-gpu-cq-38)
 9. [문제 해결](#문제-해결)
+
+## 빠른 시작 (Windows)
+
+처음 쓰는 경우 이 순서대로 한 파일만 변환해 보고, 결과와 원본을 확인한 뒤에 전체를 돌리세요. 예시의 `D:\Videos` 는 변환할 폴더입니다. 이 순서로는 어떤 원본도 지워지지 않습니다.
+
+1. PowerShell 에서 Python 과 ffmpeg 를 설치하고, **새 PowerShell 창**을 엽니다.
+   ```powershell
+   winget install -e --id Python.Python.3.12
+   winget install -e --id Gyan.FFmpeg
+   ```
+2. 저장소를 받습니다.
+   ```powershell
+   git clone https://github.com/djtutol/av1batch.git $HOME\av1batch
+   cd $HOME\av1batch
+   $env:PYTHONUTF8 = 1
+   ```
+3. 인코더를 확인합니다. 실제 영상 없이 1초 안쪽의 시험 인코딩만 합니다.
+   ```powershell
+   python av1batch.py --check-encoder
+   ```
+   `auto picks: nvenc` 또는 `auto picks: svt` 가 나오면 됩니다. 둘 다 실패하면 출력의 `Fix:` 를 따르세요([문제 해결](#문제-해결)).
+4. 무엇을 처리할지 봅니다. 파일을 바꾸거나 옮기지 않고, `D:\Videos\.av1batch` 상태 폴더도 만들지 않습니다.
+   ```powershell
+   python av1batch.py D:\Videos --dry-run
+   ```
+5. 한 파일만 변환합니다. 원본은 지우지 않고 `D:\Videos_orig` 아래 같은 경로로 옮깁니다.
+   ```powershell
+   python av1batch.py D:\Videos --limit 1
+   ```
+   끝에 나오는 `output:` 이 변환본, `original:` 이 옮겨 둔 원본입니다. 예를 들어 `D:\Videos\sub\clip.mp4` 는 변환본 `D:\Videos\sub\clip.mkv`, 원본 `D:\Videos_orig\sub\clip.mp4` 가 됩니다. 마지막의 `Space this run` 은 [공간 변화 읽기](#공간-변화-읽기)를 보세요. 원본을 같은 드라이브에 보관하는 동안에는 여유 공간이 오히려 변환본 크기만큼 줄어듭니다.
+6. 변환본을 재생해 봅니다. 마음에 들지 않으면 원본을 되돌립니다. 아래 [원본 되돌리기](#원본-되돌리기)를 참고하세요.
+7. 괜찮으면 전체를 별도 창에서 돌립니다. 이때도 원본은 `D:\Videos_orig` 로 옮겨질 뿐 지워지지 않습니다.
+   ```powershell
+   Start-Process python -ArgumentList 'av1batch.py','D:\Videos' `
+     -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized
+   ```
+   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요. `'--delete-original'` 을 `-ArgumentList` 에 더하면 검증을 통과한 원본을 지웁니다(VR 원본은 그래도 보존). 되돌릴 수 없습니다.
+
+### 원본 되돌리기
+
+변환본을 다른 이름으로 비켜 둔 뒤 원본을 제자리로 옮깁니다. 원본이 `clip.mkv` 처럼 변환본과 이름이 같은 경우도 이 순서면 안전합니다. `Rename-Item` 과 `Move-Item` 은 `-Force` 없이 쓰면 대상에 파일이 있을 때 실패하고 아무것도 덮어쓰지 않습니다.
+
+```powershell
+# 1) 변환본을 비켜 둠: clip.mkv -> clip.av1.mkv
+Rename-Item -LiteralPath 'D:\Videos\sub\clip.mkv' -NewName 'clip.av1.mkv'
+# 2) 원본을 제자리로 (원본이 clip.mp4 였다면 두 경로 모두 clip.mp4)
+Move-Item -LiteralPath 'D:\Videos_orig\sub\clip.mkv' -Destination 'D:\Videos\sub\clip.mkv'
+```
+
+Linux·WSL·macOS 에서는 `mv -n`(덮어쓰지 않음)을 씁니다. 대상이 이미 있으면 옮기지 않고 넘어가므로, 원본이 `_orig` 에 남아 있는지 `ls` 로 확인하세요.
+
+```bash
+mv -n /mnt/d/Videos/sub/clip.mkv /mnt/d/Videos/sub/clip.av1.mkv
+mv -n /mnt/d/Videos_orig/sub/clip.mkv /mnt/d/Videos/sub/clip.mkv
+ls /mnt/d/Videos_orig/sub/      # clip.mkv 가 남아 있으면 옮겨지지 않은 것
+```
+
+- 되돌린 원본은 `state.tsv` 에 `done` 으로 남아 있어 다시 실행해도 변환하지 않습니다. 비켜 둔 `clip.av1.mkv` 는 이미 AV1 이라 건너뜁니다. 필요 없으면 직접 지우세요.
+- `--archive-dir` 를 썼다면 원본은 `_orig` 대신 그 폴더의 같은 경로에 있습니다.
 
 ## 준비물
 
@@ -27,15 +91,17 @@
 |---|---|---|
 | Python | 3.8 이상 | 표준 라이브러리만 씀. 추가 설치 패키지 없음 |
 | ffmpeg / ffprobe | `av1_nvenc` 또는 `libsvtav1` 인코더, `libdav1d` 디코더가 들어 있는 빌드 | 아래 환경별 설치 참고. 시스템 기본 ffmpeg 에는 `av1_nvenc` 가 없는 경우가 많음 |
-| GPU (선택) | AV1 인코딩을 지원하는 NVIDIA GPU (RTX 40 시리즈 이상) + 최신 드라이버 | 없으면 `--encoder svt`(CPU, 약 4배 느림). RTX 30 이하, AMD, Intel GPU 는 AV1 하드웨어 인코딩 미지원 → `svt` |
-| 여유 공간 | 변환 중인 파일 크기만큼 + `--min-free-gb`(기본 30 GB) | 부족하면 자동으로 멈춤 |
+| GPU (선택) | AV1 인코딩을 지원하는 NVIDIA GPU (RTX 40 시리즈 이상) + 최신 드라이버 | 없거나 시험 인코딩이 실패하면 자동으로 `svt`(CPU, 약 4배 느림)를 씀. RTX 30 이하는 AV1 하드웨어 인코더가 없음. AMD(RX 7000 이상)·Intel(Arc, 최근 내장 GPU)에도 AV1 하드웨어 인코더가 있지만 av1batch 는 아직 쓰지 않으므로 이 PC 들에서도 `svt` 로 변환 |
+| 여유 공간 | 변환 중인 파일 크기만큼 + `--min-free-gb`(기본 30 GB) | 부족하면 자동으로 멈춤. 원본을 같은 드라이브의 `<폴더>_orig` 에 보관하는 기본 설정에서는 변환할수록 여유 공간이 변환본 크기만큼 줄어듦 |
 | PowerShell (선택) | `--archive-dir` 를 쓸 때만 | Windows·WSL 전용 |
 
 ffmpeg 위치는 이렇게 정합니다.
 
 1. 환경 변수 `AV1BATCH_FFDIR` 에 폴더를 주면, 그 폴더의 `ffmpeg`·`ffprobe` 를 씁니다.
 2. 없으면 PATH 에 있는 것을 씁니다.
-3. 고른 인코더가 그 ffmpeg 에 없으면 바로 종료합니다. 파일이 줄줄이 실패로 기록되지 않게 하기 위해서입니다.
+3. 기본(`--encoder auto`)은 실행을 시작할 때 생성한 시험 화면을 0.5초 인코딩해 봅니다. NVENC 가 되면 NVENC, 안 되면 SVT 를 쓰고, 고른 인코더와 이유를 로그에 남깁니다. 둘 다 안 되면 할 일을 알려 주고 종료합니다.
+   - `--dry-run`·`--find-dups` 는 빠르게 끝나도록 시험 인코딩 없이 ffmpeg 의 인코더 목록으로만 판단합니다.
+   - `--encoder nvenc`·`--encoder svt` 로 정하면 시험 없이 그대로 씁니다. 그 인코더가 ffmpeg 에 없을 때만 바로 종료합니다. 파일이 줄줄이 실패로 기록되지 않게 하기 위해서입니다.
 
 ## 환경별 설정
 
@@ -53,7 +119,7 @@ PowerShell 에서 진행합니다.
 3. 새 PowerShell 창을 열고 [설치 확인](#설치-확인)을 합니다.
 4. 저장소를 받습니다.
    ```powershell
-   git clone <이 저장소 URL> $HOME\av1batch
+   git clone https://github.com/djtutol/av1batch.git $HOME\av1batch
    cd $HOME\av1batch
    ```
 5. 실행합니다.
@@ -62,11 +128,12 @@ PowerShell 에서 진행합니다.
    # $env:AV1BATCH_FFDIR = "C:\ffmpeg\bin"               # ffmpeg 가 PATH 에 없을 때만
    python av1batch.py D:\Videos --dry-run
    ```
-6. 오래 걸리는 변환은 별도 창에서 돌립니다.
+6. 오래 걸리는 변환은 별도 창에서 돌립니다. 원본은 `D:\Videos_orig` 로 옮겨집니다.
    ```powershell
-   Start-Process python -ArgumentList 'av1batch.py','D:\Videos','--delete-original' `
+   Start-Process python -ArgumentList 'av1batch.py','D:\Videos' `
      -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized
    ```
+   - 원본을 지우려면 변환본을 확인한 뒤 `'--delete-original'` 을 `-ArgumentList` 에 직접 더합니다.
    - 멈추려면 `New-Item D:\Videos\.av1batch\STOP` 을 실행합니다. 현재 파일까지 처리하고 멈춥니다.
    - 진행 상황은 `Get-Content D:\Videos\.av1batch\av1batch.log -Tail 20 -Wait` 로 봅니다.
 
@@ -91,13 +158,14 @@ GPU 를 쓸 때 가장 잘 시험된 환경입니다.
    ```
 4. [설치 확인](#설치-확인) 후 저장소를 받습니다.
    ```bash
-   git clone <이 저장소 URL> ~/av1batch && cd ~/av1batch
+   git clone https://github.com/djtutol/av1batch.git ~/av1batch && cd ~/av1batch
    ```
 5. Windows 드라이브는 `/mnt/c`, `/mnt/d` 처럼 보입니다.
    ```bash
    python3 av1batch.py /mnt/d/Videos --dry-run
-   # 오래 걸리는 변환: 터미널을 닫아도 계속 돌게 실행
-   setsid nohup python3 av1batch.py /mnt/d/Videos --delete-original > run_all.out 2>&1 &
+   # 오래 걸리는 변환: 터미널을 닫아도 계속 돌게 실행. 원본은 /mnt/d/Videos_orig 로 옮겨짐
+   setsid nohup python3 av1batch.py /mnt/d/Videos > run_all.out 2>&1 &
+   # 원본을 지우려면 변환본을 확인한 뒤 --delete-original 을 직접 붙임
    ```
 6. VR 원본을 다른 드라이브로 옮기려면 `--archive-dir 'E:\Videos_orig'` 를 붙입니다. USB 드라이브처럼 WSL 에 마운트되지 않은 드라이브도 됩니다([원본을 다른 드라이브로 옮기기](#원본을-다른-드라이브로-옮기기---archive-dir)).
 
@@ -110,7 +178,7 @@ GPU 를 쓸 때 가장 잘 시험된 환경입니다.
 
 ### macOS
 
-macOS 에는 NVENC 가 없으므로 CPU 인코더 `--encoder svt` 를 씁니다.
+macOS 에는 NVENC 가 없으므로 자동으로 CPU 인코더(SVT)를 씁니다. 아래처럼 `--encoder svt` 를 붙여 시험 인코딩을 건너뛰어도 됩니다.
 
 1. [Homebrew](https://brew.sh) 를 설치한 뒤 Python 과 ffmpeg 를 설치합니다.
    ```bash
@@ -118,10 +186,11 @@ macOS 에는 NVENC 가 없으므로 CPU 인코더 `--encoder svt` 를 씁니다.
    ```
 2. [설치 확인](#설치-확인) 후 실행합니다.
    ```bash
-   git clone <이 저장소 URL> ~/av1batch && cd ~/av1batch
+   git clone https://github.com/djtutol/av1batch.git ~/av1batch && cd ~/av1batch
    python3 av1batch.py ~/Movies/Videos --encoder svt --dry-run
-   # 오래 걸리는 변환: 잠자기 방지(caffeinate) + 터미널 분리
-   nohup caffeinate -i python3 av1batch.py ~/Movies/Videos --encoder svt --delete-original > run_all.out 2>&1 &
+   # 오래 걸리는 변환: 잠자기 방지(caffeinate) + 터미널 분리. 원본은 ~/Movies/Videos_orig 로 옮겨짐
+   nohup caffeinate -i python3 av1batch.py ~/Movies/Videos --encoder svt > run_all.out 2>&1 &
+   # 원본을 지우려면 변환본을 확인한 뒤 --delete-original 을 직접 붙임
    ```
 3. 원본 백업을 외장 디스크에 두려면 `--backup-dir /Volumes/<디스크>/Videos_orig` 를 붙입니다. `--archive-dir` 는 Windows 전용입니다.
 4. 속도가 너무 느리면 `--preset 8` 처럼 숫자를 올리세요. 빨라지는 대신 용량이 조금 커집니다.
@@ -137,6 +206,14 @@ nvidia-smi                                                      # NVENC 를 쓸 
 python3 --version                                               # 3.8 이상
 ```
 
+ffmpeg 가 보여도 드라이버나 GPU 때문에 NVENC 가 실제로는 안 될 수 있습니다. 저장소를 받은 뒤 시험 인코딩으로 확인하세요(1초 안팎, 실제 영상 불필요).
+
+```bash
+python3 av1batch.py --check-encoder     # Windows 는 python
+```
+
+인코더마다 `test encode OK` 또는 실패 이유를 보여 주고, 자동 선택이 무엇을 고를지(`auto picks:`)와 고칠 방법을 알려 줍니다. 쓸 수 있는 인코더가 있으면 종료 코드 0, 없으면 1 입니다.
+
 Windows PowerShell 에서는 `grep` 대신 `findstr` 을 씁니다. 예: `ffmpeg -hide_banner -encoders | findstr av1`
 
 ## 처음 사용하기
@@ -144,16 +221,23 @@ Windows PowerShell 에서는 `grep` 대신 `findstr` 을 씁니다. 예: `ffmpeg
 순서대로 해 보는 것을 권합니다. 아래 예시의 `/mnt/d/Videos` 는 변환할 폴더입니다. Windows 는 `D:\Videos`, macOS 는 `~/Movies/Videos` 처럼 바꾸고, macOS 에서는 `--encoder svt` 를 붙이세요.
 
 ```bash
-# 1. 무엇을 어떤 순서로 처리할지만 보기 (아무것도 바꾸지 않음)
+# 1. 무엇을 어떤 순서로 처리할지만 보기
 python3 av1batch.py /mnt/d/Videos --dry-run
 
 # 2. 한 개만 변환해 보기. 원본은 지우지 않고 /mnt/d/Videos_orig 로 옮김
 python3 av1batch.py /mnt/d/Videos --limit 1
 
-# 3. 결과(.mkv)를 재생해 보고 괜찮으면 전체 실행. 검증을 통과한 원본은 삭제 (VR 원본은 보존)
+# 3. 결과(.mkv)를 재생해 보고 괜찮으면 전체 실행. 원본은 계속 /mnt/d/Videos_orig 로 옮김
+python3 av1batch.py /mnt/d/Videos
+
+# 4. (선택) 공간을 확보하려면, 확인한 뒤 직접 고름: 검증을 통과한 원본 삭제 (VR 원본은 보존)
 python3 av1batch.py /mnt/d/Videos --delete-original
 ```
 
+- `--dry-run` 은 영상 파일을 바꾸거나 옮기지 않고, 로그도 쓰지 않습니다.
+  - `<폴더>/.av1batch/` 상태 폴더가 없으면 만들지 않습니다. 있으면 `state.tsv` 를 읽기만 합니다.
+  - `--delete-dups` 를 함께 주면 지우지는 않고 중복 리포트(`duplicates.tsv`, `hash_cache.json`)만 그 폴더에 씁니다.
+  - 인코더는 시험 인코딩 없이 목록으로만 판단해 `encoder choice:` 줄에 보여 줍니다.
 - 진행 기록은 `<폴더>/.av1batch/` 에 남습니다.
   - `av1batch.log`: 처리 기록
   - `state.tsv`: 파일별 결과
@@ -222,7 +306,15 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 ### 진행 패널 (Claude Code)
 
-`claude-plugin/av1-progress` 는 Claude Code 화면 옆에 변환 진행 상황을 띄우는 플러그인입니다. 현재 파일·진행률·속도·현재 파일 완료 예정 시각, 완료 개수와 확보한 용량, 전체 남은 시간을 5초마다 갱신합니다.
+`claude-plugin/av1-progress` 는 Claude Code 화면 옆에 변환 진행 상황을 띄우는 플러그인입니다. 현재 파일·진행률·속도·현재 파일 완료 예정 시각, 완료 개수, 전체 남은 시간을 5초마다 갱신합니다.
+
+공간 관련 줄은 서로 다른 값을 따로 보여 줍니다.
+
+| 줄 | 뜻 |
+|---|---|
+| `완료 N개 · 영상 A → B GB (−C GB, %)` | `state.tsv` 에 기록된 모든 실행의 변환 전후 크기 합. 영상이 줄어든 양이며 디스크 여유 공간 변화가 아님 |
+| `원본 보관 N개 X GB (같은 드라이브)` | 변환된 파일의 원본 중 지금 백업 폴더에 있는 것. 같은 드라이브면 그만큼 공간을 계속 차지함. 백업 폴더는 마지막 실행 로그의 `backup_dir=` 에서 읽음 |
+| `여유 N GB (지금)` | 변환 폴더 드라이브의 현재 여유 공간(측정값). 백업이 다른 드라이브면 그 드라이브 여유도 표시 |
 
 설정은 Claude Code 사용자 설정 파일(Windows `%USERPROFILE%\.claude\settings.json`, 그 밖 `~/.claude/settings.json`)에 두 항목을 넣습니다. 이미 있는 `env` 나 `pluginConfigs` 가 있으면 그 안에 항목만 추가합니다.
 
@@ -258,7 +350,8 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 1. 큰 파일부터 처리합니다. 이미 AV1이거나 `--skip-codec` 코덱(기본 `hevc`)이면 건너뜁니다. VR 은 파일명이 같은 계열끼리 묶습니다(확인·정리하기 쉽게):
    - 파일명의 기본 이름(영문자+숫자 부분, 예: `ABC-123A`·`ABC-123_B` → `ABC-123`)이 같으면 폴더가 달라도(`part 1 of 2` / `part 2 of 2` 등) 한 묶음, 기본 이름이 없으면 폴더 단위
    - 일부가 이미 변환된 묶음을 먼저, 나머지 묶음은 가장 큰 파일 차례에 파일명 순으로 이어서 처리
-   - 묶음의 마지막 파일까지 처리하면 여러 폴더에 흩어진 파일을 한 폴더로 옮깁니다.
+   - 처리 순서만 바꾸며, 기본 실행은 파일을 다른 폴더로 옮기지 않습니다.
+   - `--collect-vr` 를 붙이면 묶음의 마지막 파일까지 처리한 뒤 여러 폴더에 흩어진 파일을 한 폴더로 옮깁니다.
      - 대상은 폴더명에 그 기본 이름이 들어간 폴더 중 파일이 가장 많은 곳입니다. 동률이면 첫 파일의 폴더입니다.
      - 대상에 같은 이름이 있으면 옮기지 않고 로그에 남깁니다.
      - 비게 된 폴더는 지웁니다.
@@ -276,6 +369,22 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 5. 통과하면 `<이름>.mkv` 로 확정하고(수정 시각 보존) 원본을 옮기거나 지웁니다. 변환본을 먼저 확정하므로 중간에 죽어도 둘 다 잃지 않습니다.
 
 실패하거나 검증을 통과하지 못하면 임시 파일만 지우고 원본은 그대로 둡니다.
+
+### 공간 변화 읽기
+
+실행이 끝나면 `Space this run` 에 이번 실행에서 변환한 파일만 세어 세 가지를 따로 보여 줍니다. 이전 실행의 기록은 섞지 않습니다.
+
+| 줄 | 뜻 | 성격 |
+|---|---|---|
+| `video size: A -> B (C smaller)` | 원본과 변환본 크기의 차이. 원본을 어디에 두든 같음 | 파일 크기로 계산 |
+| `originals:` | 원본이 어디로 갔는지: 지움(`deleted`), 백업 폴더에 보관(`kept in`), `--archive-dir` 로 옮김(`moved on to`) | 끝날 때 확인 |
+| `drive of ...: expected ..., observed ...` | 관련 드라이브(변환 폴더, 백업, 아카이브)마다 한 줄. 같은 드라이브는 한 번만 셈 | `expected` 는 파일 크기로 계산한 예상, `observed` 는 시작과 끝의 여유 공간 측정값 |
+
+예를 들어 원본 10 GB 가 4 GB 로 줄어도, 원본을 같은 드라이브의 `<폴더>_orig` 에 보관하면 영상은 6 GB 줄었지만 드라이브 여유 공간은 4 GB 줄어듭니다(`expected -4.00 GB`). 원본을 지우면 `+6.00 GB`, 백업이 다른 드라이브면 변환 폴더 드라이브 `+6.00 GB`, 백업 드라이브 `-10.00 GB` 입니다.
+
+- `observed` 는 그 드라이브에 다른 프로그램이 쓰거나 지운 것, 이전 실행의 백업을 아카이브로 옮긴 것까지 포함합니다. 그래서 `expected` 와 다를 수 있습니다.
+- 아카이브 이동이 끝난 뒤에 측정합니다. WSL 에 마운트되지 않은 드라이브처럼 여기서 볼 수 없는 드라이브는 `not available` 로 표시하고 추정하지 않습니다.
+- 진행 중 `done:` 줄의 `video size -X GB so far` 도 영상 크기 감소량입니다.
 
 ### VR 원본 보존
 
@@ -322,7 +431,8 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 
 | 옵션 | 기본값 | 설명 |
 |---|---|---|
-| `--encoder` | `nvenc` | `svt` 는 libsvtav1 (CPU, 비트당 화질은 조금 낫지만 약 4배 느림) |
+| `--encoder` | `auto` | `auto`: 시험 인코딩으로 NVENC, 안 되면 SVT. `nvenc`: av1_nvenc 를 시험 없이 사용. `svt`: libsvtav1 (CPU, 비트당 화질은 조금 낫지만 약 4배 느림) |
+| `--check-encoder` | 꺼짐 | 두 인코더를 시험 인코딩해 결과, 자동 선택, 고칠 방법을 보여 주고 종료 (폴더 불필요) |
 | `--cq` | 38 | av1_nvenc 품질 (0~63, 낮을수록 고화질·대용량) |
 | `--nv-preset-4k` / `--nv-preset` | p1 / p2 | 긴 변 2560 이상 / 그 미만 (p1 이 가장 빠름) |
 | `--crf` / `--preset` | 30 / 6 | libsvtav1 품질 / 속도 (preset 이 클수록 빠름) |
@@ -337,9 +447,10 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 | `--retry-failed` | 꺼짐 | 실패 기록된 파일 다시 시도 |
 | `--no-hwdec` | 꺼짐 | NVENC 사용 시에도 CPU 디코딩 |
 | `--no-estimate` | 꺼짐 | 샘플 압축률 예측 생략 |
-| `--dry-run` | 꺼짐 | 대상 목록만 출력 |
+| `--dry-run` | 꺼짐 | 대상 목록만 출력. 파일·상태 폴더를 만들거나 바꾸지 않음 |
 | `--find-dups` | 꺼짐 | 중복 리포트만 작성 |
 | `--delete-dups` | 꺼짐 | 실행 시작 시 중복 사본 삭제 후 변환 |
+| `--collect-vr` | 꺼짐 | 여러 폴더에 흩어진 같은 이름의 VR 묶음을 처리 후 한 폴더로 옮김 |
 
 | 환경 변수 | 설명 |
 |---|---|
@@ -367,8 +478,11 @@ NVENC 공통 설정:
 
 | 증상 | 원인과 해결 |
 |---|---|
-| `... has no av1_nvenc encoder` | 쓰는 ffmpeg 에 NVENC AV1 이 없음. BtbN·Gyan 빌드로 바꾸고 `AV1BATCH_FFDIR` 지정, 또는 `--encoder svt` |
-| `Driver does not support the required nvenc API version` / `No capable devices found` | NVIDIA 드라이버가 오래됐거나 GPU 가 AV1 인코딩 미지원(RTX 30 이하). 드라이버 업데이트 또는 `--encoder svt` |
+| 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |
+| `No usable AV1 encoder` | NVENC·SVT 모두 시험 인코딩 실패. 출력의 이유를 보고 `Fix:` 를 따름: libsvtav1 이 든 ffmpeg(Gyan full, BtbN)를 설치하고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정 |
+| `... has no av1_nvenc encoder` | `--encoder nvenc` 로 정했는데 쓰는 ffmpeg 에 NVENC AV1 이 없음. BtbN·Gyan 빌드로 바꾸고 `AV1BATCH_FFDIR` 지정, 또는 `--encoder` 를 빼서 자동 선택 |
+| `Driver does not support the required nvenc API version` / `No capable devices found` | NVIDIA 드라이버가 오래됐거나 GPU 가 AV1 인코딩 미지원(RTX 30 이하). 자동 선택이면 SVT 로 넘어가고 로그의 `encoder choice:` 에 이유가 남음. NVENC 를 쓰려면 드라이버 업데이트 |
+| 변환했는데 여유 공간이 줄었음 | 기본 설정은 원본을 같은 드라이브의 `<폴더>_orig` 에 보관하므로 변환본 크기만큼 더 씀. 변환본을 확인한 뒤 `_orig` 를 다른 드라이브로 옮기거나 지우면 확보됨([공간 변화 읽기](#공간-변화-읽기)) |
 | `--archive-dir needs Windows PowerShell` | macOS·Linux 에서 `--archive-dir` 사용. `--backup-dir` 로 대신 지정 |
 | `Another av1batch run is already working on ...` | 같은 폴더에 대한 실행이 이미 있음. 끝나기를 기다리거나 그 실행을 멈춤 |
 | 로그에 `no new frame for 10 min, ffmpeg killed` | ffmpeg 가 10분 동안 새 프레임을 내지 못해(원본 읽기 멈춤, GPU 드라이버 멈춤 등) 강제 종료함. GPU 디코드였으면 CPU 디코드로 한 번 더 시도하고, 그래도 안 되면 `fail` 로 기록하고 다음 파일로 넘어감. `--retry-failed` 로 다시 시도 |

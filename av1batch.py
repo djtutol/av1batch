@@ -821,6 +821,190 @@ def move_to_backup(src, dst):
     return True
 
 
+ENCODERS = {"nvenc": "av1_nvenc", "svt": "libsvtav1"}
+# a short real encode of a generated test picture: no video file is read. 320x240 is above the
+# smallest size every encoder takes. A build can list av1_nvenc while the driver or GPU cannot run it.
+PROBE_ARGS = {"nvenc": ["-c:v", "av1_nvenc", "-preset", "p1"], "svt": ["-c:v", "libsvtav1", "-preset", "12"]}
+PROBE_TIMEOUT = 60
+FIX_NVENC = ("update the NVIDIA driver (AV1 NVENC needs an RTX 40 series or newer GPU), "
+             "or use the CPU encoder with --encoder svt")
+FIX_NONE = ("install an ffmpeg build with libsvtav1 (Windows: winget install -e --id Gyan.FFmpeg; "
+            "Linux/WSL: BtbN FFmpeg-Builds; macOS: brew install ffmpeg) and point AV1BATCH_FFDIR at its folder "
+            "if it is not on PATH; for NVENC also update the NVIDIA driver. Check again with --check-encoder")
+
+
+def ffmpeg_list(kind):
+    """ffmpeg's '-encoders' or '-decoders' listing; '' when ffmpeg cannot be run."""
+    try:
+        return subprocess.run([FFMPEG, "-hide_banner", kind], capture_output=True, text=True).stdout or ""
+    except OSError:
+        return ""
+
+
+def probe_encoder(name):
+    """(True, '') when a 0.5 s test encode with this encoder works, else (False, the reason)."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi",
+           "-i", "testsrc2=size=320x240:rate=30:duration=0.5", *PROBE_ARGS[name], "-f", "null", "-"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False, f"test encode gave no result in {PROBE_TIMEOUT} s"
+    except OSError as e:
+        return False, f"cannot run {FFMPEG}: {e}"
+    if r.returncode == 0:
+        return True, ""
+    lines = [l.strip() for l in (r.stderr or "").splitlines() if l.strip()]
+    return False, (" | ".join(lines[-2:]) or f"ffmpeg rc={r.returncode}")[:200]
+
+
+def choose_encoder(choice, test=True):
+    """Pick the encoder: (name, reason, notes). An explicit choice is kept as given (only checked to be in
+    the ffmpeg build, as before). 'auto' test-encodes NVENC, and SVT only if NVENC fails; with test=False
+    (report-only commands) it goes by the build's encoder list, without encoding. Exits with what to do
+    when no usable encoder is found."""
+    listed = ffmpeg_list("-encoders")
+    has = {k: f" {v} " in listed for k, v in ENCODERS.items()}
+    if choice != "auto":
+        if not has[choice]:  # else every file would be recorded as failed
+            sys.exit(f"{FFMPEG} has no {ENCODERS[choice]} encoder; point AV1BATCH_FFDIR at a build that has it.")
+        return choice, "--encoder " + choice + " as given (not test-encoded)", []
+    if not listed:
+        sys.exit(f"Cannot run {FFMPEG}. Fix: {FIX_NONE}.")
+    notes = []
+    for name in ("nvenc", "svt"):
+        if not has[name]:
+            notes.append(f"{ENCODERS[name]}: not in this ffmpeg build")
+            continue
+        if not test:
+            return name, f"auto: {ENCODERS[name]} is in the ffmpeg build (not test-encoded in a report-only run)", notes
+        ok, why = probe_encoder(name)
+        if ok:
+            return name, f"auto: {ENCODERS[name]} test encode OK", notes
+        notes.append(f"{ENCODERS[name]}: test encode failed: {why}")
+    sys.exit("No usable AV1 encoder.\n  " + "\n  ".join(notes) + f"\nFix: {FIX_NONE}.")
+
+
+def check_encoders():
+    """--check-encoder: test both encoders, say which one a run picks and why, and what to do."""
+    listed = ffmpeg_list("-encoders")
+    print(f"ffmpeg: {FFMPEG}" + ("" if listed else "  (cannot be run)"))
+    works = {}
+    for name, enc in ENCODERS.items():
+        if f" {enc} " not in listed:
+            works[name], msg = False, "not in this ffmpeg build"
+        else:
+            works[name], why = probe_encoder(name)
+            msg = "test encode OK" if works[name] else f"test encode failed: {why}"
+        print(f"  {enc:<10} ({'--encoder ' + name}): {msg}")
+    dav1d = " libdav1d " in ffmpeg_list("-decoders")
+    print(f"  libdav1d   (AV1 decoder used to check outputs): {'present' if dav1d else 'missing'}")
+    if works["nvenc"]:
+        print("auto picks: nvenc (NVIDIA GPU)")
+    elif works["svt"]:
+        print("auto picks: svt (CPU, about 4x slower than NVENC)")
+        if f" {ENCODERS['nvenc']} " in listed:
+            print(f"  for NVENC: {FIX_NVENC}")
+    else:
+        print(f"No usable AV1 encoder. Fix: {FIX_NONE}.")
+    if not dav1d:
+        print("  without libdav1d the output check may fail to decode AV1; use a full ffmpeg build")
+    return 0 if works["nvenc"] or works["svt"] else 1
+
+
+def volume_of(path):
+    """(volume id, free bytes) of the drive holding path, or its nearest existing parent when path does
+    not exist yet; None when it cannot be read (an unmounted drive, a lookup error) or path is None."""
+    if path is None:
+        return None
+    p = Path(path)
+    for q in (p, *p.parents):
+        try:
+            if q.exists():
+                return os.stat(q).st_dev, shutil.disk_usage(q).free
+        except OSError:
+            return None
+    return None
+
+
+def drive_visible(path):
+    """True when the drive of path (a local_path of a Windows path) is itself reachable here. In WSL an
+    unmounted E: has no /mnt/e mount, and measuring a parent folder would measure another disk."""
+    drive = Path(path.anchor) if os.name == "nt" else Path(*path.parts[:3])
+    return drive.is_dir() and (os.name == "nt" or os.path.ismount(drive))
+
+
+class Space:
+    """What one run did to disk space, kept apart: the logical video reduction (sum of original minus output
+    size), where the originals went, the free-space change expected on each drive from those sizes, and the
+    change observed there (free space at start and end, which also counts any other writes meanwhile).
+    Drives are told apart by volume id, so a drive holding both the folder and the backup counts once.
+    Only this run's files are counted, never earlier runs' rows in state.tsv."""
+
+    def __init__(self, root, backup, archive):
+        self.places = [("root", root), ("backup", backup)]
+        self.labels = {"root": str(root), "backup": str(backup), "archive": archive}
+        if archive:
+            arch = local_path(archive)
+            self.places.append(("archive", arch if drive_visible(arch) else None))
+        self.archive = archive
+        self.start = {name: volume_of(path) for name, path in self.places}
+        self.files, self.src, self.out, self.deleted, self.backed = 0, 0, 0, 0, []
+
+    def converted(self, rel, size, out_size, deleted):
+        self.files += 1
+        self.src += size
+        self.out += out_size
+        if deleted:
+            self.deleted += size
+        else:
+            self.backed.append((rel, size))
+
+    def report(self, backup):
+        """Lines for the end of the run; call after the archive step has finished."""
+        g = lambda b: f"{b / 1e9:.2f} GB"
+        end = {name: volume_of(path) for name, path in self.places}
+        kept = sum(s for rel, s in self.backed if (backup / rel).exists())
+        moved = sum(s for rel, s in self.backed) - kept  # backups the archive step moved on
+        vol = lambda name: (self.start[name] or end[name] or (None,))[0]
+        lines = [f"Space this run ({self.files} file(s) converted; only this run's files are counted):",
+                 f"  video size: {g(self.src)} -> {g(self.out)} ({g(self.src - self.out)} smaller; from file sizes)"]
+        where = []
+        if self.deleted:
+            where.append(f"{g(self.deleted)} deleted")
+        if kept:
+            same = vol("root") is not None and vol("root") == vol("backup")
+            where.append(f"{g(kept)} kept in {backup}" + (" (same drive as the folder: this space is still used)"
+                                                         if same else ""))
+        if moved:
+            where.append(f"{g(moved)} moved on to {self.archive}" if self.archive
+                         else f"{g(moved)} no longer in {backup} (moved or deleted meanwhile)")
+        lines.append("  originals: " + ("; ".join(where) or "none"))
+        # expected free-space change per drive from the sizes: the folder loses the original and gains the
+        # output; the backup drive gains the originals kept or moved through it; the archive the ones moved
+        expect = collections.defaultdict(int)
+        expect[vol("root")] += self.src - self.out
+        expect[vol("backup")] -= kept
+        if moved and self.archive:
+            expect[vol("archive")] -= moved
+        drives = collections.OrderedDict()  # volume id -> names of the places on it
+        for name, _ in self.places:
+            drives.setdefault(vol(name), []).append(name)
+        label = lambda names: "drive of " + " and ".join(self.labels[n] for n in names)
+        for v, names in drives.items():
+            if v is None:
+                lines.append(f"  {label(names)}: free space not available (drive not reachable from here)")
+                continue
+            e = expect.get(v, 0)
+            s, t = (self.start[names[0]] or (None, None))[1], (end[names[0]] or (None, None))[1]
+            obs = (f"observed {t / 1e9:.1f} GB free (was {s / 1e9:.1f} GB, {'+' if t >= s else '-'}"
+                   f"{g(abs(t - s))}; includes any other writes to that drive)" if s is not None and t is not None
+                   else "observed: not available")
+            lines.append(f"  {label(names)}: expected {'+' if e >= 0 else '-'}{g(abs(e))} free from file sizes, {obs}")
+        if expect.get(None):
+            lines.append(f"  a drive not reachable from here: expected -{g(-expect[None])} free from file sizes")
+        return lines
+
+
 class Archiver:
     """Runs archive_backups in the background, one pass at a time."""
 
@@ -842,8 +1026,13 @@ class Archiver:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("root", type=Path)
-    ap.add_argument("--encoder", choices=["nvenc", "svt"], default="nvenc")
+    ap.add_argument("root", type=Path, nargs="?")
+    ap.add_argument("--encoder", choices=["auto", "nvenc", "svt"], default="auto",
+                    help="auto (default): NVENC if a short test encode works, else SVT (CPU); "
+                         "nvenc or svt: use that one as given, without test or fallback")
+    ap.add_argument("--check-encoder", action="store_true",
+                    help="test-encode a generated picture with NVENC and SVT, say which one a run would use "
+                         "and what to fix, then exit (no folder needed)")
     ap.add_argument("--cq", type=int, default=38, help="av1_nvenc quality (lower=better/bigger, default 38)")
     ap.add_argument("--nv-preset-4k", choices=[f"p{i}" for i in range(1, 8)], default="p1",
                     help="av1_nvenc preset for sources with long side >= 2560 (default p1, p1=fastest)")
@@ -873,14 +1062,17 @@ def main():
                     help="only write the duplicate report (<root>/.av1batch/duplicates.tsv), change nothing")
     ap.add_argument("--delete-dups", action="store_true",
                     help="at run start, delete duplicate copies (one copy is kept) and log them")
+    ap.add_argument("--collect-vr", action="store_true",
+                    help="when the last file of a VR group spread over several folders is done, move the group's "
+                         "files into one folder (off by default: files stay where they are)")
     args = ap.parse_args()
-    encoder = "av1_nvenc" if args.encoder == "nvenc" else "libsvtav1"
-    try:
-        encoders = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
-    except OSError:
-        encoders = ""
-    if f" {encoder} " not in encoders:  # else every file would be recorded as failed
-        sys.exit(f"{FFMPEG} has no {encoder} encoder; point AV1BATCH_FFDIR at a build that has it.")
+    if args.check_encoder:
+        sys.exit(check_encoders())
+    if args.root is None:
+        ap.error("the following arguments are required: root")
+    report_only = args.dry_run or args.find_dups
+    # report-only runs go by the build's encoder list: no test encode, so they stay quick
+    args.encoder, encoder_why, encoder_notes = choose_encoder(args.encoder, test=not report_only)
     if args.archive_dir and not shutil.which("powershell.exe"):
         sys.exit("--archive-dir needs Windows PowerShell (Windows or WSL); use --backup-dir on other systems.")
     for stream in (sys.stdout, sys.stderr):  # file names in any language, even on a cp949/cp1252 console
@@ -895,11 +1087,11 @@ def main():
         sys.exit(f"--archive-dir {args.archive_dir} is the backup folder {backup} itself; the archive step would "
                  "delete the only copy of each original. Give --archive-dir another folder, or leave it out.")
     work = root / ".av1batch"
-    (work / "logs").mkdir(parents=True, exist_ok=True)
+    if not args.dry_run or args.find_dups or args.delete_dups:  # a plain dry run creates no state folder
+        (work / "logs").mkdir(parents=True, exist_ok=True)
     state_path = work / "state.tsv"
     state = load_state(state_path)
     global RUN_LOG
-    report_only = args.dry_run or args.find_dups
     if not report_only:
         # one real run per root: a second one would delete the first one's temp output as a leftover
         # (the lock lives on the WSL disk, since flock on /mnt/<drive> is not reliable)
@@ -916,6 +1108,8 @@ def main():
         say(f"=== run start: {' '.join(sys.argv[1:])}")
         say(f"    encoder={args.encoder} " + (f"cq={args.cq} preset 4k={args.nv_preset_4k} fhd-and-below={args.nv_preset}" if args.encoder == "nvenc" else f"crf={args.crf} preset={args.preset}")
             + f" max_ratio={args.max_ratio} skip_codec={','.join(sorted(skip_codecs)) or '-'}")
+        say(f"    encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
+        say(f"    backup_dir={backup}")
 
     if not report_only:  # a dry run must not touch the temp output of a run in progress
         for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run
@@ -950,10 +1144,25 @@ def main():
           f"originals -> {'DELETE' if args.delete_original else backup}"
           + (f" -> {archive}" if archive else ""))
     if args.dry_run:
+        say(f"  encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
+        if not args.delete_original or not args.delete_vr_original:
+            rv, bv = volume_of(root), volume_of(backup)
+            if rv and bv and rv[0] == bv[0] and not archive:
+                say(f"  note: {backup} is on the same drive as {root}. Kept originals stay there, so free space"
+                    " drops by each output's size until you delete or move them.")
+        spread = collections.defaultdict(set)
+        for p in files:
+            k = vr_group(p, root)
+            if isinstance(k, tuple) and k[0] == "name":
+                spread[k].add(p.parent)
+        if any(len(d) > 1 for d in spread.values()):
+            say("  VR files of one name in several folders stay where they are"
+                + (" (--collect-vr: gathered into one folder)" if args.collect_vr else " (add --collect-vr to gather them)"))
         for p in todo:
             say(f"  {p.stat().st_size / 1e9:7.2f} GB  {p.relative_to(root)}")
         return
 
+    space = Space(root, backup, archive)  # free space before anything moves, the archive step included
     archiver = Archiver(backup, archive)
     archiver.start()  # backups left from earlier runs
 
@@ -971,11 +1180,13 @@ def main():
         if left[k] == 0 and k in name_dirs:
             collect_group(root, k, name_dirs[k], state, state_path)
 
+    if not args.collect_vr:  # opt-in: by default no file is moved to another folder
+        name_dirs.clear()
     for k, dirs in name_dirs.items():  # groups finished in earlier runs
         if left[k] == 0 and len(dirs) > 1:
             collect_group(root, k, dirs, state, state_path)
 
-    saved = converted = 0
+    converted = 0
     prev = None
     for i, src in enumerate(todo, 1):
         if prev is not None:  # the file before has been handled, whatever its outcome
@@ -1033,6 +1244,8 @@ def main():
 
         if args.encoder == "nvenc":
             say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, preset {nv_preset(args, vs)}")
+        else:
+            say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, svt preset {args.preset}")
 
         tmp = src.with_name(src.stem + TMP_SUFFIX)
         # file names are capped at 255 bytes; Korean takes 3 bytes per char in UTF-8
@@ -1148,11 +1361,12 @@ def main():
             archiver.start()  # moves this backup on while the next file encodes
         say(f"    output: {final}")
         say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
-        saved += (size - out_size) if delete or not args.delete_original else -out_size  # kept VR: output is extra space
+        space.converted(rel, size, out_size, delete)
         converted += 1
         speed = (d_src or 0) / secs if secs else 0
+        # video size only: a kept original still takes its space (see the space report at the end)
         say(f"    done: {size / 1e9:.2f} -> {out_size / 1e9:.2f} GB ({ratio:.0%}), "
-              f"{secs / 60:.1f} min ({speed:.2f}x realtime), saved so far {saved / 1e9:.1f} GB")
+              f"{secs / 60:.1f} min ({speed:.2f}x realtime), video size -{(space.src - space.out) / 1e9:.1f} GB so far")
         append_state(state_path, rel, "done", size, out_size, secs, f"out_md5={out_hash}")
 
     if prev is not None:
@@ -1160,7 +1374,11 @@ def main():
     if archiver.thread:
         say(f"Waiting for the move to {archive} to finish...")
         archiver.wait()
-    say(f"\nFinished. Saved {saved / 1e9:.1f} GB this run. State: {state_path}")
+    say("")
+    for line in space.report(backup):
+        say(line)
+    say(f"Finished. Video size -{(space.src - space.out) / 1e9:.1f} GB this run (not the same as free space: "
+        f"see above). State: {state_path}")
 
 
 if __name__ == "__main__":

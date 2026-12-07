@@ -32,12 +32,19 @@ export type Status = {
     vr_kept: number
     skip_ratio: number
     fail: number
-    // net free space gained on the disk (originals still in the backup dir count against it)
-    saved_gb: number
+    // all runs in state.tsv: the video size reduction (original minus output sizes), not a free-space figure
+    video_saved_gb: number
     src_gb: number
     out_gb: number
+    // originals of converted files found in the backup folder now: space they still take
+    kept_files: number
+    kept_gb: number
   }
+  // free space measured now on the folder's drive
   free_gb: number
+  // the backup folder's drive: the folder's drive (true), another one (false, with its free space), unknown (null)
+  backup_same_drive?: boolean | null
+  backup_free_gb?: number | null
   // time left for the whole run; pending until the first work list is built
   eta?: { pending?: boolean; remaining_s?: number; files?: number; end?: string } | null
   // the most recently finished conversion

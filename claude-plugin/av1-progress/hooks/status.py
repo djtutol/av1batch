@@ -9,7 +9,7 @@ import errno, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 
 ROOT = os.path.realpath(sys.argv[1]) if len(sys.argv) > 1 else ""
 WORK = os.path.join(ROOT, ".av1batch")
-BACKUP = ROOT.rstrip("/\\") + "_orig"  # av1batch's default backup dir
+BACKUP = ROOT.rstrip("/\\") + "_orig"  # av1batch's default backup dir; a run's backup_dir= log line overrides it
 LOG, STATE = os.path.join(WORK, "av1batch.log"), os.path.join(WORK, "state.tsv")
 PLAN, BUILDING = os.path.join(WORK, "eta_plan.json"), os.path.join(WORK, "eta_plan.building")
 CACHE = os.path.join(WORK, "probe_cache.json")
@@ -109,6 +109,17 @@ def running():
     return None
 
 
+def here_path(p):
+    """A path from the log as this system sees it: a run in Windows logs D:\\x, one in WSL /mnt/d/x."""
+    m = re.match(r"([A-Za-z]):[\\/]*(.*)$", p)
+    if m and not IS_WIN:
+        return "/mnt/" + m.group(1).lower() + "/" + m.group(2).replace("\\", "/")
+    m = re.match(r"/mnt/([a-z])(?:/(.*))?$", p)
+    if m and IS_WIN:
+        return m.group(1).upper() + ":\\" + (m.group(2) or "").replace("/", "\\")
+    return p
+
+
 def read_log():
     try:
         lines = open(LOG, encoding="utf-8").read().splitlines()
@@ -153,6 +164,8 @@ def eta(now, last, cur):
     except (OSError, ValueError):
         plan = None
     stale = not plan or now - plan["updated"] > 600
+    if not os.path.isdir(WORK):  # no run yet (a dry run makes no state folder): nothing to plan
+        return None
     if stale and (not os.path.exists(BUILDING) or now - os.path.getmtime(BUILDING) > 900):
         open(BUILDING, "w").close()
         detach = {"creationflags": 0x08000000 | 0x00000200} if IS_WIN else {"start_new_session": True}  # + NEW_PROCESS_GROUP
@@ -196,14 +209,16 @@ def main():
     res = {"running": False, "where": None, "updated": time.strftime("%H:%M:%S"), "current": None,
            "stop_pending": os.path.exists(stop)}
 
-    # totals: last status per file in state.tsv; VR-kept files from the log
-    vr_kept, cur_rel = set(), None
+    # totals: last status per file in state.tsv; VR-kept files and the backup folder from the log
+    vr_kept, cur_rel, backup = set(), None, BACKUP
     for _, msg in log:
         m = re.match(r"\[\d+/\d+\] (.*) \([\d.]+ GB\)$", msg)
         if m:
             cur_rel = m.group(1)
         elif "(VR, kept)" in msg and cur_rel:
             vr_kept.add(cur_rel)
+        elif msg.strip().startswith("backup_dir="):
+            backup = here_path(msg.strip()[len("backup_dir="):])
     last, last_done = {}, None
     try:
         for line in open(STATE, encoding="utf-8"):
@@ -214,8 +229,10 @@ def main():
                     last_done = p
     except OSError:
         pass
-    cnt = {"done": 0, "vr_kept": 0, "skip_ratio": 0, "fail": 0}
-    saved = src_gb = out_gb = 0
+    # kept apart: the video reduction (sizes in state.tsv, all runs), the originals now in the backup
+    # folder (looked up now), and free space (measured now, per drive; one drive is reported once)
+    cnt = {"done": 0, "vr_kept": 0, "skip_ratio": 0, "fail": 0, "kept_files": 0}
+    src_gb = out_gb = kept = 0
     for rel, p in last.items():
         st, s, o = p[1], int(p[2] or 0), int(p[3] or 0)
         if st == "done":
@@ -224,12 +241,23 @@ def main():
             out_gb += o
             if rel in vr_kept:
                 cnt["vr_kept"] += 1
-            # disk gain: an original still in the backup dir means the output is extra space
-            saved += -o if os.path.exists(os.path.join(BACKUP, rel)) else s - o
+            if os.path.isfile(os.path.join(backup, rel)):
+                cnt["kept_files"] += 1
+                kept += s
         elif st in cnt:
             cnt[st] += 1
-    res["totals"] = {**cnt, "saved_gb": saved / 1e9, "src_gb": src_gb / 1e9, "out_gb": out_gb / 1e9}
+    res["totals"] = {**cnt, "video_saved_gb": (src_gb - out_gb) / 1e9, "kept_gb": kept / 1e9,
+                     "src_gb": src_gb / 1e9, "out_gb": out_gb / 1e9}
     res["free_gb"] = shutil.disk_usage(ROOT).free / 1e9
+    # the backup drive: True when it is the folder's drive, False with its own free space, None if unknown
+    res["backup_same_drive"], res["backup_free_gb"] = None, None
+    try:
+        if os.path.isdir(backup):
+            res["backup_same_drive"] = os.stat(backup).st_dev == os.stat(ROOT).st_dev
+            if not res["backup_same_drive"]:
+                res["backup_free_gb"] = shutil.disk_usage(backup).free / 1e9
+    except OSError:
+        pass
     res["last_done"] = ({"rel": last_done[0], "src_gb": int(last_done[2] or 0) / 1e9,
                          "out_gb": int(last_done[3] or 0) / 1e9} if last_done else None)
 
@@ -252,7 +280,7 @@ def main():
         elif item:
             if "sample estimate" in msg:
                 item["estimate"] = msg.split()[-1]
-            elif ", preset p" in msg:
+            elif ", preset p" in msg or ", svt preset " in msg:
                 item["phase"], item["preset"], item["enc_start"] = "인코딩", msg.split()[-1], t
             elif msg.lstrip().startswith(("done:", "skip:", "keep original", "FAIL")):
                 item["phase"] = "끝"
