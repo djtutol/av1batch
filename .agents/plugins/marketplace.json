@@ -1,0 +1,12 @@
+{
+  "name": "av1batch",
+  "interface": { "displayName": "av1batch" },
+  "plugins": [
+    {
+      "name": "av1batch",
+      "source": { "source": "local", "path": "./" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

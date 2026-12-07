@@ -1,62 +1,94 @@
 # av1batch
 
-[English quick start](README.en.md)
+[English README](README.en.md)
 
-폴더 안의 H.264 등 동영상을 AV1(MKV)로 한꺼번에 변환해 디스크 용량을 줄이는 Python 스크립트입니다. 변환본을 검증한 뒤에만 원본을 옮기거나 지웁니다.
+동영상을 AV1(MKV)로 변환해 디스크 용량을 줄이는 Python 스크립트입니다. 먼저 고른 파일 하나만 시험 변환해 보고, 괜찮으면 폴더 전체를 변환합니다. 변환본을 검증한 뒤에만 원본을 옮기며, 기본으로는 원본을 지우지 않습니다.
+
+## 빠른 시작: AI 에게 한 파일 시험 변환 맡기기
+
+Claude Code 또는 Codex CLI 에 플러그인을 설치하고, 파일 하나를 골라 부탁합니다. 아래는 Windows PowerShell 기준입니다.
+
+1. 저장소를 받고 플러그인을 설치합니다. 쓰는 쪽만 실행하면 됩니다.
+   ```powershell
+   git clone https://github.com/djtutol/av1batch.git $HOME\av1batch
+
+   # Claude Code
+   claude plugin marketplace add $HOME\av1batch
+   claude plugin install av1batch@av1batch
+
+   # Codex CLI
+   codex plugin marketplace add $HOME\av1batch
+   codex plugin add av1batch@av1batch
+   ```
+   설치한 뒤 Claude Code·Codex CLI 를 새로 시작합니다. 플러그인에 스크립트와 설치 점검 스크립트가 함께 들어 있습니다.
+2. 이렇게 부탁합니다. 경로만 바꿔 그대로 붙여 넣으세요.
+   ```text
+   D:\Videos\여름 휴가.mp4 파일 하나만 AV1 으로 시험 변환해 줘. 원본과 같은 폴더의 다른 파일은 건드리지 말고, 필요한 프로그램이 없으면 설치하기 전에 먼저 물어봐 줘.
+   ```
+   AI 는 Python·ffmpeg·ffprobe 를 확인하고(없으면 설치할지 묻기), `--try` 로 그 파일만 변환한 뒤 결과 경로와 크기를 알려 줍니다.
+3. 결과를 확인합니다. 변환본은 `D:\Videos\av1batch-trial\여름 휴가.av1.mkv` 에 새로 생기고, 원본은 그 자리에 그대로 있습니다. 재생해 비교한 뒤 `av1batch-trial` 폴더는 지워도 됩니다. 다시 시험하면 `여름 휴가.av1 (2).mkv` 처럼 새 이름으로 만들어 덮어쓰지 않습니다.
+
+그다음 요청 예: `D:\Videos 전체를 변환하면 얼마나 줄어드는지 먼저 보여 줘` → `변환 시작해 줘, 원본은 지우지 말고` → `변환 어디까지 됐어?`
+
+## AI 없이 바로 쓰기 (Windows)
+
+```powershell
+cd $HOME\av1batch
+powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1            # 확인만 함. 아무것도 바꾸지 않음
+powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1 -Install   # 없는 것만 winget 으로 설치. 설치 뒤 새 창 열기
+$env:PYTHONUTF8 = 1
+python av1batch.py --try 'D:\Videos\여름 휴가.mp4'   # 이 파일 하나만. 원본·다른 파일은 그대로
+python av1batch.py D:\Videos --dry-run              # 폴더에서 무엇을 변환할지 보기만
+python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D:\Videos_orig 로 옮김
+```
+
+- 점검 스크립트는 Python 3.8 이상, ffmpeg(AV1 인코더 포함)·ffprobe 가 실제로 실행되는지 봅니다. `-Install` 을 붙였을 때만, 빠진 것(Python 3.12, Gyan.FFmpeg)만 설치합니다. 다시 실행해도 이미 있는 것은 건드리지 않습니다. `python` 대신 `py -3` 로 실행하라고 나오면 그대로 따르세요.
+- `--try` 는 정확히 그 파일 하나만 읽습니다. 폴더의 `--limit 1` 은 대기열의 첫 파일(가장 큰 파일)을 골라 제자리에서 변환하고 원본을 `_orig` 로 옮기므로, 고른 파일을 시험하는 용도가 아닙니다. 폴더 변환은 `av1batch-trial` 폴더 안을 건너뜁니다.
+- Linux·WSL·macOS 는 `python3` 와 `/mnt/d/Videos` 같은 경로로 같게 씁니다. 설치는 [환경별 설정](#환경별-설정)을 보세요.
+
+## 자세히
 
 - 큰 파일부터 처리하고, 중간에 멈춰도 다시 실행하면 이어서 처리합니다.
 - 샘플을 먼저 인코딩해 보고, 용량이 충분히 줄지 않을 파일은 건너뜁니다.
-- 변환본의 코덱, 길이, 트랙 수, 프레임 수를 확인하고 실제로 디코딩해 본 뒤에만 원본을 지웁니다.
+- 변환본의 코덱, 길이, 트랙 수, 프레임 수를 확인하고 실제로 디코딩해 본 뒤에만 원본을 옮기거나 지웁니다.
 - 원본은 기본으로 지우지 않고 `<폴더>_orig` 로 옮겨 둡니다. 지우는 것은 옵션을 붙였을 때뿐이고, VR 원본은 그때도 보존합니다. 다른 드라이브로 옮겨 둘 수도 있습니다.
 - 쓸 수 있는 인코더를 짧은 시험 인코딩으로 확인해 NVIDIA GPU(NVENC)나 CPU(SVT-AV1)를 자동으로 고릅니다.
 - 끝나면 영상 크기가 줄어든 양과 디스크 여유 공간의 실제 변화를 따로 보여 줍니다.
 - 내용이 같은 중복 파일을 찾아 리포트하고, 원하면 하나만 남기고 지웁니다.
-- Claude Code와 Codex CLI에서 쓸 수 있는 skill이 들어 있습니다([AI CLI에서 쓰기](#ai-cli에서-쓰기-claude-code--codex-cli)).
 
-## 목차
+### 목차
 
-0. [빠른 시작 (Windows)](#빠른-시작-windows)
-1. [준비물](#준비물)
-2. [환경별 설정](#환경별-설정): [Windows](#windows) · [WSL](#wsl-windows-의-linux) · [Linux](#linux) · [macOS](#macos)
-3. [설치 확인](#설치-확인)
-4. [처음 사용하기](#처음-사용하기)
-5. [AI CLI에서 쓰기 (Claude Code / Codex CLI)](#ai-cli에서-쓰기-claude-code--codex-cli)
-6. [동작 상세](#동작-상세) · [공간 변화 읽기](#공간-변화-읽기)
-7. [옵션](#옵션)
-8. [실측 예](#실측-예-rtx-40-시리즈-gpu-cq-38)
-9. [문제 해결](#문제-해결)
+1. [폴더 전체 변환 (Windows)](#폴더-전체-변환-windows) · [원본 되돌리기](#원본-되돌리기)
+2. [준비물](#준비물)
+3. [환경별 설정](#환경별-설정): [Windows](#windows) · [WSL](#wsl-windows-의-linux) · [Linux](#linux) · [macOS](#macos)
+4. [설치 확인](#설치-확인)
+5. [처음 사용하기](#처음-사용하기)
+6. [AI CLI에서 쓰기 (Claude Code / Codex CLI)](#ai-cli에서-쓰기-claude-code--codex-cli)
+7. [동작 상세](#동작-상세) · [공간 변화 읽기](#공간-변화-읽기)
+8. [옵션](#옵션)
+9. [실측 예](#실측-예-rtx-40-시리즈-gpu-cq-38)
+10. [문제 해결](#문제-해결)
 
-## 빠른 시작 (Windows)
+## 폴더 전체 변환 (Windows)
 
-처음 쓰는 경우 이 순서대로 한 파일만 변환해 보고, 결과와 원본을 확인한 뒤에 전체를 돌리세요. 예시의 `D:\Videos` 는 변환할 폴더입니다. 이 순서로는 어떤 원본도 지워지지 않습니다.
+한 파일 시험이 괜찮았다면 폴더를 이 순서로 변환합니다. 예시의 `D:\Videos` 는 변환할 폴더입니다. 이 순서로는 어떤 원본도 지워지지 않습니다.
 
-1. PowerShell 에서 Python 과 ffmpeg 를 설치하고, **새 PowerShell 창**을 엽니다.
-   ```powershell
-   winget install -e --id Python.Python.3.12
-   winget install -e --id Gyan.FFmpeg
-   ```
-2. 저장소를 받습니다.
-   ```powershell
-   git clone https://github.com/djtutol/av1batch.git $HOME\av1batch
-   cd $HOME\av1batch
-   $env:PYTHONUTF8 = 1
-   ```
-3. 인코더를 확인합니다. 실제 영상 없이 1초 안쪽의 시험 인코딩만 합니다.
+1. 인코더를 확인합니다. 실제 영상 없이 1초 안쪽의 시험 인코딩만 합니다.
    ```powershell
    python av1batch.py --check-encoder
    ```
    `auto picks: nvenc` 또는 `auto picks: svt` 가 나오면 됩니다. 둘 다 실패하면 출력의 `Fix:` 를 따르세요([문제 해결](#문제-해결)).
-4. 무엇을 처리할지 봅니다. 파일을 바꾸거나 옮기지 않고, `D:\Videos\.av1batch` 상태 폴더도 만들지 않습니다.
+2. 무엇을 처리할지 봅니다. 파일을 바꾸거나 옮기지 않고, `D:\Videos\.av1batch` 상태 폴더도 만들지 않습니다.
    ```powershell
    python av1batch.py D:\Videos --dry-run
    ```
-5. 한 파일만 변환합니다. 원본은 지우지 않고 `D:\Videos_orig` 아래 같은 경로로 옮깁니다.
+3. 대기열의 첫 파일 하나만 제자리에서 변환해 봅니다. 원본은 지우지 않고 `D:\Videos_orig` 아래 같은 경로로 옮깁니다.
    ```powershell
    python av1batch.py D:\Videos --limit 1
    ```
    끝에 나오는 `output:` 이 변환본, `original:` 이 옮겨 둔 원본입니다. 예를 들어 `D:\Videos\sub\clip.mp4` 는 변환본 `D:\Videos\sub\clip.mkv`, 원본 `D:\Videos_orig\sub\clip.mp4` 가 됩니다. 마지막의 `Space this run` 은 [공간 변화 읽기](#공간-변화-읽기)를 보세요. 원본을 같은 드라이브에 보관하는 동안에는 여유 공간이 오히려 변환본 크기만큼 줄어듭니다.
-6. 변환본을 재생해 봅니다. 마음에 들지 않으면 원본을 되돌립니다. 아래 [원본 되돌리기](#원본-되돌리기)를 참고하세요.
-7. 괜찮으면 전체를 별도 창에서 돌립니다. 이때도 원본은 `D:\Videos_orig` 로 옮겨질 뿐 지워지지 않습니다.
+4. 변환본을 재생해 봅니다. 마음에 들지 않으면 원본을 되돌립니다. 아래 [원본 되돌리기](#원본-되돌리기)를 참고하세요.
+5. 괜찮으면 전체를 별도 창에서 돌립니다. 이때도 원본은 `D:\Videos_orig` 로 옮겨질 뿐 지워지지 않습니다.
    ```powershell
    Start-Process python -ArgumentList 'av1batch.py','D:\Videos' `
      -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized
@@ -248,10 +280,13 @@ Windows PowerShell 에서는 `grep` 대신 `findstr` 을 씁니다. 예: `ffmpeg
 순서대로 해 보는 것을 권합니다. 아래 예시의 `/mnt/d/Videos` 는 변환할 폴더입니다. Windows 는 `D:\Videos`, macOS 는 `~/Movies/Videos` 처럼 바꾸고, macOS 에서는 `--encoder svt` 를 붙이세요.
 
 ```bash
+# 0. 고른 파일 하나만 시험 변환. 원본과 다른 파일은 그대로, 결과는 옆의 av1batch-trial 폴더에
+python3 av1batch.py --try "/mnt/d/Videos/여름 휴가.mp4"
+
 # 1. 무엇을 어떤 순서로 처리할지만 보기
 python3 av1batch.py /mnt/d/Videos --dry-run
 
-# 2. 한 개만 변환해 보기. 원본은 지우지 않고 /mnt/d/Videos_orig 로 옮김
+# 2. 대기열의 첫 파일 하나만 제자리 변환. 원본은 지우지 않고 /mnt/d/Videos_orig 로 옮김
 python3 av1batch.py /mnt/d/Videos --limit 1
 
 # 3. 결과(.mkv)를 재생해 보고 괜찮으면 전체 실행. 원본은 계속 /mnt/d/Videos_orig 로 옮김
@@ -282,7 +317,20 @@ python3 av1batch.py /mnt/d/Videos --delete-original
 
 ### 설치
 
-저장소를 받은 폴더에서 skill 폴더를 링크합니다. 링크로 두면 `git pull` 만으로 skill 도 함께 갱신되고, AI 가 스크립트 위치를 자동으로 찾습니다.
+플러그인으로 설치하는 것이 가장 간단합니다([빠른 시작](#빠른-시작-ai-에게-한-파일-시험-변환-맡기기)). Claude Code 와 Codex CLI 가 같은 skill(`skills/av1batch`)과 같은 스크립트를 씁니다.
+
+| | Claude Code | Codex CLI |
+|---|---|---|
+| 마켓플레이스 등록 | `claude plugin marketplace add <저장소 폴더>` | `codex plugin marketplace add <저장소 폴더>` |
+| 설치 | `claude plugin install av1batch@av1batch` | `codex plugin add av1batch@av1batch` |
+| 확인 | `claude plugin list` | `codex plugin list` |
+| 제거 | `claude plugin uninstall av1batch@av1batch` | `codex plugin remove av1batch@av1batch` |
+
+- 마켓플레이스 정의는 `.claude-plugin/marketplace.json`(Claude Code), `.agents/plugins/marketplace.json`(Codex CLI), 플러그인 정의는 `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` 입니다. 플러그인은 저장소 전체라서, 설치할 때 복사되는 캐시에도 `av1batch.py` 와 `setup-windows.ps1` 이 함께 들어갑니다.
+- 받아 둔 저장소 폴더를 등록하는 방법으로 확인했습니다. 저장소를 `git pull` 로 갱신한 뒤에는 플러그인을 제거하고 다시 설치하면 새 내용이 캐시에 복사됩니다.
+- 플러그인은 아무것도 자동으로 설치하지 않습니다. 빠진 프로그램은 AI 가 `setup-windows.ps1` 로 확인한 뒤, 사용자가 동의할 때만 `-Install` 로 설치합니다.
+
+플러그인 대신 skill 폴더만 링크해도 됩니다. 저장소를 받은 폴더에서 skill 폴더를 링크합니다. 링크로 두면 `git pull` 만으로 skill 도 함께 갱신되고, AI 가 스크립트 위치를 자동으로 찾습니다.
 
 | | Claude Code | Codex CLI |
 |---|---|---|
@@ -317,13 +365,13 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 | | Claude Code | Codex CLI |
 |---|---|---|
-| 직접 부르기 | `/av1batch D:\Videos 변환해 줘` | `$av1batch D:\Videos 변환해 줘` 또는 `/skills` 에서 선택 |
+| 직접 부르기 | 플러그인: `/av1batch:av1batch D:\Videos 변환해 줘`, 링크: `/av1batch ...` | `/skills` 에서 선택, 또는 `$av1batch ...` |
 | 자동 | "이 폴더 동영상 용량 줄여 줘"처럼 요청하면 설명에 맞을 때 자동으로 사용 | 같음 |
 
 요청 예:
 
 - `D:\Videos 를 AV1 으로 바꾸면 얼마나 줄어들지 먼저 보여 줘` → `--dry-run` 결과를 요약
-- `한 개만 시험 변환해 줘` → `--limit 1`
+- `D:\Videos\여름 휴가.mp4 하나만 시험 변환해 줘` → `--try` (원본과 다른 파일은 그대로)
 - `전체 변환 시작하고 원본은 지워 줘` → 확인을 받은 뒤 `--delete-original` 로 터미널과 분리해 실행
 - `변환 어디까지 됐어?` → 로그와 `state.tsv` 를 요약
 - `지금 파일 끝나면 멈춰 줘` → `STOP` 파일 생성
@@ -333,7 +381,7 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 ### 진행 패널 (Claude Code)
 
-`claude-plugin/av1-progress` 는 Claude Code 화면 옆에 변환 진행 상황을 띄우는 플러그인입니다. 현재 파일·진행률·속도·현재 파일 완료 예정 시각, 완료 개수, 전체 남은 시간을 5초마다 갱신합니다.
+`claude-plugin/av1-progress` 는 Claude Code 화면 옆에 변환 진행 상황을 띄우는 선택 플러그인입니다. 변환에는 필요 없습니다. 같은 마켓플레이스에서 `claude plugin install av1-progress@av1batch` 로 설치하고 `/config` 에서 변환 폴더를 정하거나, 아래처럼 설정 파일로 지정합니다. 현재 파일·진행률·속도·현재 파일 완료 예정 시각, 완료 개수, 전체 남은 시간을 5초마다 갱신합니다.
 
 공간 관련 줄은 서로 다른 값을 따로 보여 줍니다.
 
@@ -462,6 +510,7 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 | 옵션 | 기본값 | 설명 |
 |---|---|---|
 | `--encoder` | `auto` | `auto`: 시험 인코딩으로 NVENC, 안 되면 SVT. `nvenc`: av1_nvenc 를 시험 없이 사용. `svt`: libsvtav1 (CPU, 비트당 화질은 조금 낫지만 약 4배 느림) |
+| `--try 파일` | - | 그 파일 하나만 옆의 `av1batch-trial` 폴더에 새 파일로 변환(`--trial-dir 폴더` 로 다른 곳). 원본과 다른 파일은 그대로, 상태 폴더도 만들지 않음 |
 | `--check-encoder` | 꺼짐 | 두 인코더를 시험 인코딩해 결과, 자동 선택, 고칠 방법을 보여 주고 종료 (폴더 불필요) |
 | `--cq` | 38 | av1_nvenc 품질 (0~63, 낮을수록 고화질·대용량) |
 | `--nv-preset-4k` / `--nv-preset` | p1 / p2 | 긴 변 2560 이상 / 그 미만 (p1 이 가장 빠름) |

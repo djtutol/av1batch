@@ -1,0 +1,208 @@
+"""Regression tests for first-use onboarding, on synthetic files in a temp folder: the one-file trial
+(--try), the Windows setup check (setup-windows.ps1, with a stand-in winget) and the plugin manifests
+for Claude Code and Codex CLI.
+
+ffmpeg/ffprobe are replaced by stubs; nothing is installed and no client configuration is touched.
+Run from the repository root:  python -m unittest discover -s tests -v
+"""
+import hashlib, io, json, os, shutil, subprocess, sys, unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_file_loss import SRC_BYTES, Tmp  # noqa: E402
+from test_release_usability import Run  # noqa: E402
+import av1batch  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+SIBLING = b"another video in the same folder" * 40_000
+
+
+def digest(p):
+    return hashlib.md5(p.read_bytes()).hexdigest()
+
+
+def tree(folder):
+    """Every file under folder with its bytes' digest."""
+    return {p.relative_to(folder).as_posix(): digest(p) for p in folder.rglob("*") if p.is_file()}
+
+
+class Trial(Run):
+    def setUp(self):
+        super().setUp()
+        self.dir = self.tmp / "내 영상 폴더"
+        self.src = self.write(self.dir / "여름 휴가 clip.mkv", SRC_BYTES)  # an H.264 .mkv: same suffix as outputs
+        self.write(self.dir / "여름 휴가 clip.mp4", SIBLING)  # same stem
+        self.write(self.dir / "옆 파일.mkv", SIBLING)
+        self.write(self.dir / "sub" / "다른 영상.mp4", SIBLING)
+        self.before = tree(self.dir)
+        self.out_dir = self.dir / av1batch.TRIAL_DIR
+
+    def outputs(self):
+        return sorted(p.name for p in self.out_dir.glob("*.mkv")) if self.out_dir.exists() else []
+
+    def assert_untouched(self):
+        now = tree(self.dir)
+        self.assertEqual({k: v for k, v in now.items() if not k.startswith(av1batch.TRIAL_DIR + "/")}, self.before)
+        self.assertFalse((self.dir / ".av1batch").exists())
+        self.assertFalse(list(self.tmp.rglob("*" + av1batch.TMP_SUFFIX)))
+
+    def test_one_file_leaves_original_and_siblings(self):
+        self.assertEqual(self.main("--try", self.src), 0)
+        self.assertEqual(self.outputs(), ["여름 휴가 clip.av1.mkv"])
+        self.assertIn(str(self.out_dir / "여름 휴가 clip.av1.mkv"), self.out)
+        self.assertIn(f"original: {self.src} (unchanged)", self.out)
+        self.assert_untouched()
+
+    def test_repeat_runs_and_taken_names_never_overwrite(self):
+        self.assertEqual(self.main("--try", self.src), 0)
+        first = digest(self.out_dir / "여름 휴가 clip.av1.mkv")
+        taken = self.write(self.out_dir / "여름 휴가 clip.av1 (3).mkv", b"someone else's file")
+        self.assertEqual(self.main("--try", self.src), 0)
+        self.assertEqual(self.main("--try", self.src), 0)
+        self.assertEqual(self.outputs(), ["여름 휴가 clip.av1 (2).mkv", "여름 휴가 clip.av1 (3).mkv",
+                                          "여름 휴가 clip.av1 (4).mkv", "여름 휴가 clip.av1.mkv"])
+        self.assertEqual(digest(self.out_dir / "여름 휴가 clip.av1.mkv"), first)
+        self.assertEqual(taken.read_bytes(), b"someone else's file")
+        self.assert_untouched()
+
+    def test_output_beside_the_original(self):
+        self.assertEqual(self.main("--try", self.src, "--trial-dir", self.dir), 0)
+        self.assertTrue((self.dir / "여름 휴가 clip.av1.mkv").is_file())
+        self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+        self.before["여름 휴가 clip.av1.mkv"] = digest(self.dir / "여름 휴가 clip.av1.mkv")
+        self.assert_untouched()
+
+    def test_failed_encode_leaves_nothing(self):
+        def broken(cmd, logfile):
+            Path(cmd[-1]).write_bytes(b"partial")
+            return 1
+        self.assertEqual(self.main("--try", self.src, ffmpeg=broken), 1)
+        self.assertEqual(self.outputs(), [])
+        self.assertIn("The original was not touched", self.out)
+        self.assert_untouched()
+
+    def test_already_av1_makes_nothing(self):
+        av1 = self.write(self.dir / ("done" + av1batch.TMP_SUFFIX), SRC_BYTES)  # fake_probe calls this AV1
+        self.before = tree(self.dir)
+        self.assertEqual(self.main("--try", av1), 0)
+        self.assertIn("already AV1", self.out)
+        self.assertFalse(self.out_dir.exists())
+
+    def test_try_is_not_combined_with_a_folder(self):
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.main(self.dir, "--try", self.src), 2)
+            self.assertEqual(self.main("--try", self.dir), 2)  # a folder is not a file
+        self.assertIn("--try takes one file", err.getvalue())
+        self.assert_untouched()
+
+    def test_folder_runs_leave_trial_outputs_out(self):
+        self.write(self.out_dir / "큰 시험본.av1.mkv", SRC_BYTES)
+        self.root = self.dir
+        self.main(self.dir, "--dry-run")
+        self.assertIn("여름 휴가 clip.mkv", self.out)
+        self.assertNotIn("큰 시험본", self.out)
+
+
+@unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "needs Windows PowerShell")
+class SetupWindows(Tmp):
+    """setup-windows.ps1 against stand-ins: a PATH with only fake tools and a fake winget that records
+    what it was asked to install and then 'installs' it into the fake folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / "bin with space"
+        self.bin.mkdir()
+        self.calls = self.tmp / "winget-calls.txt"
+        self.winget = self.tmp / "winget.cmd"
+        self.winget.write_text(
+            "@echo off\r\n"
+            f'echo %* >> "{self.calls}"\r\n'
+            'echo %* | find "Python.Python" > nul && (echo @echo 3.12> "%~dp0bin with space\\python.cmd")\r\n'
+            'echo %* | find "Gyan.FFmpeg" > nul && ((echo @echo  V....D libsvtav1  SVT-AV1)> "%~dp0bin with space\\ffmpeg.cmd"'
+            ' & (echo @echo ffprobe version 7)> "%~dp0bin with space\\ffprobe.cmd")\r\n'
+            "exit /b 0\r\n", encoding="ascii")
+
+    def tool(self, name, line):
+        (self.bin / (name + ".cmd")).write_text(f"@echo {line}\r\n", encoding="ascii")
+
+    def run_setup(self, *args):
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("PATH", "AV1BATCH_FFDIR")}
+        system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        env.update(PATH=f"{self.bin};{system}", AV1BATCH_WINGET=str(self.winget))
+        r = subprocess.run([shutil.which("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                            str(REPO / "setup-windows.ps1"), *args], env=env, capture_output=True, text=True,
+                           timeout=120)
+        return r.returncode, r.stdout
+
+    def installed(self):
+        return self.calls.read_text().split() if self.calls.exists() else []
+
+    def test_check_only_changes_nothing(self):
+        code, out = self.run_setup()
+        self.assertEqual(code, 1, out)
+        self.assertIn("Missing: Python.Python.3.12, Gyan.FFmpeg. Nothing was changed.", out)
+        self.assertEqual(self.installed(), [])
+        self.assertEqual(sorted(p.name for p in self.bin.iterdir()), [])
+
+    def test_install_only_what_is_missing_then_nothing_on_rerun(self):
+        self.tool("python", "3.11")
+        code, out = self.run_setup("-Install")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("Python.Python.3.12", self.installed())
+        self.assertIn("Gyan.FFmpeg", self.installed())
+        self.assertIn("--accept-package-agreements", self.installed())
+        self.calls.unlink()
+        code, out = self.run_setup("-Install")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Everything av1batch needs is here", out)
+        self.assertEqual(self.installed(), [])
+
+    def test_old_python_and_ffmpeg_without_av1(self):
+        self.tool("python", "3.7")
+        self.tool("ffmpeg", " V....D libx264  H.264")
+        self.tool("ffprobe", "ffprobe version 4")
+        code, out = self.run_setup()
+        self.assertEqual(code, 1, out)
+        self.assertIn("OLD   Python 3.7", out)
+        self.assertIn("has neither av1_nvenc nor libsvtav1", out)
+        self.assertIn("Missing: Python.Python.3.12, Gyan.FFmpeg.", out)
+
+
+class PluginManifests(unittest.TestCase):
+    def load(self, rel):
+        return json.loads((REPO / rel).read_text(encoding="utf-8"))
+
+    def test_both_clients_point_at_the_same_plugin(self):
+        claude, codex = self.load(".claude-plugin/plugin.json"), self.load(".codex-plugin/plugin.json")
+        self.assertEqual((claude["name"], claude["version"]), (codex["name"], codex["version"]))
+        self.assertEqual(claude["skills"], codex["skills"])
+        cm, xm = self.load(".claude-plugin/marketplace.json"), self.load(".agents/plugins/marketplace.json")
+        self.assertEqual(cm["plugins"][0]["source"], "./")
+        self.assertEqual(xm["plugins"][0]["source"], {"source": "local", "path": "./"})
+        self.assertEqual({cm["plugins"][0]["name"], xm["plugins"][0]["name"]}, {claude["name"]})
+        for entry in cm["plugins"]:
+            self.assertTrue((REPO / entry["source"] / ".claude-plugin" / "plugin.json").is_file(), entry)
+
+    def test_skill_finds_the_script_inside_the_plugin(self):
+        """A plugin install is a copy of this folder: the skill's lookup (two folders up from SKILL.md)
+        must land on files that are in it, and the setup check must sit beside the script."""
+        skill = REPO / json.loads((REPO / ".claude-plugin/plugin.json").read_text())["skills"] / "av1batch" / "SKILL.md"
+        self.assertTrue(skill.is_file())
+        script = Path(os.path.realpath(skill)).parent.parent.parent / "av1batch.py"
+        self.assertTrue(script.is_file())
+        self.assertTrue((script.parent / "setup-windows.ps1").is_file())
+
+    @unittest.skipUnless(shutil.which("git") and (REPO / ".git").exists(), "needs a git checkout")
+    def test_plugin_files_are_not_ignored(self):
+        env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="*")
+        if subprocess.run(["git", "rev-parse"], cwd=REPO, env=env, capture_output=True).returncode:
+            self.skipTest("git cannot read this checkout here (a worktree made on another system)")
+        for rel in (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", ".codex-plugin/plugin.json",
+                    ".agents/plugins/marketplace.json", "setup-windows.ps1", "skills/av1batch/SKILL.md"):
+            r = subprocess.run(["git", "check-ignore", "-q", rel], cwd=REPO, env=env)
+            self.assertEqual(r.returncode, 1, f"{rel} is ignored by .gitignore")
+
+
+if __name__ == "__main__":
+    unittest.main()

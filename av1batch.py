@@ -20,6 +20,7 @@ FFMPEG, FFPROBE = (shutil.which(n, path=FFDIR) or n for n in ("ffmpeg", "ffprobe
 VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm"}
 HWDEC_CODECS = {"h264", "hevc", "vp9", "av1", "mpeg2video"}
 TMP_SUFFIX = ".av1tmp.mkv"
+TRIAL_DIR = "av1batch-trial"  # --try outputs; a folder run leaves these folders out
 # an ffmpeg whose frame count stops moving this long (a hung read or GPU driver) is killed;
 # the sample-encode, test-decode and frame-count runs get it as a plain timeout
 STALL_SECS = 600
@@ -607,6 +608,105 @@ def decode_errors(path, dur, hwdec):
     return None
 
 
+def check_output(args, info, vs, tmp):
+    """Why the encoded tmp does not match the source, or None if it does."""
+    oinfo = probe(tmp)
+    ovs = main_video(oinfo) if oinfo else None
+    d_src, d_out = duration(info, vs), duration(oinfo, ovs) if ovs else None
+    n_of = lambda inf, t: sum(1 for s in inf["streams"] if s.get("codec_type") == t)
+    n_pics = lambda inf: sum(1 for s in inf["streams"] if s.get("disposition", {}).get("attached_pic"))
+    deep = lambda s: any(b in s.get("pix_fmt", "") for b in ("10", "12"))  # more than 8 bits
+    problem = None
+    if not ovs or ovs.get("codec_name") != "av1":
+        problem = "output has no AV1 video"
+    elif d_src and (not d_out or abs(d_out - d_src) > max(1.0, d_src * 0.005)):
+        problem = f"duration mismatch src={d_src:.1f}s out={d_out or 0:.1f}s"
+    elif n_of(oinfo, "audio") != n_of(info, "audio"):
+        problem = "audio stream count differs"
+    elif n_of(oinfo, "subtitle") != n_of(info, "subtitle"):
+        problem = "subtitle stream count differs"
+    elif n_of(oinfo, "attachment") + n_pics(oinfo) != n_of(info, "attachment") + n_pics(info):
+        problem = "attachment/cover count differs"
+    elif deep(vs) and not deep(ovs):
+        problem = f"bit depth lost: {vs.get('pix_fmt')} -> {ovs.get('pix_fmt')}"
+    elif any(vs.get(k) in HDR_TAGS and ovs.get(k) != vs.get(k) for k in ("color_transfer", "color_primaries")):
+        problem = (f"HDR colour tags lost: {vs.get('color_transfer')}/{vs.get('color_primaries')}"
+                   f" -> {ovs.get('color_transfer')}/{ovs.get('color_primaries')}")
+    else:
+        src_frames = int(vs["nb_frames"]) if str(vs.get("nb_frames", "")).isdigit() else None
+        out_frames = packet_count(tmp, ovs["index"]) if src_frames else None
+        if src_frames and (not out_frames or abs(out_frames - src_frames) > max(2, src_frames * 0.01)):
+            problem = f"frame count mismatch src={src_frames} out={out_frames}"
+        else:
+            problem = decode_errors(tmp, d_out or d_src or 0, args.encoder == "nvenc" and not args.no_hwdec)
+    return problem
+
+
+def trial_name(out_dir, src):
+    """A free output name in out_dir, reserved by creating it empty: <stem>.av1.mkv, then
+    <stem>.av1 (2).mkv and so on. Never the source itself, never an existing file."""
+    for n in range(1, 1000):
+        final = out_dir / (src.stem + (".av1" if n == 1 else f".av1 ({n})") + ".mkv")
+        try:
+            os.close(os.open(final, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return final
+        except FileExistsError:
+            continue
+    raise SystemExit(f"No free output name for {src.stem} in {out_dir}; clear out old trial outputs.")
+
+
+def trial(args, src, out_dir):
+    """Convert just this one file to a new file in out_dir. The source is only read: it is not moved,
+    renamed or deleted, and nothing else in its folder is looked at. Returns the exit code."""
+    say(f"Trial of one file: {src}")
+    say(f"    encoder={args.encoder}, original stays where it is, output goes to {out_dir}")
+    info = probe(src)
+    vs = main_video(info) if info else None
+    if not vs:
+        say("    FAIL: cannot read a video stream (not a video, or ffprobe cannot open it)")
+        return 1
+    if vs.get("codec_name") == "av1":
+        say("    already AV1: nothing to convert")
+        return 0
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = trial_name(out_dir, src)
+    tmp = final.with_name(final.stem + TMP_SUFFIX)
+    log = final.with_name(final.name + ".log")
+    amount = lambda n: f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
+    say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, {amount(src.stat().st_size)}")
+    with tempfile.TemporaryDirectory(prefix="av1batch-covers-") as covers_dir:
+        covers = extract_covers(src, info, Path(covers_dir))
+        t0 = time.time()
+        try:
+            rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
+            if rc != 0 and "-hwaccel" in build_cmd(args, src, tmp, info, vs):
+                say(f"    ffmpeg rc={rc} with GPU decode, retrying with CPU decode")
+                args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
+                rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
+        except KeyboardInterrupt:
+            tmp.unlink(missing_ok=True)
+            final.unlink(missing_ok=True)
+            say("\nInterrupted. Partial output removed; the original was not touched.")
+            return 130
+    secs = time.time() - t0
+    problem = f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists() else check_output(args, info, vs, tmp)
+    if problem:
+        tmp.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        say(f"    FAIL: {problem}. The original was not touched.")
+        return 1
+    os.replace(tmp, final)  # over the empty placeholder reserved above
+    size, out_size = src.stat().st_size, final.stat().st_size
+    say(f"    output:   {final}")
+    say(f"    original: {src} (unchanged)")
+    say(f"    size: {amount(size)} -> {amount(out_size)} ({out_size / size:.0%} of the original), "
+        f"{secs / 60:.1f} min")
+    if out_size / size > args.max_ratio:
+        say(f"    note: above --max-ratio {args.max_ratio}; a folder run would keep this original as it is")
+    say("Play the output and compare. Nothing else was changed; delete the output when you are done with it.")
+    return 0
+
+
 def run_ffmpeg(cmd, logfile):
     """Run ffmpeg, mirror its stats line on the terminal, keep stderr in logfile.
     Kill it when its frame count has not moved for STALL_SECS."""
@@ -1157,6 +1257,10 @@ class Archiver:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", type=Path, nargs="?")
+    ap.add_argument("--try", dest="trial", type=Path, metavar="FILE",
+                    help="convert only this one file into a new file, by default in a '%s' folder beside it; "
+                         "the original and every other file stay as they are, no state folder is made" % TRIAL_DIR)
+    ap.add_argument("--trial-dir", type=Path, metavar="DIR", help="with --try: where the output goes")
     ap.add_argument("--encoder", choices=["auto", "nvenc", "svt"], default="auto",
                     help="auto (default): NVENC if a short test encode works, else SVT (CPU); "
                          "nvenc or svt: use that one as given, without test or fallback")
@@ -1198,8 +1302,21 @@ def main():
     args = ap.parse_args()
     if args.check_encoder:
         sys.exit(check_encoders())
+    if args.trial:
+        if args.root is not None:
+            ap.error("--try takes one file; leave out the folder")
+        src = args.trial.resolve()
+        if not src.is_file():
+            ap.error(f"--try: not a file: {args.trial}")
+        out_dir = (args.trial_dir or src.parent / TRIAL_DIR).resolve()
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="replace")
+        args.encoder, why, notes = choose_encoder(args.encoder)
+        say(f"encoder choice: {why}" + "".join(f"; {n}" for n in notes))
+        sys.exit(trial(args, src, out_dir))
     if args.root is None:
-        ap.error("the following arguments are required: root")
+        ap.error("the following arguments are required: root (or --try FILE)")
     report_only = args.dry_run or args.find_dups
     # report-only runs go by the build's encoder list: no test encode, so they stay quick
     args.encoder, encoder_why, encoder_notes = choose_encoder(args.encoder, test=not report_only)
@@ -1249,7 +1366,8 @@ def main():
 
     files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
              and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
-             and work not in p.parents and p.stat().st_size > 1_000_000]
+             and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]
+             and p.stat().st_size > 1_000_000]
     files.sort(key=lambda p: p.stat().st_size, reverse=True)  # biggest savings first
     if args.find_dups or args.delete_dups:
         archive = win_path(args.archive_dir) if args.archive_dir else None
@@ -1419,35 +1537,8 @@ def main():
             continue
 
         out_size = tmp.stat().st_size
-        oinfo = probe(tmp)
-        ovs = main_video(oinfo) if oinfo else None
-        d_src, d_out = duration(info, vs), duration(oinfo, ovs) if ovs else None
-        n_of = lambda inf, t: sum(1 for s in inf["streams"] if s.get("codec_type") == t)
-        n_pics = lambda inf: sum(1 for s in inf["streams"] if s.get("disposition", {}).get("attached_pic"))
-        deep = lambda s: any(b in s.get("pix_fmt", "") for b in ("10", "12"))  # more than 8 bits
-        problem = None
-        if not ovs or ovs.get("codec_name") != "av1":
-            problem = "output has no AV1 video"
-        elif d_src and (not d_out or abs(d_out - d_src) > max(1.0, d_src * 0.005)):
-            problem = f"duration mismatch src={d_src:.1f}s out={d_out or 0:.1f}s"
-        elif n_of(oinfo, "audio") != n_of(info, "audio"):
-            problem = "audio stream count differs"
-        elif n_of(oinfo, "subtitle") != n_of(info, "subtitle"):
-            problem = "subtitle stream count differs"
-        elif n_of(oinfo, "attachment") + n_pics(oinfo) != n_of(info, "attachment") + n_pics(info):
-            problem = "attachment/cover count differs"
-        elif deep(vs) and not deep(ovs):
-            problem = f"bit depth lost: {vs.get('pix_fmt')} -> {ovs.get('pix_fmt')}"
-        elif any(vs.get(k) in HDR_TAGS and ovs.get(k) != vs.get(k) for k in ("color_transfer", "color_primaries")):
-            problem = (f"HDR colour tags lost: {vs.get('color_transfer')}/{vs.get('color_primaries')}"
-                       f" -> {ovs.get('color_transfer')}/{ovs.get('color_primaries')}")
-        else:
-            src_frames = int(vs["nb_frames"]) if str(vs.get("nb_frames", "")).isdigit() else None
-            out_frames = packet_count(tmp, ovs["index"]) if src_frames else None
-            if src_frames and (not out_frames or abs(out_frames - src_frames) > max(2, src_frames * 0.01)):
-                problem = f"frame count mismatch src={src_frames} out={out_frames}"
-            else:
-                problem = decode_errors(tmp, d_out or d_src or 0, args.encoder == "nvenc" and not args.no_hwdec)
+        problem = check_output(args, info, vs, tmp)
+        d_src = duration(info, vs)
         if problem:
             tmp.unlink(missing_ok=True)
             say(f"    FAIL verify: {problem}")
