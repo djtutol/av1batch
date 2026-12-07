@@ -166,7 +166,7 @@ Example: 10 GB shrinks to 4 GB. The video is 6 GB smaller, but with the original
 | Option | Default | Meaning |
 |---|---|---|
 | `--encoder` | `auto` | `auto`, `nvenc` or `svt` (see above) |
-| `--try FILE` | - | convert only this file into a new file in an `av1batch-trial` folder beside it (`--trial-dir DIR` for another folder); the original and every other file stay as they are, no state folder is made |
+| `--try FILE` | - | convert only this file into a new file in an `av1batch-trial` folder beside it (`--trial-dir DIR` for another folder); the original and every other file stay as they are, no state folder is made. With `--dry-run` it writes nothing and only shows the output name it would use |
 | `--check-encoder` | off | test both encoders, show which one `auto` picks and how to fix a failure, then exit; needs no folder |
 | `--collect-vr` | off | after the last file of a VR group spread over several folders, move the group into one folder. Without it, no file changes folder |
 

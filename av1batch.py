@@ -26,16 +26,18 @@ TRIAL_DIR = "av1batch-trial"  # --try outputs; a folder run leaves these folders
 STALL_SECS = 600
 # transfer/primaries of HDR and wide-gamut video; losing them makes the picture look flat
 HDR_TAGS = {"smpte2084", "arib-std-b67", "bt2020"}
+# ffmpeg and ffprobe write UTF-8 (JSON, file names in messages) whatever the console code page, e.g. CP949
+TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe"}
 
 
 def probe(path):
     r = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
-                       capture_output=True, text=True)
+                       capture_output=True, **TEXT)
     if r.returncode != 0:
         return None
     try:
-        return json.loads(r.stdout)
+        return json.loads(r.stdout or "")
     except json.JSONDecodeError:
         return None
 
@@ -283,13 +285,18 @@ def remove_verified(path, expect, also=None):
     return False
 
 
-def restore_quarantined(folder):
-    """Give files left set aside by an interrupted run their names back (never over another file)."""
+def restore_quarantined(folder, on_restore=None):
+    """Give files left set aside by an interrupted run (or by an archive conflict) their names back, never
+    over another file. on_restore(old, new, size, mtime_ns) is told of each one, so a record naming the
+    set-aside name can follow the file."""
     for q in folder.rglob("*.av1*-*") if folder.is_dir() else []:
         for tag in QUARANTINE:
             name, sep, token = q.name.rpartition(tag)
             if sep and name and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and q.is_file():
+                st = q.stat()
                 if move_to_backup(q, q.with_name(name)):
+                    if on_restore:
+                        on_restore(q, q.with_name(name), st.st_size, st.st_mtime_ns)
                     say(f"    restored {q.with_name(name)} (set aside by an interrupted run)")
                 else:
                     say(f"    kept {q}: {name} is taken")
@@ -583,7 +590,7 @@ def packet_count(path, vindex):
     try:  # reads the whole file: allow 20 MB/s on top of the usual limit
         r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", str(vindex), "-count_packets",
                             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
-                           capture_output=True, text=True, timeout=STALL_SECS + Path(path).stat().st_size / 20e6)
+                           capture_output=True, **TEXT, timeout=STALL_SECS + Path(path).stat().st_size / 20e6)
     except subprocess.TimeoutExpired:
         return None
     try:
@@ -598,7 +605,7 @@ def decode_errors(path, dur, hwdec):
         try:
             r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", *(["-hwaccel", "cuda"] if hwdec else []),
                                 "-ss", f"{pos:.1f}", "-t", "10", "-i", str(path), "-map", "0:v:0", "-map", "0:a?",
-                                "-f", "null", "-"], capture_output=True, text=True, timeout=STALL_SECS)
+                                "-f", "null", "-"], capture_output=True, **TEXT, timeout=STALL_SECS)
         except subprocess.TimeoutExpired:
             return f"decode at {pos:.0f}s: no result in {STALL_SECS // 60} min"
         # "[null @" lines are timestamp notes from the discard muxer, not decode errors
@@ -642,23 +649,39 @@ def check_output(args, info, vs, tmp):
     return problem
 
 
-def trial_name(out_dir, src):
-    """A free output name in out_dir, reserved by creating it empty: <stem>.av1.mkv, then
-    <stem>.av1 (2).mkv and so on. Never the source itself, never an existing file."""
+def trial_names(out_dir, src, n):
+    """Output, temp output and log of the n-th try: <stem>.av1.mkv, then <stem>.av1 (2).mkv and so on."""
+    final = out_dir / (src.stem + (".av1" if n == 1 else f".av1 ({n})") + ".mkv")
+    return final, final.with_name(final.stem + TMP_SUFFIX), final.with_name(final.name + ".log")
+
+
+def trial_reserve(out_dir, src, create=True):
+    """The first n whose output, temp output and log are all free, each created empty (O_EXCL) so that
+    nothing else can take them and no existing file is ever written over. With create=False, only
+    the names that would be used. Never the source itself."""
     for n in range(1, 1000):
-        final = out_dir / (src.stem + (".av1" if n == 1 else f".av1 ({n})") + ".mkv")
-        try:
-            os.close(os.open(final, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            return final
-        except FileExistsError:
+        names = trial_names(out_dir, src, n)
+        if not create:
+            if not any(os.path.lexists(p) for p in names) and src not in names:
+                return names
             continue
+        made = []
+        try:
+            for p in names:
+                os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                made.append(p)
+            return names
+        except FileExistsError:
+            for p in made:  # only the empty files this attempt created
+                p.unlink(missing_ok=True)
     raise SystemExit(f"No free output name for {src.stem} in {out_dir}; clear out old trial outputs.")
 
 
-def trial(args, src, out_dir):
+def trial(args, src, out_dir, dry=False):
     """Convert just this one file to a new file in out_dir. The source is only read: it is not moved,
-    renamed or deleted, and nothing else in its folder is looked at. Returns the exit code."""
-    say(f"Trial of one file: {src}")
+    renamed or deleted, and nothing else in its folder is looked at. With dry, only say what would be
+    done, writing nothing. Returns the exit code."""
+    say(f"Trial of one file{' (dry run: nothing is written)' if dry else ''}: {src}")
     say(f"    encoder={args.encoder}, original stays where it is, output goes to {out_dir}")
     info = probe(src)
     vs = main_video(info) if info else None
@@ -668,12 +691,13 @@ def trial(args, src, out_dir):
     if vs.get("codec_name") == "av1":
         say("    already AV1: nothing to convert")
         return 0
-    out_dir.mkdir(parents=True, exist_ok=True)
-    final = trial_name(out_dir, src)
-    tmp = final.with_name(final.stem + TMP_SUFFIX)
-    log = final.with_name(final.name + ".log")
     amount = lambda n: f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
     say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, {amount(src.stat().st_size)}")
+    if dry:
+        say(f"    would write: {trial_reserve(out_dir, src, create=False)[0]}")
+        return 0
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final, tmp, log = trial_reserve(out_dir, src)
     with tempfile.TemporaryDirectory(prefix="av1batch-covers-") as covers_dir:
         covers = extract_covers(src, info, Path(covers_dir))
         t0 = time.time()
@@ -695,7 +719,7 @@ def trial(args, src, out_dir):
         final.unlink(missing_ok=True)
         say(f"    FAIL: {problem}. The original was not touched.")
         return 1
-    os.replace(tmp, final)  # over the empty placeholder reserved above
+    os.replace(tmp, final)  # over the empty file reserved for it above
     size, out_size = src.stat().st_size, final.stat().st_size
     say(f"    output:   {final}")
     say(f"    original: {src} (unchanged)")
@@ -865,12 +889,14 @@ def archive_backups(backup, archive, on_done=None, guard=None):
     on_done(path, word, dst, size, mtime_ns) is called for each backup file at path that did not stay there,
     with size and mtime_ns as read before the move: word 'OK' (copied to the archive at dst), 'SAME' (the
     archive at dst already held these bytes, nothing new was written there) or 'RENAMED' (kept in the backup,
-    but under the name dst, because a new file took its name meanwhile). guard, a lock, is held while a backup
+    but under the name dst, because a new file took its name meanwhile) or 'RESTORED' (a file an earlier pass
+    had left under another name got its own name dst back, before this pass). guard, a lock, is held while a backup
     file is picked up: the run holds it from moving an original into the backup until it has recorded it."""
     if same_location(backup, archive):  # each backup would be its own archived copy, then deleted
         say(f"    archive: skipped, {archive} is the backup folder {backup} itself; backups kept")
         return
-    restore_quarantined(backup)
+    restore_quarantined(backup, on_done and (lambda old, new, size, mtime_ns:
+                                             on_done(old, "RESTORED", new, size, mtime_ns)))
     files = sorted(p for p in backup.rglob("*") if p.is_file()
                    and not any(t in p.name for t in QUARANTINE)) if backup.is_dir() else []
     enc = base64.b64encode(ARCHIVE_PS.encode("utf-16-le")).decode()
@@ -1001,7 +1027,7 @@ FIX_NONE = ("install an ffmpeg build with libsvtav1 (Windows: winget install -e 
 def ffmpeg_list(kind):
     """ffmpeg's '-encoders' or '-decoders' listing; '' when ffmpeg cannot be run."""
     try:
-        return subprocess.run([FFMPEG, "-hide_banner", kind], capture_output=True, text=True).stdout or ""
+        return subprocess.run([FFMPEG, "-hide_banner", kind], capture_output=True, **TEXT).stdout or ""
     except OSError:
         return ""
 
@@ -1011,7 +1037,7 @@ def probe_encoder(name):
     cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi",
            "-i", "testsrc2=size=320x240:rate=30:duration=0.5", *PROBE_ARGS[name], "-f", "null", "-"]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT)
+        r = subprocess.run(cmd, capture_output=True, **TEXT, timeout=PROBE_TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, f"test encode gave no result in {PROBE_TIMEOUT} s"
     except OSError as e:
@@ -1312,9 +1338,10 @@ def main():
         for stream in (sys.stdout, sys.stderr):
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(errors="replace")
-        args.encoder, why, notes = choose_encoder(args.encoder)
+        # a dry run only reads: the encoder list, no test encode
+        args.encoder, why, notes = choose_encoder(args.encoder, test=not args.dry_run)
         say(f"encoder choice: {why}" + "".join(f"; {n}" for n in notes))
-        sys.exit(trial(args, src, out_dir))
+        sys.exit(trial(args, src, out_dir, dry=args.dry_run))
     if args.root is None:
         ap.error("the following arguments are required: root (or --try FILE)")
     report_only = args.dry_run or args.find_dups
@@ -1358,11 +1385,16 @@ def main():
         say(f"    encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
         say(f"    backup_dir={backup}")
 
+    originals = Originals(work)  # only read here; written when an original moves
     if not report_only:  # a dry run must not touch the temp output of a run in progress
-        for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run
-            t.unlink(missing_ok=True)
-        restore_quarantined(root)  # files an interrupted run had set aside to check before deleting
-        restore_quarantined(backup)
+        for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run (a --try run's are its own)
+            if TRIAL_DIR not in t.relative_to(root).parts[:-1]:
+                t.unlink(missing_ok=True)
+        # files an interrupted run had set aside to check before deleting, and originals an archive conflict
+        # left under another name: the record of where an original is follows it to its name
+        restored = lambda old, new, size, mtime_ns: originals.moved(old, "backup", new, size, mtime_ns)
+        restore_quarantined(root, restored)
+        restore_quarantined(backup, restored)
 
     files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
              and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
@@ -1419,11 +1451,11 @@ def main():
                   + [(None, d) for d in sorted({p.parent for p in todo})]
                   + [(None, d) for d in sorted({(backup / p.relative_to(root)).parent for p in todo})]
                   + sorted(set(arch_dirs)), archive)
-    originals = Originals(work)
 
     def archived(path, word, dst, size, mtime_ns):  # the archive step's outcome, from its thread
-        rel = originals.moved(path, "backup" if word == "RENAMED" else "archive", dst, size, mtime_ns)
-        if rel and word != "RENAMED":
+        kept = word in ("RENAMED", "RESTORED")  # still in the backup folder, under the name dst
+        rel = originals.moved(path, "backup" if kept else "archive", dst, size, mtime_ns)
+        if rel and not kept:
             space.archived_one(rel, word, dst)
     archiver = Archiver(backup, archive, archived, originals.lock)
     archiver.start()  # backups left from earlier runs

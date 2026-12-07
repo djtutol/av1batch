@@ -15,7 +15,9 @@ $ErrorActionPreference = 'Continue'
 $winget = if ($env:AV1BATCH_WINGET) { $env:AV1BATCH_WINGET } else { 'winget' }  # tests point this at a stand-in
 
 function Find-Python {
-    # the Microsoft Store "python" stub only prints a hint, so each candidate must actually run
+    # the Microsoft Store "python" stub only prints a hint, so each candidate must actually run; every
+    # candidate is tried, so an old 'python' does not hide a good 'py -3'
+    $old = $null
     foreach ($line in 'python', 'py -3', 'python3') {
         $c = $line.Split(' ')
         if (-not (Get-Command $c[0] -ErrorAction SilentlyContinue)) { continue }
@@ -24,10 +26,12 @@ function Find-Python {
         $v = @(& $c[0] @pre -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null)[0]
         if ($LASTEXITCODE -eq 0 -and "$v" -match '^(\d+)\.(\d+)$') {
             $ok = ([int]$Matches[1] -gt 3) -or ([int]$Matches[1] -eq 3 -and [int]$Matches[2] -ge 8)
-            return [pscustomobject]@{ Command = $line; Version = "$v"; Ok = $ok }
+            $found = [pscustomobject]@{ Command = $line; Version = "$v"; Ok = $ok }
+            if ($ok) { return $found }
+            if (-not $old) { $old = $found }
         }
     }
-    return $null
+    return $old  # only too old ones (or none) run
 }
 
 function Find-Tool($name) {
@@ -72,7 +76,11 @@ function Show($r) {
     }
 }
 
-function Test-Good($r) { -not ($r.Values | Where-Object { -not $_ -or -not $_.StartsWith('OK') }) }
+function Test-Good($r) {
+    # each check by name: a missing one is $null, and piping $null values through a filter loses them
+    foreach ($k in @($r.Keys)) { if (-not $r[$k] -or -not $r[$k].StartsWith('OK')) { return $false } }
+    return $true
+}
 
 Write-Output 'av1batch setup check'
 $r = Test-Tools

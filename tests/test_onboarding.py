@@ -71,6 +71,7 @@ class Trial(Run):
         self.assertTrue((self.dir / "여름 휴가 clip.av1.mkv").is_file())
         self.assertEqual(self.src.read_bytes(), SRC_BYTES)
         self.before["여름 휴가 clip.av1.mkv"] = digest(self.dir / "여름 휴가 clip.av1.mkv")
+        self.before["여름 휴가 clip.av1.mkv.log"] = digest(self.dir / "여름 휴가 clip.av1.mkv.log")
         self.assert_untouched()
 
     def test_failed_encode_leaves_nothing(self):
@@ -89,6 +90,45 @@ class Trial(Run):
         self.assertIn("already AV1", self.out)
         self.assertFalse(self.out_dir.exists())
 
+    def test_existing_temp_and_log_names_are_left_alone(self):
+        # PR #7 finding 1: with the output beside the original, files already named like this try's temp
+        # output and log (a sibling video, an earlier log) are neither written to nor removed
+        sibling = self.write(self.dir / ("여름 휴가 clip.av1" + av1batch.TMP_SUFFIX), SIBLING)
+        old_log = self.write(self.dir / "여름 휴가 clip.av1.mkv.log", b"earlier log")
+        self.before = tree(self.dir)
+        self.assertEqual(self.main("--try", self.src, "--trial-dir", self.dir), 0)
+        self.assertEqual(sibling.read_bytes(), SIBLING)
+        self.assertEqual(old_log.read_bytes(), b"earlier log")
+        self.assertFalse((self.dir / "여름 휴가 clip.av1.mkv").exists())
+        out = self.dir / "여름 휴가 clip.av1 (2).mkv"
+        self.assertEqual(out.read_bytes(), b"\0" * 100_000)
+        self.assertTrue((self.dir / "여름 휴가 clip.av1 (2).mkv.log").is_file())
+        now = tree(self.dir)
+        for k, v in self.before.items():
+            self.assertEqual(now.get(k), v, k)
+
+    def test_failed_encode_leaves_existing_names_alone(self):
+        sibling = self.write(self.out_dir / ("여름 휴가 clip.av1" + av1batch.TMP_SUFFIX), SIBLING)
+
+        def broken(cmd, logfile):
+            Path(cmd[-1]).write_bytes(b"partial")
+            return 1
+        self.assertEqual(self.main("--try", self.src, ffmpeg=broken), 1)
+        self.assertEqual(sibling.read_bytes(), SIBLING)
+        self.assertEqual(sorted(p.name for p in self.out_dir.iterdir()),
+                         ["여름 휴가 clip.av1 (2).mkv.log", "여름 휴가 clip.av1" + av1batch.TMP_SUFFIX])
+
+    def test_dry_run_writes_nothing(self):
+        # PR #7 finding 3
+        encodes = []
+        self.assertEqual(self.main("--try", self.src, "--dry-run",
+                                   ffmpeg=lambda cmd, log: encodes.append(cmd) or 0), 0)
+        self.assertEqual(encodes, [])
+        self.assertEqual(self.ff.tests, [])  # no test encode either
+        self.assertIn("would write: " + str(self.out_dir / "여름 휴가 clip.av1.mkv"), self.out)
+        self.assertFalse(self.out_dir.exists())
+        self.assert_untouched()
+
     def test_try_is_not_combined_with_a_folder(self):
         with redirect_stderr(io.StringIO()) as err:
             self.assertEqual(self.main(self.dir, "--try", self.src), 2)
@@ -102,6 +142,44 @@ class Trial(Run):
         self.main(self.dir, "--dry-run")
         self.assertIn("여름 휴가 clip.mkv", self.out)
         self.assertNotIn("큰 시험본", self.out)
+
+
+FF_FOUND = all(shutil.which(n, path=os.environ.get("AV1BATCH_FFDIR")) for n in ("ffmpeg", "ffprobe"))
+
+
+@unittest.skipUnless(FF_FOUND, "needs ffmpeg and ffprobe")
+class TrialRealFFmpeg(Tmp):
+    """PR #7 finding 2, with real ffmpeg on a generated clip: the script runs as a user would start it, with
+    the system's default text encoding (CP949 on Korean Windows) and no PYTHONUTF8/PYTHONIOENCODING."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = self.tmp / "내 영상 폴더"
+        self.dir.mkdir()
+        self.src = self.dir / "여름 휴가.mp4"
+        ff = shutil.which("ffmpeg", path=os.environ.get("AV1BATCH_FFDIR"))
+        subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=15:d=1", "-f", "lavfi",
+                        "-i", "sine=d=1", "-c:v", "libx264", "-c:a", "aac", "-shortest", str(self.src)], check=True)
+        self.sibling = self.write(self.dir / "옆 파일.mkv", SIBLING)
+
+    def run_script(self, *args):
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+        return subprocess.run([sys.executable, str(REPO / "av1batch.py"), *args], env=env, capture_output=True,
+                              timeout=300)
+
+    def test_dry_run_then_trial_with_default_encoding(self):
+        src_bytes = self.src.read_bytes()
+        r = self.run_script("--try", str(self.src), "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.dir / av1batch.TRIAL_DIR).exists())
+        r = self.run_script("--try", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = self.dir / av1batch.TRIAL_DIR / "여름 휴가.av1.mkv"
+        self.assertTrue(out.is_file())
+        self.assertEqual(av1batch.main_video(av1batch.probe(out))["codec_name"], "av1")
+        self.assertEqual(self.src.read_bytes(), src_bytes)
+        self.assertEqual(self.sibling.read_bytes(), SIBLING)
+        self.assertFalse((self.dir / ".av1batch").exists())
 
 
 @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "needs Windows PowerShell")
@@ -167,6 +245,30 @@ class SetupWindows(Tmp):
         self.assertIn("OLD   Python 3.7", out)
         self.assertIn("has neither av1_nvenc nor libsvtav1", out)
         self.assertIn("Missing: Python.Python.3.12, Gyan.FFmpeg.", out)
+
+
+    def test_old_python_does_not_hide_a_good_py_launcher(self):
+        # PR #7 finding 5: 'python' is 3.7 but 'py -3' is 3.12: no Python install is asked for
+        self.tool("python", "3.7")
+        self.tool("py", "3.12")
+        self.tool("ffmpeg", " V....D libsvtav1  SVT-AV1")
+        self.tool("ffprobe", "ffprobe version 7")
+        code, out = self.run_setup("-Install")
+        self.assertEqual(code, 0, out)
+        self.assertIn("OK    Python 3.12 (run it as: py -3)", out)
+        self.assertEqual(self.installed(), [])
+
+    def test_unusable_ffprobe_after_install_fails(self):
+        # PR #7 finding 6: winget fails (exit 7) and ffprobe still does not run: no "Done", exit code 1
+        self.tool("python", "3.12")
+        self.tool("ffmpeg", " V....D libsvtav1  SVT-AV1")
+        (self.bin / "ffprobe.cmd").write_text("@exit /b 1\r\n", encoding="ascii")
+        self.winget.write_text(f'@echo off\r\necho %* >> "{self.calls}"\r\nexit /b 7\r\n', encoding="ascii")
+        code, out = self.run_setup("-Install")
+        self.assertEqual(code, 1, out)
+        self.assertIn("MISSING FFprobe", out.split("After installing:")[1])
+        self.assertIn("winget exit code 7", out)
+        self.assertNotIn("Done.", out)
 
 
 class PluginManifests(unittest.TestCase):

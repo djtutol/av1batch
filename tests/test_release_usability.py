@@ -859,8 +859,9 @@ class ArchiveSchedules(ArchiveOutcome):
         with mock.patch.object(av1batch, "move_to_backup", move), mock.patch.object(av1batch, "Archiver", archiver):
             self.convert()
 
-    def test_set_aside_after_a_conflict_is_recorded(self):
-        # the archive refuses and, meanwhile, a new file takes the backup's name: the original stays set aside
+    def set_aside(self):
+        """A run where the archive refuses and, meanwhile, a new file takes the backup's name: the original
+        stays set aside under a .av1arch- name. Returns that new file."""
         self.word = "CONFLICT"
         real = self.powershell
 
@@ -872,6 +873,43 @@ class ArchiveSchedules(ArchiveOutcome):
             return r
         self.powershell = conflict_and_replace
         self.convert()
+        self.powershell = real
+        return self.tmp / "Videos_orig" / "sub" / "clip.mkv"
+
+    def test_restored_name_then_archive_is_followed(self):
+        # PR #7 finding 4: once the name is free again, the next run gives the original its name back and
+        # archives it; the record follows both steps and ends at the archived copy
+        self.set_aside().unlink()
+        self.word = "OK"
+        self.convert()
+        rows = [r.split("	") for r in (self.root / ".av1batch" / av1batch.ORIGINALS).read_text(
+            encoding="utf-8").splitlines()]
+        self.assertEqual([r[1] for r in rows], ["backup", "backup", "backup", "archive"])
+        self.assertEqual(rows[2][2], str(self.tmp / "Videos_orig" / "sub" / "clip.mkv"))  # name given back
+        where, path = ledger(self.root)["sub/clip.mkv"][:2]
+        self.assertEqual(where, "archive")
+        self.assertEqual(av1batch.local_path(path).read_bytes(), SRC_BYTES)
+        self.assertEqual(status(self.root)["totals"]["archived_files"], 1)
+
+    def test_restored_name_without_archive_is_followed(self):
+        self.set_aside().unlink()
+        self.main(self.root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0")
+        where, path = ledger(self.root)["sub/clip.mkv"][:2]
+        self.assertEqual((where, path), ("backup", str(self.tmp / "Videos_orig" / "sub" / "clip.mkv")))
+        self.assertEqual(Path(path).read_bytes(), SRC_BYTES)
+        t = status(self.root)["totals"]
+        self.assertEqual((t["kept_files"], t["missing_files"]), (1, 0))
+        # the README's restore, as written, now finds the original
+        restore = RestoreDocsPowerShell.restore if os.name == "nt" else RestoreDocsShell.restore
+        if (os.name == "nt" and shutil.which("powershell.exe")) or (os.name != "nt" and shutil.which("awk")):
+            r = restore(self, "sub/clip.mkv")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((self.root / "sub" / "clip.mkv").read_bytes(), SRC_BYTES)
+            self.assertFalse(Path(path).exists())
+
+    def test_set_aside_after_a_conflict_is_recorded(self):
+        # the archive refuses and, meanwhile, a new file takes the backup's name: the original stays set aside
+        self.set_aside()
         where, path = ledger(self.root)["sub/clip.mkv"][:2]
         self.assertEqual(where, "backup")
         self.assertIn(av1batch.QUARANTINE[1], path)

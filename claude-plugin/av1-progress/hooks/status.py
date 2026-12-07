@@ -235,7 +235,7 @@ def duration(rel):
     if not FFPROBE:
         return None
     r = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
-                        os.path.join(ROOT, rel)], capture_output=True, text=True, **NOWIN)
+                        os.path.join(ROOT, rel)], capture_output=True, text=True, encoding="utf-8", errors="replace", **NOWIN)
     try:
         return float(r.stdout.strip())
     except ValueError:

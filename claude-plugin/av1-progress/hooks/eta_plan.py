@@ -25,7 +25,7 @@ SKIP_CODECS = {"hevc", "av1"}
 def probe(path):
     r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
                         "stream=codec_name,width,height,avg_frame_rate:format=duration", "-of", "json", path],
-                       capture_output=True, text=True, timeout=60, **NOWIN)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **NOWIN)
     try:
         j = json.loads(r.stdout)
         s = j["streams"][0]
