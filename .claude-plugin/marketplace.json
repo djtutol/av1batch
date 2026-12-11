@@ -1,0 +1,17 @@
+{
+  "name": "av1batch",
+  "owner": { "name": "djtutol" },
+  "description": "av1batch: convert videos to AV1 with checks before any original is moved",
+  "plugins": [
+    {
+      "name": "av1batch",
+      "source": "./",
+      "description": "Skill that runs av1batch.py: one-file trial, dry run, folder conversion, progress, duplicates. The script ships with the plugin."
+    },
+    {
+      "name": "av1-progress",
+      "source": "./claude-plugin/av1-progress",
+      "description": "Optional live progress pane for an av1batch run (Claude Code only)."
+    }
+  ]
+}

@@ -3,9 +3,15 @@
 !/.gitignore
 !/av1batch.py
 !/README.md
+!/README.en.md
 !/skills/
 !/claude-plugin/
 !/tests/
+!/setup-windows.ps1
+# plugin manifests: Claude Code (.claude-plugin) and Codex CLI (.codex-plugin, .agents/plugins)
+!/.claude-plugin/
+!/.codex-plugin/
+!/.agents/
 # written by Claude Code when it loads the plugin
 /claude-plugin/*/.claude-plugin/types/
 __pycache__/

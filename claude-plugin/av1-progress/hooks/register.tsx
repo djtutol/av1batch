@@ -6,7 +6,7 @@ import type { Status } from '../types'
 const PANE = 'av1-progress'
 const TITLE = 'AV1 변환'
 // Bump the tag when Status changes shape: it declines what an older version stored.
-const status = atom({ plugin: 'av1-progress', key: 'status' } as const, null, { shape: 'status-5' })
+const status = atom({ plugin: 'av1-progress', key: 'status' } as const, null, { shape: 'status-8' })
 // Session-only toggle: file names stay hidden until asked for.
 const showName = atom({ plugin: 'av1-progress', key: 'showName' } as const, false)
 
@@ -29,6 +29,32 @@ const hm = (secs: number) => {
 // "144.7 → 69.1 GB (−75.6 GB, 48%)"
 const shrink = (src: number, out: number) =>
   `${src.toFixed(1)} → ${out.toFixed(1)} GB (−${(src - out).toFixed(1)} GB, ${src > 0 ? Math.round((out / src) * 100) : 0}%)`
+
+// where the originals are, as checked now: kept originals on the folder's drive still take its space
+const originalsLine = (t: Status['totals']) => {
+  const parts: string[] = []
+  if (t.kept_files > 0) {
+    // a drive that could not be identified is said so, never taken for another drive
+    const unknown = t.kept_files - t.kept_same_files - t.kept_other_files
+    const where =
+      t.kept_same_files === t.kept_files
+        ? ' (같은 드라이브)'
+        : t.kept_other_files === t.kept_files
+          ? ' (다른 드라이브)'
+          : ` (${[
+              t.kept_same_files ? `같은 드라이브 ${t.kept_same_files}개 ${t.kept_same_gb.toFixed(1)} GB` : '',
+              t.kept_other_files ? `다른 드라이브 ${t.kept_other_files}개` : '',
+              unknown ? `드라이브 확인 불가 ${unknown}개` : '',
+            ]
+              .filter(Boolean)
+              .join(', ')})`
+    parts.push(`원본 보관 ${t.kept_files}개 ${t.kept_gb.toFixed(1)} GB${where}`)
+  }
+  if (t.archived_files > 0) parts.push(`아카이브 ${t.archived_files}개 ${t.archived_gb.toFixed(1)} GB`)
+  if (t.unknown_files > 0) parts.push(`위치 확인 불가 ${t.unknown_files}개`)
+  if (t.missing_files > 0) parts.push(`기록된 위치에 없음 ${t.missing_files}개`)
+  return parts.length ? parts.join(' · ') : '보관 중인 원본 없음'
+}
 
 const WHERE: Record<string, string> = { Windows: '  (Windows 실행)', other: '  (다른 환경에서 실행 중)' }
 
@@ -107,16 +133,20 @@ export const register: Register = (on, options) => {
         {isNameShown && c && <Text dimColor>{fit(c.rel, cols)}</Text>}
         {t.done > 0 && (
           <Text>
-            완료 {t.done}개 · {shrink(t.src_gb, t.out_gb)}
+            완료 {t.done}개 · 영상 {shrink(t.src_gb, t.out_gb)}
           </Text>
         )}
         {t.done > 0 && (
           <Text>
-            확보 {t.saved_gb >= 0 ? '+' : '−'}
-            {Math.abs(t.saved_gb).toFixed(1)} GB · 여유 {Math.round(s.free_gb)} GB
+            {originalsLine(t)}
           </Text>
         )}
+        <Text>
+          여유 {Math.round(s.free_gb)} GB (지금)
+          {s.backup_free_gb != null ? ` · 백업 드라이브 ${Math.round(s.backup_free_gb)} GB` : ''}
+        </Text>
         {s.eta?.pending && <Text dimColor>전체 남은 시간 계산 중…</Text>}
+        {s.eta?.unknown && <Text dimColor>전체 남은 시간 알 수 없음 (이 인코더 설정의 속도 기록 없음) · {s.eta.files}개</Text>}
         {s.eta && s.eta.remaining_s !== undefined && (
           <Text>
             전체 남은 시간 <Text bold>{hm(s.eta.remaining_s)}</Text> ·{' '}
@@ -162,7 +192,8 @@ function emptyStatus(): Status {
     stop_pending: false,
     updated: '',
     current: null,
-    totals: { done: 0, vr_kept: 0, skip_ratio: 0, fail: 0, saved_gb: 0, src_gb: 0, out_gb: 0 },
+    totals: { done: 0, vr_kept: 0, skip_ratio: 0, fail: 0, video_saved_gb: 0, src_gb: 0, out_gb: 0, kept_files: 0, kept_gb: 0, kept_same_gb: 0, kept_same_files: 0, kept_other_files: 0,
+      archived_files: 0, archived_gb: 0, missing_files: 0, unknown_files: 0, unknown_gb: 0 },
     free_gb: 0,
     run_start: null,
     recent: [],
