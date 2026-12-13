@@ -393,9 +393,12 @@ class PluginManifests(unittest.TestCase):
                     "skills/av1batch/scripts/setup-windows.ps1", "av1batch.py"):
             r = subprocess.run(["git", "check-ignore", "-q", rel], cwd=REPO, env=env)
             self.assertEqual(r.returncode, 1, f"{rel} is ignored by .gitignore")
-        r = subprocess.run(["git", "check-ignore", "-q", "skills/av1batch/scripts/__pycache__/av1batch.cpython-38.pyc"],
-                           cwd=REPO, env=env)
-        self.assertEqual(r.returncode, 0, "the script's __pycache__ is not ignored by .gitignore")
+        # what a run can leave beside the script (cache, a root's state folder, a trial output): never tracked
+        for rel in ("skills/av1batch/scripts/__pycache__/av1batch.cpython-38.pyc", "skills/av1batch/scripts/.av1batch/run.out",
+                    "skills/av1batch/scripts/av1batch-trial/sample.av1.mkv",
+                    "skills/av1batch/scripts/av1batch-trial/sample.av1.mkv.log"):
+            r = subprocess.run(["git", "check-ignore", "--no-index", "-q", rel], cwd=REPO, env=env)
+            self.assertEqual(r.returncode, 0, f"{rel} is not ignored by .gitignore")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,10 @@
 !/README.md
 !/README.en.md
 !/skills/
+# in the skill's scripts/ folder only its two scripts: run outputs (.av1batch/, av1batch-trial/) stay local
+/skills/av1batch/scripts/*
+!/skills/av1batch/scripts/av1batch.py
+!/skills/av1batch/scripts/setup-windows.ps1
 !/claude-plugin/
 !/tests/
 # plugin manifests: Claude Code (.claude-plugin) and Codex CLI (.codex-plugin, .agents/plugins)
