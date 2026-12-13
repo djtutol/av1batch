@@ -5,7 +5,7 @@ for Claude Code and Codex CLI.
 ffmpeg/ffprobe are replaced by stubs; nothing is installed and no client configuration is touched.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import hashlib, io, json, os, re, shutil, subprocess, sys, unittest
+import hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -216,6 +216,22 @@ class RootLauncher(unittest.TestCase):
                            capture_output=True, timeout=60, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("av1batch.py: error: --try: not a file", r.stderr)
+
+    def test_alone_without_the_skill_folder_says_so_in_one_line(self):
+        """#11 review finding 2: the launcher copied alone ends with one line naming the missing script, not a
+        traceback, and a code that is not 0."""
+        tmp = Path(tempfile.mkdtemp(prefix="av1batch-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        lone = tmp / "lone launcher" / "av1batch.py"
+        lone.parent.mkdir()
+        shutil.copy(REPO / "av1batch.py", lone)
+        r = subprocess.run([sys.executable, str(lone), "--help"], cwd=lone.parent, capture_output=True, timeout=60,
+                           encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr.splitlines(), [
+            f"av1batch.py: the script this file runs is not there: {lone.parent / 'skills' / 'av1batch' / 'scripts' / 'av1batch.py'} "
+            "(get the whole repository, or run skills/av1batch/scripts/av1batch.py from it)"])
 
     def test_importing_it_runs_nothing(self):
         r = subprocess.run([sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1]); print('imported')",

@@ -9,6 +9,9 @@ import os, runpy, sys
 
 if __name__ == "__main__":
     script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "skills", "av1batch", "scripts", "av1batch.py")
+    if not os.path.isfile(script):  # this file copied without the repository's skills folder
+        sys.exit(f"av1batch.py: the script this file runs is not there: {script} "
+                 "(get the whole repository, or run skills/av1batch/scripts/av1batch.py from it)")
     sys.argv[0] = script
     sys.path[0] = os.path.dirname(script)
     runpy.run_path(script, run_name="__main__")
