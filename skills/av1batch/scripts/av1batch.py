@@ -114,16 +114,22 @@ def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
 
 def state_unended(path):
     """True when state.tsv ends in a row cut short (no LF or CR last): a new row then starts on a new line (#47), as
-    in originals.tsv. False when it cannot be read: the row is written as before."""
+    in originals.tsv. Also True when its end cannot be read (another program holds it without read sharing or locks
+    its last byte, or even its size cannot be read): the row may follow a name cut short, and an empty line after a
+    whole row is skipped by every reader. False when there is no file or it is empty: the row is written as before."""
+    try:
+        if not path.stat().st_size:
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
     try:
         with path.open("rb") as f:
-            f.seek(0, os.SEEK_END)
-            if not f.tell():
-                return False
             f.seek(-1, os.SEEK_END)
             return f.read(1) not in (b"\n", b"\r")
     except OSError:
-        return False
+        return True
 
 
 # VR in a file or folder name, either

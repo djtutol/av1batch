@@ -1460,6 +1460,146 @@ class BackupUnderRoot(Tmp):
                 nl = os.linesep.encode()
                 self.assertEqual(new.read_bytes(), (start or b"") + nl * cut + old.read_bytes()[len(start or b""):])
 
+    def test_append_state_starts_a_new_line_when_the_end_cannot_be_read(self):
+        # review 2 of PR #50: when the last byte of state.tsv cannot be read (or not even its size), the new row starts on
+        # a new line, as it does after a row cut short; with no file or an empty one it is written as before. A stand-in
+        # for the Windows locks below, on every OS
+        target = {}
+        open_, stat_ = Path.open, Path.stat
+
+        def no_read(self, mode="r", *a, **k):
+            if mode == "rb" and self == target.get("path"):
+                raise PermissionError(13, "locked")
+            return open_(self, mode, *a, **k)
+
+        def no_stat(self, *a, **k):
+            if self == target.get("path"):
+                raise PermissionError(13, "locked")
+            return stat_(self, *a, **k)
+        nl = os.linesep.encode()
+        row = b"b.mp4\tdone\t5\t1\t0.200\t1\t" + nl
+        cases = {"end not readable, cut name": ("rb", "z ".encode(), "z ".encode() + nl + row),
+                 "end not readable, whole row": ("rb", b"z.mp4\tdone" + nl, b"z.mp4\tdone" + nl + nl + row),
+                 "size not readable": ("stat", "z\u0085".encode(), "z\u0085".encode() + nl + row),
+                 "end not readable, empty file": ("rb", b"", row), "no file": (None, None, row)}
+        for case, (what, start, want) in cases.items():
+            with self.subTest(case=case):
+                p = self.tmp / ("unread_" + re.sub(r"\W+", "_", case) + ".tsv")
+                if start is not None:
+                    p.write_bytes(start)
+                target["path"] = p
+                patch = {"rb": lambda: mock.patch.object(Path, "open", no_read), None: contextlib.nullcontext,
+                         "stat": lambda: mock.patch.object(Path, "stat", no_stat)}[what]
+                with patch():
+                    av1batch.append_state(p, "b.mp4", "done", 5, 1, 1.0)
+                del target["path"]
+                self.assertEqual(p.read_bytes(), want)
+                self.assertEqual(av1batch.load_state(p).get("b.mp4"), "done")
+
+    @unittest.skipUnless(os.name == "nt", "Windows file locks")
+    def test_row_after_a_name_cut_short_stands_alone_while_state_tsv_is_locked(self):
+        # review 2 of PR #50, finding 1: state.tsv ends in a name cut short (z<U+2028>, z<U+0085>). While b.mp4 is
+        # converted, after the run has read state.tsv, another handle holds it without read sharing, or locks its last
+        # byte: the end cannot be read, the append still works. b.mp4's row stands alone, so once b.mp4 is restored as
+        # README says, --delete-original leaves it out and the original stays
+        for lock in ("no read sharing", "last byte locked"):
+            for end in ("z ", "z\u0085"):
+                with self.subTest(lock=lock, end=f"U+{ord(end[1]):04X}"):
+                    root = self.tmp / f"locked_{lock.split()[0]}_{ord(end[1]):04X}" / "Videos"
+                    state = self.locked_state(root, end)
+                    code, out, seen = self.convert_locked(root, lock, state)
+                    self.assertEqual(code, None, out)
+                    self.assertTrue(seen["blocked"])  # the lock kept a reader out of the end
+                    data = state.read_bytes()
+                    self.assertTrue(data.startswith(end.encode("utf-8") + os.linesep.encode() + b"b.mp4\tdone\t"), data)
+                    self.assertEqual(av1batch.load_state(state).get("b.mp4"), "done")
+                    self.restore(root, "b.mp4")
+                    code, out = self.convert(root, "--delete-original")
+                    self.assertEqual(code, None, out)
+                    self.assertIn("0 converted", out)
+                    self.assertEqual((root / "b.mp4").read_bytes(), SRC_BYTES)
+
+    @unittest.skipUnless(os.name == "nt", "Windows file locks")
+    def test_locked_state_tsv_after_a_whole_row_reads_as_unlocked(self):
+        # review 2 of PR #50: state.tsv ends in a whole CRLF row and is locked as above while b.mp4 is converted. The row
+        # follows one empty line, and load_state, source_error_rows and the lines find_dups reads are those of the same
+        # run without a lock
+        whole = "z.mp4\tdone\t9\t1\t0.111\t1\tout_md5=0123456789abcdef0123456789abcdef source_errors=2 original=source " \
+                "output=z.av1.mkv\r\n"
+        got = {}
+        for lock in (None, "no read sharing", "last byte locked"):
+            with self.subTest(lock=lock):
+                root = self.tmp / f"whole_{lock.split()[0] if lock else 'none'}" / "Videos"
+                state = self.locked_state(root, whole)
+                if lock:
+                    code, out, seen = self.convert_locked(root, lock, state)
+                    self.assertTrue(seen["blocked"])
+                else:
+                    code, out = self.convert(root, "--backup-dir", root / "BK")
+                self.assertEqual(code, None, out)
+                data = state.read_bytes()
+                self.assertTrue(data.startswith(whole.encode() + b"\r\n" * bool(lock) + b"b.mp4\tdone\t"), data)
+                got[lock] = (av1batch.load_state(state), av1batch.source_error_rows(state),
+                             [l.split("\t")[:4] for l in av1batch.state_lines(state) if l])
+        self.assertEqual(got["no read sharing"], got[None])
+        self.assertEqual(got["last byte locked"], got[None])
+        self.assertEqual(got[None][0], {"z.mp4": "done", "b.mp4": "done"})
+        self.assertEqual(list(got[None][1]), ["z.mp4"])
+
+    def locked_state(self, root, end):
+        (root / ".av1batch").mkdir(parents=True)
+        state = root / ".av1batch" / "state.tsv"
+        state.write_bytes(end.encode("utf-8"))
+        self.write(root / "b.mp4", SRC_BYTES)
+        return state
+
+    def convert_locked(self, root, lock, state):
+        """Convert root (--backup-dir root\\BK) with state.tsv locked from the first append_state on, as another program
+        would hold it after the run's first reads; the lock is taken off when the run ends, also when it fails."""
+        import ctypes, msvcrt
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                    wintypes.DWORD, wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        held, seen, real = [], {"blocked": False}, av1batch.append_state
+
+        def take():
+            if lock == "no read sharing":  # GENERIC_READ, FILE_SHARE_WRITE, OPEN_EXISTING
+                h = k32.CreateFileW(str(state), 0x80000000, 0x2, None, 3, 0x80, None)
+                self.assertNotEqual(h, wintypes.HANDLE(-1).value, ctypes.get_last_error())
+                held.append(lambda: k32.CloseHandle(h))
+            else:
+                fd = os.open(str(state), os.O_RDONLY | os.O_BINARY)
+                at = os.fstat(fd).st_size - 1
+                os.lseek(fd, at, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+                def free():
+                    os.lseek(fd, at, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    os.close(fd)
+                held.append(free)
+            try:
+                with state.open("rb") as f:
+                    f.seek(-1, os.SEEK_END)
+                    f.read(1)
+            except OSError:
+                seen["blocked"] = True
+
+        def locked_append(path, *a, **k):
+            if path == state and not held:
+                take()
+            return real(path, *a, **k)
+        try:
+            with mock.patch.object(av1batch, "append_state", locked_append):
+                code, out = self.convert(root, "--backup-dir", root / "BK")
+        finally:
+            for free in held:
+                free()
+        return code, out, seen
+
     @unittest.skipUnless(os.name == "nt", "a drive root: Windows")
     def test_drive_root_as_archive_folder_leaves_input_in(self):
         # review 1 of PR #50, finding 2: --archive-dir C:\ (C:/, C:, c:\, \\?\C:\), the drive of the temp folder, from a
