@@ -32,8 +32,11 @@ FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe
 # exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
 # 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; 130 interrupted (Ctrl+C)
 FAILED_EXIT = 3
-DETACHED_ENV = "AV1BATCH_DETACHED"  # set in the background copy of a run that --detach starts
-DETACH_CHECK_SECS = 5  # --detach watches the background run this long, to report a run that could not start
+# set in the background copy of a run that --detach starts: the file it creates once it holds the root's lock
+DETACHED_ENV = "AV1BATCH_DETACHED"
+# --detach waits this long for that file (the encoder test before the lock takes up to a minute per encoder)
+DETACH_START_SECS = 300
+DETACH_POLL_SECS = 0.2
 
 
 def probe(path):
@@ -1294,20 +1297,29 @@ class Space:
         return lines
 
 
+def lock_path(root):
+    """The lock file of real runs on root (on the local temp disk: flock on /mnt/<drive> is not reliable)."""
+    return os.path.join(tempfile.gettempdir(), f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock")
+
+
 def detach(root):
     """--detach: start this same command again in the background, apart from this terminal and session, with its
-    output appended to <root>/.av1batch/run.out, and say where that and the log are and its PID. The arguments go
-    to it as a list, never through a shell, so a path with spaces stays one argument. Returns the exit code: 0
-    when the run is going; the run's own code when it ended within DETACH_CHECK_SECS (another run, no encoder)."""
+    output appended to <root>/.av1batch/run.out, and wait until it says it holds the root's lock and has opened
+    its log (a ready file named in DETACHED_ENV), or ends. The arguments go to it as a list, never through a
+    shell, so a path with spaces stays one argument. Returns the exit code: 0 when the run holds the lock and is
+    converting (not that the conversion will succeed); the run's own code when it ended first (another run, no
+    encoder) or finished already; 1 when it did not confirm its start within DETACH_START_SECS."""
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     work = root / ".av1batch"
     work.mkdir(parents=True, exist_ok=True)
     out_path, log = work / "run.out", work / "av1batch.log"
+    token = secrets.token_hex(6)  # this run's header in run.out, and its ready file: never an earlier run's
+    ready = work / f"detach-{token}.ready"
     cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
     # the run's output file is UTF-8 whatever the console code page, so file names in any language stay readable
-    env = dict(os.environ, **{DETACHED_ENV: "1", "PYTHONIOENCODING": "utf-8"})
+    env = dict(os.environ, **{DETACHED_ENV: str(ready), "PYTHONIOENCODING": "utf-8"})
     if os.name == "nt":
         # its own hidden console: closing this terminal does not end it, Ctrl+C here does not reach it, and
         # the ffmpeg it starts opens no window. Leaving this terminal's job, where the job allows it, keeps a
@@ -1318,9 +1330,9 @@ def detach(root):
         tries = [{"start_new_session": True}]  # setsid: no terminal, so closing it (SIGHUP) does not end the run
     shown = subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
     with open(out_path, "ab") as out:
-        out.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} --detach: {shown}\n".encode())
+        header = f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} --detach {token}: "
+        out.write(f"\n{header}{shown}\n".encode())
         out.flush()
-        start = out.tell()
         for i, kw in enumerate(tries):
             try:
                 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env,
@@ -1335,24 +1347,49 @@ def detach(root):
         subprocess.Popen(["caffeinate", "-i", "-w", str(p.pid)], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         awake = ", caffeinate keeps the Mac awake until it ends"
-    deadline = time.monotonic() + DETACH_CHECK_SECS
-    while p.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.2)
-    rc = p.poll()
-    if rc is None:
-        say(f"Started in the background: PID {p.pid}{awake}. It keeps going when this terminal or session closes.")
-        say(f"    log:    {log}")
+    deadline = time.monotonic() + DETACH_START_SECS
+    while True:
+        started = ready.exists()
+        rc = p.poll()
+        if started or rc is not None or time.monotonic() > deadline:
+            break
+        time.sleep(DETACH_POLL_SECS)
+    started = started or ready.exists()  # it may have started and finished between the two checks
+    if started:
+        try:
+            pid = int(ready.read_text(encoding="utf-8").split()[0])  # the run itself (behind a venv launcher too)
+        except (OSError, ValueError, IndexError):
+            pid = p.pid
+        ready.unlink(missing_ok=True)
+        if rc is None:
+            say(f"Started in the background: PID {pid}{awake}. It holds the lock on this folder and is converting; "
+                "it keeps going when this terminal or session closes.")
+        else:
+            say(f"The background run (PID {pid}) started and has already finished, exit code {rc}.")
+        say(f"    log:    {log} (this run starts at '=== run start (pid {pid})'; its last line 'Result: ...' "
+            "gives the outcome and exit code)")
         say(f"    output: {out_path}")
-        say(f"    stop after the current file: create {work / 'STOP'}")
-        return 0
-    with open(out_path, "rb") as f:
-        f.seek(start)
-        lines = f.read().decode("utf-8", errors="replace").replace("\r", "\n").splitlines()
-    say(f"The background run already ended, exit code {rc}. Its output ({out_path}):")
-    # (a run already going on this root appends to the same file: its ffmpeg progress lines are left out)
-    for line in [l for l in lines if l.strip() and not l.strip().startswith("frame=")][-15:]:
+        if rc is None:
+            say(f"    stop after the current file: create {work / 'STOP'}")
+        return 0 if rc is None else rc
+    if rc is None:
+        say(f"Could not confirm that the background run started: PID {p.pid} has not taken the lock on this folder "
+            f"within {DETACH_START_SECS} s. It may still be starting or stuck; check {out_path} and {log} "
+            f"before starting it again, and end PID {p.pid} if it does not get going.")
+        return 1
+    say(f"The background run ended before it started converting, exit code {rc}. Its output ({out_path}):")
+    for line in detach_output(out_path, header)[-15:]:
         say("    " + line)
     return rc
+
+
+def detach_output(out_path, header):
+    """The lines run.out holds after this --detach's header (found by its token, never an earlier run's), without
+    ffmpeg progress lines: a run already going on this root appends to the same file."""
+    text = out_path.read_bytes().decode("utf-8", errors="replace").replace("\r", "\n")
+    at = text.rfind(header)
+    lines = text[at:].splitlines()[1:] if at >= 0 else []
+    return [l for l in lines if l.strip() and not l.strip().startswith("frame=")]
 
 
 class Archiver:
@@ -1446,7 +1483,8 @@ def main():
         sys.exit(trial(args, src, out_dir, dry=args.dry_run))
     if args.root is None:
         ap.error("the following arguments are required: root (or --try FILE)")
-    if args.detach and not os.environ.get(DETACHED_ENV):
+    detached = os.environ.pop(DETACHED_ENV, "")  # the ready file of a run --detach started (not for ffmpeg)
+    if args.detach and not detached:
         if not args.root.is_dir():
             ap.error(f"--detach: not a folder: {args.root}")
         sys.exit(detach(args.root.resolve()))
@@ -1474,9 +1512,7 @@ def main():
     global RUN_LOG
     if not report_only:
         # one real run per root: a second one would delete the first one's temp output as a leftover
-        # (the lock lives on the WSL disk, since flock on /mnt/<drive> is not reliable)
-        name = f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock"
-        lock = open(os.path.join(tempfile.gettempdir(), name), "w")
+        lock = open(lock_path(root), "w")
         try:
             if fcntl:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1490,6 +1526,9 @@ def main():
             + f" max_ratio={args.max_ratio} skip_codec={','.join(sorted(skip_codecs)) or '-'}")
         say(f"    encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
         say(f"    backup_dir={backup}")
+        if detached:  # tell --detach this run holds the lock and has its log: written whole, then renamed
+            Path(detached + ".tmp").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            os.replace(detached + ".tmp", detached)
 
     originals = Originals(work)  # only read here; written when an original moves
     if not report_only:  # a dry run must not touch the temp output of a run in progress

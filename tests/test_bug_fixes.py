@@ -126,37 +126,58 @@ class Interrupt(Run):
         self.assertEqual(src.read_bytes(), SRC_BYTES)
 
 
-class FakeChild:
-    """subprocess.Popen stand-in for the background run: keeps the command, runs nothing."""
+def hold(lock):
+    """Take a run's lock on this open lock file, as a run in progress holds it."""
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def __init__(self, rc=None, output=b""):
-        self.rc, self.output, self.calls = rc, output, []
+
+class FakeChild:
+    """subprocess.Popen stand-in for the background run: keeps the command and runs nothing. polls gives what each
+    poll() returns (the last one repeats; None: still running); at poll number ready_at it creates the ready file
+    that a real run creates once it holds the root's lock."""
+
+    def __init__(self, polls=(None,), output=b"", ready_at=None, ready_pid=5555):
+        self.polls, self.output, self.ready_at, self.ready_pid, self.calls, self.n = list(polls), output, ready_at, \
+            ready_pid, [], 0
 
     def __call__(self, cmd, **kw):
         self.calls.append((cmd, kw))
-        if kw.get("stdout") not in (None, subprocess.DEVNULL):
-            kw["stdout"].write(self.output)
-        self.pid = 4321
+        out = kw.get("stdout")
+        if isinstance(out, int):
+            os.write(out, self.output)
+        elif out not in (None, subprocess.DEVNULL):
+            out.write(self.output)
+        self.pid, self.ready = 4321, Path(kw["env"][av1batch.DETACHED_ENV])
         return self
 
     def poll(self):
-        return self.rc
+        if self.n == self.ready_at:
+            self.ready.write_text(f"{self.ready_pid}\n", encoding="utf-8")
+        rc = self.polls[min(self.n, len(self.polls) - 1)]
+        self.n += 1
+        return rc
 
 
 class Detach(Run):
-    """#10: --detach starts the run again in the background itself, with the folder as one argument."""
+    """#10: --detach starts the run again in the background itself, with the folder as one argument.
+    #20 review finding 1: it reports success only once the run holds the lock, never on a timer."""
 
     def setUp(self):
         super().setUp()
         self.root = self.tmp / "My Videos"
         self.root.mkdir()
 
-    def detach(self, *argv, child=None):
-        child = child or FakeChild()
+    def detach(self, *argv, child=None, start_secs=60):
+        child = child or FakeChild(ready_at=0)
         out = io.StringIO()
         with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]), \
                 mock.patch.object(av1batch.subprocess, "Popen", child), \
-                mock.patch.object(av1batch, "DETACH_CHECK_SECS", 0), \
+                mock.patch.multiple(av1batch, DETACH_START_SECS=start_secs, DETACH_POLL_SECS=0), \
                 mock.patch.dict(os.environ), redirect_stdout(out):
             os.environ.pop(av1batch.DETACHED_ENV, None)
             try:
@@ -173,24 +194,66 @@ class Detach(Run):
         self.assertEqual(cmd[1], str(REPO / "av1batch.py"))
         self.assertEqual(cmd[2:], [str(self.root), "--delete-original", "--detach"])  # never split, never quoted
         self.assertNotIn("shell", kw)
-        self.assertEqual(kw["env"][av1batch.DETACHED_ENV], "1")
+        ready = Path(kw["env"][av1batch.DETACHED_ENV])
+        self.assertEqual(ready.parent, self.root / ".av1batch")
+        self.assertFalse(ready.exists())  # read and removed
         self.assertIs(kw["stdin"], subprocess.DEVNULL)
-        self.assertEqual(Path(kw["stdout"].name), self.root / ".av1batch" / "run.out")
         if os.name == "nt":
             for flag in (subprocess.CREATE_NEW_PROCESS_GROUP, subprocess.CREATE_NO_WINDOW):
                 self.assertTrue(kw["creationflags"] & flag)
         else:
             self.assertTrue(kw["start_new_session"])
-        self.assertIn("Started in the background: PID 4321", self.out)
+        self.assertIn("Started in the background: PID 5555", self.out)  # the run's own PID, from the ready file
         self.assertIn(str(self.root / ".av1batch" / "av1batch.log"), self.out)
         self.assertIn(str(self.root / ".av1batch" / "run.out"), self.out)
 
     def test_run_that_ends_at_once_reports_its_code_and_output(self):
         code, _ = self.detach(self.root, "--detach",
-                              child=FakeChild(1, f"Another av1batch run is already working on {self.root}.\n".encode()))
+                              child=FakeChild([1], f"Another av1batch run is already working on {self.root}.\n".encode()))
         self.assertEqual(code, 1)
-        self.assertIn("already ended, exit code 1", self.out)
+        self.assertIn("ended before it started converting, exit code 1", self.out)
         self.assertIn("Another av1batch run is already working", self.out)
+
+    def test_run_that_fails_after_a_while_is_not_reported_as_started(self):
+        # the review's case: the run lives on past any fixed wait (an encoder test), then finds the lock taken
+        child = FakeChild([None] * 40 + [1], "Another av1batch run is already working on it.\n".encode())
+        code, _ = self.detach(self.root, "--detach", child=child)
+        self.assertEqual(code, 1)
+        self.assertNotIn("Started", self.out)
+        self.assertIn("Another av1batch run is already working", self.out)
+
+    def test_output_of_an_earlier_run_is_not_shown_as_this_one(self):
+        out = self.root / ".av1batch" / "run.out"
+        out.parent.mkdir()
+        out.write_bytes(b"\n=== 2026-01-01 00:00:00 --detach 0123456789ab: python av1batch.py x --detach\n"
+                        b"Another av1batch run is already working on x.\n")
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([1], b"No usable AV1 encoder.\n"))
+        self.assertEqual(code, 1)
+        self.assertIn("No usable AV1 encoder", self.out)
+        self.assertNotIn("Another av1batch run", self.out)
+
+    def test_no_confirmation_within_the_limit_is_not_success(self):
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([None]), start_secs=0)
+        self.assertEqual(code, 1)
+        self.assertIn("Could not confirm that the background run started", self.out)
+
+    def test_run_that_started_and_finished_returns_its_own_code(self):
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([3], ready_at=0))
+        self.assertEqual(code, 3)
+        self.assertIn("started and has already finished, exit code 3", self.out)
+
+    def test_background_run_creates_the_ready_file_only_once_it_holds_the_lock(self):
+        ready = self.root / ".av1batch" / "detach-test.ready"
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: str(ready)}):
+            self.assertIsNone(self.main(self.root, *CONV, "--detach"))
+        self.assertEqual(ready.read_text(encoding="utf-8").split(), [str(os.getpid())])
+        ready.unlink()
+        lock = open(av1batch.lock_path(self.root.resolve()), "w")  # another run holds the root
+        self.addCleanup(lock.close)
+        hold(lock)
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: str(ready)}):
+            self.assertIn("Another av1batch run", str(self.main(self.root, *CONV, "--detach")))
+        self.assertFalse(ready.exists())
 
     def test_detach_is_only_for_a_folder_conversion(self):
         for extra in (("--dry-run",), ("--find-dups",)):
@@ -201,6 +264,27 @@ class Detach(Run):
             code, child = self.detach(self.tmp / "no such folder", "--detach")
         self.assertEqual((code, child.calls), (2, []))
         self.assertFalse((self.tmp / "no such folder").exists())
+
+    @unittest.skipUnless(FFMPEG, "needs ffmpeg (PATH or AV1BATCH_FFDIR)")
+    def test_real_lock_conflict_after_a_slow_start_is_reported(self):
+        """The review's reproduction: the root's lock is held, and the background run is slowed past the old 5 s
+        wait before it gets to the lock (a sitecustomize that sleeps only in it). --detach must return 1."""
+        site = self.tmp / "slow start"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            f"import os, time\nif os.environ.get({av1batch.DETACHED_ENV!r}):\n    time.sleep(7)\n", encoding="utf-8")
+        lock = open(av1batch.lock_path(self.root.resolve()), "w")
+        self.addCleanup(lock.close)
+        hold(lock)
+        env = {k: v for k, v in os.environ.items() if k != av1batch.DETACHED_ENV}
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(site), env.get("PYTHONPATH")]))
+        t0 = time.monotonic()
+        r = subprocess.run([sys.executable, str(REPO / "av1batch.py"), str(self.root), "--detach"],
+                           capture_output=True, timeout=300, encoding="utf-8", errors="replace", env=env)
+        self.assertGreater(time.monotonic() - t0, 7)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Started", r.stdout)
+        self.assertIn("Another av1batch run is already working", r.stdout)
 
     @unittest.skipUnless(FFMPEG, "needs ffmpeg (PATH or AV1BATCH_FFDIR)")
     def test_real_background_run_gets_the_folder_with_spaces(self):

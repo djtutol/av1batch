@@ -85,7 +85,7 @@ Once the one-file trial looks good. `D:\Videos` stands for your folder. Nothing 
    ```powershell
    python av1batch.py D:\Videos --detach
    ```
-   `--detach` starts the conversion as a background process apart from the terminal, prints its PID and where the log (`<folder>\.av1batch\av1batch.log`) and its output file (`<folder>\.av1batch\run.out`) are, and returns at once. It keeps going when the terminal closes, and a path with spaces needs only one pair of quotes, as in `'D:\My Videos'`. If the run ends at once (another run on the folder, no encoder), it shows that output and exit code instead.
+   `--detach` starts the conversion as a background process apart from the terminal and waits until that run holds the folder's lock and has opened its log (the encoder test before that can take a minute or two). Then it prints the PID and where the log (`<folder>\.av1batch\av1batch.log`) and the output file (`<folder>\.av1batch\run.out`) are, and returns 0. That 0 means the conversion is under way, not that it succeeded: the outcome is the last `Result:` line below `=== run start (pid <PID>)` with that PID in the log. The run keeps going when the terminal closes, and a path with spaces needs only one pair of quotes, as in `'D:\My Videos'`. If the run ends before it converts (another run on the folder, no encoder), it shows that output and exit code instead; if it cannot confirm the start within 5 minutes, it says `Could not confirm that the background run started` and returns 1.
    To free the space, decide yourself once you have checked the outputs: adding `--delete-original` deletes each verified original (VR originals are still kept). This cannot be undone.
 
 - Stop after the current file: `New-Item D:\Videos\.av1batch\STOP`. Resume: run the same command again.
@@ -171,6 +171,8 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 | 2 | wrong options or arguments |
 | 3 | ran to the end, but at least one file failed in this run (`fail` in `state.tsv`). `--try` gives 3 when it could not convert the file |
 | 130 | interrupted with Ctrl+C |
+
+`--detach` returns 0 once the background run holds the lock and is converting; a run that ends before that gives its own exit code, and a start not confirmed within 5 minutes gives 1. The conversion's outcome is the log's `Result:` line.
 
 ## VR originals
 
