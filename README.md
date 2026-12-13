@@ -34,8 +34,8 @@ Claude Code 또는 Codex CLI 에 플러그인을 설치하고, 파일 하나를 
 
 ```powershell
 cd $HOME\av1batch
-powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1            # 확인만 함. 아무것도 바꾸지 않음
-powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1 -Install   # 없는 것만 winget 으로 설치. 설치 뒤 새 창 열기
+powershell -ExecutionPolicy Bypass -File .\skills\av1batch\scripts\setup-windows.ps1            # 확인만 함. 아무것도 바꾸지 않음
+powershell -ExecutionPolicy Bypass -File .\skills\av1batch\scripts\setup-windows.ps1 -Install   # 없는 것만 winget 으로 설치. 설치 뒤 새 창 열기
 $env:PYTHONUTF8 = 1
 python av1batch.py --try 'D:\Videos\여름 휴가.mp4'   # 이 파일 하나만. 원본·다른 파일은 그대로
 python av1batch.py D:\Videos --dry-run              # 폴더에서 무엇을 변환할지 보기만
@@ -45,6 +45,7 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
 - 점검 스크립트는 Python 3.8 이상, ffmpeg(AV1 인코더 포함)·ffprobe 가 실제로 실행되는지 봅니다. `-Install` 을 붙였을 때만, 빠진 것(Python 3.12, Gyan.FFmpeg)만 설치합니다. 다시 실행해도 이미 있는 것은 건드리지 않습니다. `python` 대신 `py -3` 로 실행하라고 나오면 그대로 따르세요.
 - `--try` 는 정확히 그 파일 하나만 읽습니다. 폴더의 `--limit 1` 은 대기열의 첫 파일(가장 큰 파일)을 골라 제자리에서 변환하고 원본을 `_orig` 로 옮기므로, 고른 파일을 시험하는 용도가 아닙니다. 폴더 변환은 `av1batch-trial` 폴더 안을 건너뜁니다.
 - Linux·WSL·macOS 는 `python3` 와 `/mnt/d/Videos` 같은 경로로 같게 씁니다. 설치는 [환경별 설정](#환경별-설정)을 보세요.
+- 스크립트 본체는 `skills/av1batch/scripts/av1batch.py` 입니다. 저장소 폴더의 `av1batch.py` 는 그 스크립트를 같은 인자로 실행만 하므로, 이 README 의 `python av1batch.py ...` 명령은 저장소 폴더에서 그대로 씁니다.
 
 ## 자세히
 
@@ -325,7 +326,7 @@ python3 av1batch.py /mnt/d/Videos --delete-original
 | 확인 | `claude plugin list` | `codex plugin list` |
 | 제거 | `claude plugin uninstall av1batch@av1batch` | `codex plugin remove av1batch@av1batch` |
 
-- 마켓플레이스 정의는 `.claude-plugin/marketplace.json`(Claude Code), `.agents/plugins/marketplace.json`(Codex CLI), 플러그인 정의는 `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` 입니다. 플러그인은 저장소 전체라서, 설치할 때 복사되는 캐시에도 `av1batch.py` 와 `setup-windows.ps1` 이 함께 들어갑니다.
+- 마켓플레이스 정의는 `.claude-plugin/marketplace.json`(Claude Code), `.agents/plugins/marketplace.json`(Codex CLI), 플러그인 정의는 `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` 입니다. 스크립트(`av1batch.py`, `setup-windows.ps1`)는 skill 폴더 안 `skills/av1batch/scripts/` 에 있어, 설치할 때 복사되는 플러그인 캐시에도 함께 들어갑니다.
 - 받아 둔 저장소 폴더를 등록하는 방법으로 확인했습니다. 저장소를 `git pull` 로 갱신한 뒤에는 플러그인을 제거하고 다시 설치하면 새 내용이 캐시에 복사됩니다.
 - 플러그인은 아무것도 자동으로 설치하지 않습니다. 빠진 프로그램은 AI 가 `setup-windows.ps1` 로 확인한 뒤, 사용자가 동의할 때만 `-Install` 로 설치합니다.
 
@@ -354,9 +355,9 @@ New-Item -ItemType Junction -Path "$HOME\.claude\skills\av1batch" -Target "$PWD\
 New-Item -ItemType Junction -Path "$HOME\.agents\skills\av1batch" -Target "$PWD\skills\av1batch"   # Codex CLI
 ```
 
-링크 대신 폴더를 복사해도 됩니다. 이 경우 AI 가 스크립트를 찾을 수 있도록 `AV1BATCH_SCRIPT` 환경 변수에 `av1batch.py` 의 전체 경로를 넣어 두세요.
+링크 대신 `skills/av1batch` 폴더를 복사해도 됩니다. 스크립트가 그 폴더의 `scripts/` 에 함께 들어 있어 환경 변수 없이 동작합니다. 복사본은 `git pull` 로 갱신되지 않으니, 새 버전을 받으면 다시 복사하세요.
 
-예: `export AV1BATCH_SCRIPT=~/av1batch/av1batch.py`, Windows 는 `setx AV1BATCH_SCRIPT "%USERPROFILE%\av1batch\av1batch.py"`
+전에 `AV1BATCH_SCRIPT` 를 넣어 두었다면 그대로 두어도 됩니다. AI 는 이 변수가 있으면 그 경로의 스크립트를 씁니다. 저장소 폴더의 `av1batch.py` 를 가리키고 있었다면 그 파일이 새 위치의 스크립트를 실행합니다. 복사한 skill 폴더 안의 스크립트를 쓰게 하려면 이 변수를 지우세요.
 
 ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방법으로 영구 설정합니다(`~/.bashrc` 또는 `setx`).
 
@@ -559,7 +560,7 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 | 환경 변수 | 설명 |
 |---|---|
 | `AV1BATCH_FFDIR` | ffmpeg·ffprobe 가 있는 폴더. 없으면 PATH 에서 찾음 |
-| `AV1BATCH_SCRIPT` | skill 을 링크가 아닌 복사로 설치했을 때 `av1batch.py` 의 전체 경로 |
+| `AV1BATCH_SCRIPT` | 선택. skill 이 쓸 `av1batch.py` 를 따로 정할 때 그 전체 경로. 없으면 `SKILL.md` 옆의 `scripts/av1batch.py` 를 씀 |
 | `PYTHONUTF8=1` | Windows 에서 파일명 출력이 깨질 때 |
 
 NVENC 공통 설정:
