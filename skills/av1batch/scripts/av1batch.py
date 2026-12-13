@@ -146,28 +146,48 @@ class Originals:
         self.path = work / ORIGINALS
         self.lock = threading.RLock()
         self.held = {}  # normalised backup path -> (rel, size, mtime_ns) of originals recorded there
+        self.kept = set()  # normalised path of every 'backup' row, any row, whatever its size and mtime (#44)
         last = {}
-        try:
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                f = line.split("\t")
-                if len(f) >= 4:
-                    last[f[0]] = f
-        except OSError:
-            pass
+        try:  # rows end at LF (CRLF) only: a file name may hold other line breaks, such as U+2028 (#44)
+            with self.path.open(encoding="utf-8", newline="") as f:
+                text = f.read()
+        except FileNotFoundError:  # no record yet. Any other error stops the run (main), never an empty record
+            text = ""
+        self.unended = bool(text) and not text.endswith("\n")  # a row cut short: the next row starts on a new line
+        for line in text.split("\n"):
+            f = (line[:-1] if line.endswith("\r") else line).split("\t")
+            if len(f) >= 3 and f[1] == "backup" and f[2]:
+                self.kept.add(self.norm(f[2]))
+                for tag in QUARANTINE:  # a set-aside name: the name it gets back is kept out too
+                    head, sep, token = f[2].rpartition(tag)
+                    if sep and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and not head.endswith(("\\", "/")):
+                        self.kept.add(self.norm(head))
+            if len(f) >= 4:
+                last[f[0]] = f
         for rel, f in last.items():
             if f[1] == "backup" and len(f) >= 5 and f[3].isdigit() and f[4].isdigit():
                 self.held[self.norm(f[2])] = (rel, int(f[3]), int(f[4]))
 
     @staticmethod
     def norm(path):
-        return os.path.normcase(os.path.abspath(str(path)))
+        """path as compared, never as opened. Windows: \\\\?\\C:\\x, \\\\.\\C:\\x and \\\\?\\UNC\\srv\\x are compared
+        as C:\\x and \\\\srv\\x (#44). The rest is read as a plain path (os.path.abspath): a trailing dot or space of
+        the last name is dropped, and of a folder name inside the path a single trailing dot ('BK.' is read as 'BK'),
+        while a trailing space or two dots there are kept ('BK ', 'BK..'). So a folder given as the last name must be
+        compared as main() does (folder_keys), not by this alone. Not the same place as a share of the same disk
+        (\\\\localhost\\C$\\x for C:\\x): that is not found."""
+        p = os.path.normcase(os.path.abspath(str(path)))
+        m = os.name == "nt" and p.startswith("\\\\") and re.match(r"\\\\\?\\unc\\|\\\\[?.]\\(?=[a-z]:)", p)
+        return os.path.normcase(os.path.abspath("\\\\" * m.group().endswith("unc\\") + p[m.end():])) if m else p
 
     def record(self, rel, where, path, size, mtime_ns=""):
         with self.lock:
             with self.path.open("a", encoding="utf-8") as f:
-                f.write("\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n")
+                f.write("\n" * self.unended + "\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n")
+            self.unended = False
             if where == "backup":
                 self.held[self.norm(path)] = (rel, size, mtime_ns)
+                self.kept.add(self.norm(path))
 
     def moved(self, src, where, dst, size, mtime_ns):
         """The backup file src (size, mtime_ns as read before it moved) is now at dst: 'archive' or a 'backup'
@@ -184,6 +204,32 @@ class Originals:
     def holds(self, path):
         """True when a record says an original is in the backup at path."""
         return self.norm(path) in self.held
+
+    def named(self, path):
+        """True when any record has named path as where an original was kept in the backup (by path alone: a later
+        row, a size or a modification time that no longer match do not take it back). Such a file is never a source."""
+        return self.norm(path) in self.kept
+
+    def named_real(self, real):
+        """True when a recorded path, junctions and links in its folder resolved, is the normalised real path real.
+        Only the records of that file name are resolved, each folder once. The real paths of a name are those of its
+        first lookup: rows record() adds later in the same run are not seen (the CLI picks its sources once, before
+        converting)."""
+        if not hasattr(self, "by_name"):
+            self.by_name, self.real_dirs, self.real_named = collections.defaultdict(list), {}, {}
+            for k in self.kept:
+                self.by_name[os.path.basename(k)].append(os.path.dirname(k))
+        name = os.path.basename(real)
+        if name not in self.real_named:  # the real paths of one file name, made once
+            for d in self.by_name.get(name, ()):
+                if d not in self.real_dirs:
+                    try:
+                        self.real_dirs[d] = os.path.realpath(d)
+                    except (OSError, ValueError):
+                        self.real_dirs[d] = d
+            self.real_named[name] = {self.norm(os.path.join(self.real_dirs[d], name))
+                                     for d in self.by_name.get(name, ())}
+        return real in self.real_named[name]
 
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
@@ -357,12 +403,13 @@ def restore_quarantined(folder, on_restore=None, recorded=None):
                     say(f"    kept {q}: {name} is taken")
 
 
-def find_dups(root, files, state_path, backup, archive, work, delete):
+def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambda p: False):
     """Find video files with the same content and write them to <work>/duplicates.tsv.
     Two kinds: identical files under root (same size and MD5), and a file not yet converted that is
     identical to the original of one already converted (original in the backup dir or the archive).
     Kept copy: the converted one, else one under a top-level VR folder, else the shallower path.
-    With delete, the other copies are deleted and logged. Returns the deleted paths."""
+    With delete, the other copies are deleted and logged. kept(p): p is a kept original's place (main), never
+    in a group, even as an output found from state.tsv. Returns the deleted paths."""
     cache_path = work / "hash_cache.json"
     try:
         cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -493,7 +540,7 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
         for d in ds:
             out = root / Path(d).with_suffix(".mkv")
             h = orig_md5(d, dsize)
-            if h and out.is_file():
+            if h and out.is_file() and not kept(out):  # an output in a kept place: not compared, not deleted (#44)
                 by_md5[h].append(out)
                 src_of[out] = d
         # equal originals say only that the two conversions began alike: each output must also still be
@@ -1903,7 +1950,11 @@ def main():
                 finally:
                     os.close(fd)
 
-    originals = Originals(work)  # only read here; written when an original moves
+    try:
+        originals = Originals(work)  # only read here; written when an original moves
+    except (OSError, UnicodeDecodeError) as e:  # it may name originals kept under root: going on could delete them (#44)
+        sys.exit(f"Cannot read {work / ORIGINALS} ({e}); no video, {state_path.name} or {ORIGINALS} was changed. "
+                 "Close what holds it, fix its permissions, or make it UTF-8 text, then run again.")
     if not report_only:  # a dry run must not touch the temp output of a run in progress
         for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run (a --try run's are its own)
             if TRIAL_DIR not in t.relative_to(root).parts[:-1]:
@@ -1917,6 +1968,49 @@ def main():
     videos = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
               and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
               and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]]
+    # originals kept under root: in this run's backup folder, or where originals.tsv names one (an earlier run's
+    # backup folder). Not sources, so --delete-original never converts and deletes one, and not duplicates (#44)
+    # Also by real path: a junction or link to the backup folder or to a recorded original is the same file, and a
+    # path that cannot be resolved is left out too (each folder resolved once)
+    # compared by Originals.norm: a path given as \\?\C:\... and one given as C:\... are the same place
+
+    def folder_keys(d):
+        """d's keys: d read as the last name of a path ('BK ' read as 'bk'), and d read as the folder of a file in it,
+        as the files under d are read ('bk '). Each test below is made with both, and with 059cf30's test by path
+        parts: a file any of them finds is left out (#44)."""
+        return (os.path.join(Originals.norm(d), ""),
+                os.path.join(os.path.dirname(Originals.norm(os.path.join(d, "x"))), ""))
+    in_backup = root in backup.parents
+    inside_keys = tuple(kb for kr, kb in zip(folder_keys(root), folder_keys(backup))
+                        if len(kb) > len(kr) and kb.startswith(kr))
+    # (real root, real backup) each way; --backup-dir root or above it: what root holds is input
+    real_keys = list(zip(folder_keys(os.path.realpath(root)), folder_keys(os.path.realpath(backup))))
+    real_dirs = {}
+
+    def real(p):
+        try:
+            if p.is_symlink():
+                return Originals.norm(os.path.realpath(p))
+            if p.parent not in real_dirs:
+                real_dirs[p.parent] = os.path.realpath(p.parent)
+            return Originals.norm(os.path.join(real_dirs[p.parent], p.name))
+        except (OSError, ValueError):
+            return None
+
+    def kept(p):
+        if ((in_backup and backup in p.parents) or (inside_keys and Originals.norm(p).startswith(inside_keys))
+                or originals.named(p)):
+            return True
+        r = real(p)
+        return (r is None or r in originals.kept or originals.named_real(r)
+                or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys))
+    kept_out = {p for p in videos if kept(p)}
+    if kept_out:
+        videos = [p for p in videos if p not in kept_out]
+        shown = sorted(p.relative_to(root).as_posix() for p in kept_out)
+        say(f"  {len(kept_out)} video file{'s' if len(kept_out) != 1 else ''} left out as kept originals, in {backup} "
+            f"or where {work / ORIGINALS} names one: not converted, not checked for duplicates: "
+            + ", ".join(shown[:3]) + (", ..." if len(shown) > 3 else ""))
     files = [p for p in videos if p.stat().st_size > MIN_BYTES]
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
     # handled, and the output of a conversion it records as done (a small source makes a small output)
@@ -1933,7 +2027,7 @@ def main():
         why = deleted_dups_in_use(root, work) if report_only else None
         if why:
             sys.exit(f"{why} Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
-        gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only)
+        gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only, kept)
         if args.find_dups:
             return
         files = [p for p in files if p not in gone]

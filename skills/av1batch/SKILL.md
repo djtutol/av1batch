@@ -24,6 +24,28 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   That retry uses ffmpeg `-xerror`: if ffmpeg ends on an error decoding the source, the file fails and its original stays.
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
 - By default originals are moved to `<root>_orig`, never deleted.
+- A folder run leaves out of its input the videos under this run's `--backup-dir`, and the videos at a path `originals.tsv`
+  gives as where an original is kept (`backup`, any row, by path alone; for a set-aside name, its name without the suffix too).
+  Junction and link paths are resolved: a video whose real location is one of those is left out, and so is one whose real location cannot be found.
+  It says so at its start (`N video file(s) left out as kept originals, ...: <first names>`).
+  Such a file is not converted, not deleted by `--delete-original`, and never chosen as a copy to delete by `--find-dups` or `--delete-dups`
+  (nor an output `state.tsv` finds in such a place for a file converted twice).
+  Exception: with `--backup-dir` the root itself or a folder above it, plain input under the root is not left out.
+  Windows paths are compared with `\\?\C:\...`, `\\.\C:\...` and `\\?\UNC\...` taken as `C:\...` and `\\server\...`, so writing one side that way changes nothing;
+  a backup folder named with a trailing space or two dots (`BK `, `BK..`, only reachable as `\\?\...`) has its videos left out;
+  given `BK `, a `BK` folder beside it is left out too. A single trailing dot (`BK.`) is compared as `BK`.
+  Not known as the same place: one folder written as `C:\...` and as a share of the same PC (`\\localhost\C$\...`);
+  then originals in the backup folder can be converted again and deleted. Tell the user to write one folder one way only.
+  A new video at a path an old record names, or a plain video in this run's backup folder, is left out too:
+  to process it again, the user puts it at a path both outside this run's backup folder and named by no record
+  (renaming it inside the backup folder is not enough). Never suggest editing `originals.tsv`.
+- An `originals.tsv` that exists but cannot be read (also text that is not UTF-8) stops the run with exit code 1:
+  `Cannot read ...; no video, state.tsv or originals.tsv was changed.` A converting run still writes its start line to `av1batch.log`.
+- Not protected, as in earlier versions: an earlier backup folder in the root that the record does not point to
+  (no `originals.tsv`, a row cut short in its path, or the root moved or renamed since: the record holds old absolute paths),
+  originals archived to an `--archive-dir` inside the root, and videos in a `--trial-dir` inside the root.
+  Before adding `--delete-original` or `--delete-dups`, ask the user whether the root holds an earlier backup, archive or trial folder;
+  if so, tell them to move it outside the root (an earlier backup folder is also left out when given as `--backup-dir`).
 
 ## Before the first command
 

@@ -9,6 +9,8 @@ Read this when the user asks to find or remove duplicate videos, or to run with 
    - A report made during a conversion is provisional. To decide on deleting, use a report from a new search after the conversion ends (a new search rewrites `duplicates.tsv`).
    - Report columns: kind, md5, size_gb, keep, duplicate, result.
 2. Show the user the report: which copy is kept and which one would go. Ask the user which copy to keep.
+   - The search leaves out the videos a folder run leaves out as kept originals (under this run's `--backup-dir`, at paths `originals.tsv` gives as where an original is kept, and junction or link paths to them). Such an original is not listed as a copy. When two conversions of the same original are compared (`converted`), an output `state.tsv` finds in such a place is not compared or deleted.
+   - An earlier backup folder in the root that the record does not point to (no `originals.tsv`, the root moved or renamed since) is searched: its original can be listed and deleted as a `same` copy of another file. Before `--delete-dups`, ask the user whether the root holds such a folder and have them move it outside the root.
    - Rows marked `unconfirmed` are never deleted automatically. Their last column says why: the content differs, or an original or output was not found.
 3. Delete only after the user confirms, by running the normal command with `--delete-dups` added. It deletes the duplicate copies at run start; their rows in `state.tsv` get the status `dup_deleted`.
    - What was deleted and what was kept stays recorded in two files that are only appended to, also after a later search rewrites `duplicates.tsv`:
