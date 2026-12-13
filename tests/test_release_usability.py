@@ -1010,6 +1010,42 @@ class ArchiveSchedules(ArchiveOutcome):
         self.assertEqual((t["kept_files"], t["missing_files"]), (0, 1))
 
 
+class RestoreUnderRoot(Run):
+    """#43 review finding 2: a backup folder under the folder converted has its set-aside files given their names back
+    as part of that folder, before the backup folder's own pass. There too, of files set aside from one name, the one
+    originals.tsv names gets the name back, whichever the folder lists first."""
+
+    ORIGINAL = b"the original, small enough that the run leaves it alone" * 100
+
+    def test_recorded_set_aside_file_gets_the_name_first(self):
+        tag = av1batch.QUARANTINE[1]
+        for layout in ("BK", ".av1batch/BK"):  # --backup-dir V\BK and V\.av1batch\BK
+            with self.subTest(layout=layout):
+                self.root = self.tmp / layout.replace("/", "_") / "Videos"
+                backup = self.root / layout
+                bak = backup / "sub" / "clip.mkv"
+                original = self.write(bak.with_name(f"clip.mkv{tag}1-0000000a"), self.ORIGINAL)
+                new = self.write(bak.with_name(f"clip.mkv{tag}2-0000000b"), b"new1")
+                st = original.stat()
+                (self.root / ".av1batch").mkdir(exist_ok=True)
+                av1batch.Originals(self.root / ".av1batch").record("sub/clip.mkv", "backup", original, st.st_size,
+                                                                   st.st_mtime_ns)
+                real_rglob = Path.rglob
+
+                def rglob(path, pattern, *a, **kw):  # the set-aside files, the new one listed first
+                    found = list(real_rglob(path, pattern, *a, **kw))
+                    if pattern == "*.av1*-*":
+                        found.sort(key=lambda q: q.read_bytes() == self.ORIGINAL)
+                    return iter(found)
+                with mock.patch.object(Path, "rglob", rglob):
+                    self.main(self.root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0",
+                              "--backup-dir", backup)
+                self.assertEqual(bak.read_bytes(), self.ORIGINAL)
+                self.assertEqual(ledger(self.root)["sub/clip.mkv"][:2], ["backup", str(bak)])
+                self.assertEqual(new.read_bytes(), b"new1")  # still set aside: its name is taken
+                self.assertEqual(sorted(p.read_bytes() for p in bak.parent.iterdir()), sorted([self.ORIGINAL, b"new1"]))
+
+
 class SpaceFindings(SpaceReport):
     def test_nested_archive_folder_on_another_drive_is_charged_there(self):
         # review finding 5: <archive>\sub is mounted from drive 4

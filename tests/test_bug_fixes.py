@@ -1647,6 +1647,15 @@ class StderrReadFails(Run):
                 self.assertIn("FAIL: ffmpeg rc=", self.out)
 
 
+def ended(p):
+    """True when child p has ended: on Windows its process handle is signalled. Popen's returncode can be set before
+    that (a kill refused while the process is ending), so poll() alone does not tell (#43 review)."""
+    if os.name == "nt":
+        import _winapi
+        return _winapi.WaitForSingleObject(int(p._handle), 0) == _winapi.WAIT_OBJECT_0
+    return p.poll() is not None
+
+
 class FailingWrites:
     """A file or terminal whose write (method 'write') or flush ('flush') raises OSError once armed(data, n) has held
     for a write, n counting the writes."""
@@ -1702,7 +1711,7 @@ class ChildEndedFirst(Run):
             result = REAL_RUN_FFMPEG(self.child(self.tmp / "out.mkv", mode), log)
         except (OSError, KeyboardInterrupt) as e:
             result = e
-        return result, [p.poll() is not None for p in self.children]
+        return result, [ended(p) for p in self.children]
 
     def test_write_errors_are_not_called_read_errors_and_end_the_child(self):
         log = self.tmp / "ffmpeg.log"
@@ -1776,7 +1785,7 @@ class ChildEndedFirst(Run):
                         try:
                             return REAL_RUN_FFMPEG(self.child(cmd[-1], "short" if how == "kill" else "slow"), logfile)
                         finally:
-                            running.append(any(p.poll() is None for p in self.children))
+                            running.append(not all(ended(p) for p in self.children))
                 code = self.main(self.root, "--encoder", "svt", "--delete-original", "--no-estimate",
                                  "--min-free-gb", "0", ffmpeg=ffmpeg, probe=av1_probe)
                 self.assertEqual(running, [False])
@@ -1784,6 +1793,104 @@ class ChildEndedFirst(Run):
                 self.assertNotIn("Traceback", self.out)
                 self.assertEqual(a.read_bytes(), SRC_BYTES + b"a")
                 self.assertEqual(sorted(p.name for p in self.root.iterdir() if p.is_file()), ["a.mkv"])
+
+
+# a child playing ffmpeg that holds its output open until it exits, as ffmpeg does, for argv[2] x 0.05 s
+HOLDS_OUTPUT = ("import sys, time\nf = open(sys.argv[1], 'wb'); f.write(bytes(100000)); f.flush()\n"
+                "for i in range(int(sys.argv[2])):\n"
+                "    sys.stderr.write('frame=%d fps=30\\r' % i); sys.stderr.flush(); time.sleep(0.05)\n")
+
+
+@unittest.skipUnless(os.name == "nt", "Popen takes a cached exit code only on Windows (TerminateProcess refused)")
+class ChildHandleEnded(Run):
+    """#43 review finding 1: on Windows, a kill refused while ffmpeg is ending (ERROR_ACCESS_DENIED) makes Popen take
+    the exit code from GetExitCodeProcess; wait() and poll() then return at once although the process has not ended
+    and still holds its output open. end_child returned, and the caller's removal of the temp output failed (WinError
+    32, exit code 1, the temp output left). The review hit it with real SVT: the read fails, the first wait is
+    interrupted, and the kill asked again is refused. Here the children hold their output open, ending takes them a
+    while (the end asked for leaves them running, ~2 s), and a refused kill sets returncode as CPython does.
+    The earlier tests missed it: their children did not hold the output open (an early removal still worked), they
+    took poll() for ended, and the folder test did not interrupt the wait."""
+
+    def setUp(self):
+        super().setUp()
+        self.children = []
+
+    def popen(self, case):
+        """case: 'wait interrupted' (read fails; the first wait gets Ctrl+C; a kill asked again is refused), 'kill
+        refused' (read fails; the first kill is refused, exit code cached) or 'second ctrl+c' (Ctrl+C while reading,
+        then again during the wait; a kill asked after the terminate is refused)."""
+        real = subprocess.Popen
+
+        def popen(*a, **kw):
+            p = real(*a, **kw)
+            self.children.append(p)
+            pipe, n, asked, waits = p.stderr, [0], [], []
+
+            class Pipe:
+                def read(self, size=-1):
+                    if n[0] >= 20:
+                        if case == "second ctrl+c":
+                            raise KeyboardInterrupt
+                        raise OSError(5, "Input/output error")
+                    data = pipe.read(size)
+                    n[0] += len(data)
+                    return data
+
+                def close(self):
+                    pipe.close()
+            p.stderr = Pipe()
+            self.addCleanup(pipe.close)
+            real_wait = p.wait
+
+            def end():  # asked to end: the process is ending (it runs out its ~2 s); asked again, refused
+                if asked or case == "kill refused":
+                    p.returncode = 1  # what CPython's terminate() does on ERROR_ACCESS_DENIED once it has an exit code
+                asked.append(1)
+
+            def wait(*wa, **wkw):
+                if not waits and case in ("wait interrupted", "second ctrl+c"):
+                    waits.append(1)
+                    raise KeyboardInterrupt
+                return real_wait(*wa, **wkw)
+            p.kill = p.terminate = end
+            p.wait = wait
+            return p
+        return popen
+
+    def ffmpeg(self, case):
+        def run(cmd, logfile):
+            child = [sys.executable, "-c", HOLDS_OUTPUT, cmd[-1], "40"]
+            with mock.patch.object(av1batch.subprocess, "Popen", self.popen(case)):
+                return REAL_RUN_FFMPEG(child, logfile)
+        return run
+
+    def test_folder_run_removes_the_temp_output_once_the_child_has_ended(self):
+        for case, code in (("wait interrupted", 130), ("kill refused", av1batch.FAILED_EXIT), ("second ctrl+c", 130)):
+            with self.subTest(case):
+                self.children.clear()
+                self.root = self.tmp / case / "Videos"
+                a = self.write(self.root / "a.mkv", SRC_BYTES + b"a")
+                got = self.main(self.root, "--encoder", "svt", "--delete-original", "--no-estimate", "--min-free-gb",
+                                "0", ffmpeg=self.ffmpeg(case), probe=av1_probe)
+                self.assertEqual(got, code, self.out)
+                self.assertNotIn("Traceback", self.out)
+                self.assertEqual([ended(p) for p in self.children], [True])
+                self.assertEqual(a.read_bytes(), SRC_BYTES + b"a")
+                self.assertEqual(sorted(p.name for p in self.root.iterdir() if p.is_file()), ["a.mkv"])  # removed
+
+    def test_try_removes_its_files_once_the_child_has_ended(self):
+        for case, code in (("wait interrupted", 130), ("kill refused", av1batch.FAILED_EXIT), ("second ctrl+c", 130)):
+            with self.subTest(case):
+                self.children.clear()
+                src = self.write(self.tmp / case / "a.mp4", SRC_BYTES)
+                got = self.main("--try", src, "--encoder", "svt", ffmpeg=self.ffmpeg(case), probe=av1_probe)
+                self.assertEqual(got, code, self.out)
+                self.assertNotIn("Traceback", self.out)
+                self.assertEqual([ended(p) for p in self.children], [True])
+                self.assertEqual(src.read_bytes(), SRC_BYTES)
+                out_dir = src.parent / av1batch.TRIAL_DIR
+                self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
 
 
 def nvenc_works():

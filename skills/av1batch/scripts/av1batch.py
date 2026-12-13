@@ -12,6 +12,10 @@ try:
 except ImportError:  # Windows
     fcntl = None
     import msvcrt
+try:
+    import _winapi  # Windows: end_child waits for a process handle itself
+except ImportError:
+    _winapi = None
 from pathlib import Path
 
 # ffmpeg/ffprobe from the folder in $AV1BATCH_FFDIR, else from PATH
@@ -898,19 +902,32 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
 
 def end_child(p, end):
     """End child p with end() and wait until it has ended, so the caller removes its output only then. A Ctrl+C
-    meanwhile ends it with kill instead and the wait goes on; the Ctrl+C is passed on once it has ended. An end() that
-    fails (the child had ended, or refuses) leaves it to the wait, which has no time limit (#42)."""
-    interrupted = None
+    meanwhile asks for kill instead (on Windows terminate is a kill already: the end asked for is not asked again) and
+    the wait goes on; the Ctrl+C is passed on once it has ended. An end() that fails (the child had ended, or refuses)
+    leaves it to the wait, which has no time limit (#42). On Windows the wait is for the process handle itself: when a
+    kill is refused while the process is ending, Popen takes the exit code it already has, and wait() then returns
+    while the process still holds its files open."""
+    interrupted, asked = None, None
     while True:
         try:
-            try:
-                end()
-            except OSError:
-                pass
+            if end != asked:
+                try:
+                    end()
+                except OSError:
+                    pass
+                asked = end
             rc = p.wait()
+            handle = getattr(p, "_handle", None)  # Popen's own; without it, the wait above is all there is
+            if _winapi and handle is not None:
+                try:
+                    _winapi.WaitForSingleObject(int(handle), _winapi.INFINITE)
+                except (OSError, ValueError):  # a handle already closed: the process had ended
+                    pass
             break
         except KeyboardInterrupt as e:
-            interrupted, end = e, p.kill
+            interrupted = e
+            if os.name != "nt":
+                end = p.kill
     if interrupted:
         raise interrupted
     return rc
@@ -1894,7 +1911,7 @@ def main():
         # files an interrupted run had set aside to check before deleting, and originals an archive conflict
         # left under another name: the record of where an original is follows it to its name
         restored = lambda old, new, size, mtime_ns: originals.moved(old, "backup", new, size, mtime_ns)
-        restore_quarantined(root, restored)
+        restore_quarantined(root, restored, originals.holds)  # a backup folder under root is restored here (#43)
         restore_quarantined(backup, restored, originals.holds)
 
     videos = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
