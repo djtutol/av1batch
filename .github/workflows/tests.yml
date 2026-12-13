@@ -9,7 +9,7 @@
 # on each runner and given to the tests through AV1BATCH_FFDIR, so the real-ffmpeg trial runs instead
 # of being skipped. FFMPEG_BRANCH picks BtbN's rolling build of one release branch rather than master;
 # BtbN keeps only the newest release branches, so when the download fails, move it to a newer one.
-# The tests that still skip on a runner are listed in the job summary.
+# The job summary gives unittest's totals (skipped=N); each skipped test and its reason is in the log.
 name: tests
 
 on:
@@ -98,8 +98,6 @@ jobs:
             grep -E '^(Ran |OK|FAILED)' "$RUNNER_TEMP/test-output.txt"
             echo '```'
             echo
-            echo "Skipped:"
-            echo
-            grep -E "\.\.\. skipped " "$RUNNER_TEMP/test-output.txt" | sed -E 's/^([a-z_0-9]+) \(([^)]*)\).*\.\.\. skipped (.*)$/- `\2`: \3/' || echo "- none"
+            echo "Each skipped test and its reason: the log of the Run tests step."
           } >> "$GITHUB_STEP_SUMMARY"
           exit $status
