@@ -4,7 +4,7 @@ path) and #17 (VR taken from a 'vr' anywhere in the path), on synthetic files in
 ffmpeg/ffprobe are replaced by stubs, except in the one detached run that starts a real background process.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import io, os, shutil, subprocess, sys, time, unittest
+import _thread, io, os, shutil, subprocess, sys, threading, time, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -70,6 +70,60 @@ class ExitCode(Run):
     def test_files_left_by_limit_are_counted_as_not_started(self):
         self.assertIsNone(self.main(self.root, *CONV, "--limit", "1"))
         self.assertIn("Result: 1 converted, 0 skipped, 0 failed, 1 not started; exit code 0", self.last_line())
+
+
+def interrupted_ffmpeg(cmd, logfile):
+    """A stand-in ffmpeg that leaves partial output, then gets Ctrl+C."""
+    Path(cmd[-1]).write_bytes(b"partial")
+    raise KeyboardInterrupt
+
+
+class Interrupt(Run):
+    """#20 review finding 2: Ctrl+C ends with 130 and removes the partial output, on Windows too."""
+
+    def test_run_ffmpeg_stops_a_real_child_and_passes_the_interrupt_on(self):
+        # a child that keeps writing progress, as ffmpeg does; Ctrl+C reaches only this process. Before the fix,
+        # Windows raised ValueError (Unsupported signal 2) here instead of KeyboardInterrupt, and the run ended with 1
+        script = "import sys, time\nfor i in range(600):\n    sys.stderr.write('frame=%d\\r' % i); sys.stderr.flush(); time.sleep(0.1)\n"
+        started = []
+        real_popen = subprocess.Popen
+
+        def popen(*a, **kw):
+            started.append(real_popen(*a, **kw))
+            return started[-1]
+        timer = threading.Timer(1.0, _thread.interrupt_main)
+        with mock.patch.object(av1batch.subprocess, "Popen", popen), redirect_stdout(io.StringIO()):
+            timer.start()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    av1batch.run_ffmpeg([sys.executable, "-c", script], self.tmp / "ffmpeg.log")
+            finally:
+                timer.cancel()
+        self.assertIsNotNone(started[0].poll())  # the child has ended, so its output can be removed
+
+    def test_folder_run_ends_with_130_and_removes_partial_output(self):
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        self.assertEqual(self.main(self.root, *CONV, ffmpeg=interrupted_ffmpeg), 130)
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertEqual(list(self.root.rglob("*" + av1batch.TMP_SUFFIX)), [])
+        self.assertFalse((self.root / "clip.mkv").exists())
+
+    def test_folder_run_interrupted_in_the_output_check(self):
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        with mock.patch.object(av1batch, "check_output", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.main(self.root, *CONV), 130)
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertEqual(list(self.root.rglob("*" + av1batch.TMP_SUFFIX)), [])
+
+    def test_try_ends_with_130_and_leaves_no_reserved_file(self):
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        out_dir = self.root / av1batch.TRIAL_DIR
+        self.assertEqual(self.main("--try", src, ffmpeg=interrupted_ffmpeg), 130)
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
+        with mock.patch.object(av1batch, "check_output", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.main("--try", src), 130)
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
 
 
 class FakeChild:

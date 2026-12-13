@@ -736,7 +736,13 @@ def trial(args, src, out_dir, dry=False):
             say("\nInterrupted. Partial output removed; the original was not touched.")
             return 130
     secs = time.time() - t0
-    problem = f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists() else check_output(args, info, vs, tmp)
+    try:
+        problem = f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists() else check_output(args, info, vs, tmp)
+    except KeyboardInterrupt:  # during the output check (test decode, frame count)
+        tmp.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        say("\nInterrupted. Partial output removed; the original was not touched.")
+        return 130
     if problem:
         tmp.unlink(missing_ok=True)
         final.unlink(missing_ok=True)
@@ -791,7 +797,12 @@ def run_ffmpeg(cmd, logfile):
                 else:
                     buf += ch
         except KeyboardInterrupt:
-            p.send_signal(signal.SIGINT)
+            # stop ffmpeg before the caller removes its partial output. Windows cannot send a child SIGINT
+            # (ValueError: Unsupported signal), so end it there; it has usually had the console's Ctrl+C already
+            if os.name == "nt":
+                p.terminate()
+            else:
+                p.send_signal(signal.SIGINT)
             p.wait()
             raise
         print()
@@ -1676,7 +1687,12 @@ def main():
             continue
 
         out_size = tmp.stat().st_size
-        problem = check_output(args, info, vs, tmp)
+        try:
+            problem = check_output(args, info, vs, tmp)
+        except KeyboardInterrupt:  # during the output check (test decode, frame count)
+            tmp.unlink(missing_ok=True)
+            say("\nInterrupted. Partial output removed; re-run to resume.")
+            sys.exit(130)
         d_src = duration(info, vs)
         if problem:
             tmp.unlink(missing_ok=True)
@@ -1778,4 +1794,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:  # at any other moment (probe, sample estimate, the move); a re-run resumes
+        print("\nInterrupted.", flush=True)
+        sys.exit(130)
