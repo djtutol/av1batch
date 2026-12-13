@@ -4,7 +4,7 @@ Read this when the user asks where an original is, wants one back, or wants to u
 
 ## Find it: `<root>/.av1batch/originals.tsv`
 
-- Tab separated: path, `deleted`|`backup`|`archive`, location, source bytes.
+- Tab separated. Read the first four columns: path, `deleted`|`backup`|`archive`, location, source bytes. Newer rows have a fifth column (a modification time the script uses; it may be empty).
 - The last row for a path is current.
 - Use it, not a guessed `_orig` or archive path, when telling the user where an original is or how to restore it.
 - An archive conflict leaves the original in the backup folder, and the record says `backup`.

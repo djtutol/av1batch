@@ -1,19 +1,19 @@
 # Background runs (`--detach`)
 
-Read this when `--detach` prints anything other than `Started in the background`, or the user asks whether a background run is still going.
+Read this when `--detach` prints anything other than `Started in the background`, or the user asks what running in the background does or whether a background run is still going.
 
 ## What `--detach` does
 
 - It starts the run apart from the terminal and this session.
 - It waits until the run holds the root's lock and has opened its log. The encoder test before that can take a minute or two.
 - Then it prints `Started in the background: PID <pid>` with the log path and the run's raw output file (`<root>/.av1batch/run.out`, UTF-8) and returns 0. That 0 means only that the conversion is under way, not that it will succeed.
-- On macOS the run also keeps the Mac awake until it ends.
+- On macOS, when `caffeinate` is there, the run also keeps the Mac awake until it ends.
 
 ## Other outcomes
 
-- The run ended before it confirmed its start (another run on the root, no encoder): `--detach` prints that run's output and exit code instead. A run that already finished gives its own exit code.
+- The run ended before it confirmed its start (another run on the root, no encoder): `--detach` prints the end of that run's output and its exit code instead. A run that already finished gives its own exit code.
 - The run has not confirmed its start within 5 minutes: it says `Could not confirm that the background run started` and returns 1. Check `run.out` and the log before starting again.
 
 ## Is it still going?
 
-Read the log as `references/progress.md` describes; this run's outcome is the `Result:` line after `=== run start (pid <pid>)` with its PID.
+Read the log as `progress.md` in this folder describes; this run's outcome is the `Result:` line after `=== run start (pid <pid>)` with its PID.

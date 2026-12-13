@@ -428,21 +428,32 @@ class SkillDocument(unittest.TestCase):
     def test_every_reference_file_has_a_row_saying_when_to_read_it(self):
         names = self.reference_names()
         self.assertGreaterEqual(len(names), 4)
-        rows = dict(re.findall(r"^\| `references/([\w.-]+\.md)` \| (.+?) \|$", self.section("Reference files"), re.M))
-        self.assertEqual(sorted(rows), names)
-        for name, when in rows.items():
+        rows = []  # (file, when) from the table's rows, cells stripped: the spacing of the Markdown is free
+        for line in self.section("Reference files").splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.lstrip().startswith("|") else []
+            m = re.fullmatch(r"`references/([\w.-]+\.md)`", cells[0]) if len(cells) == 2 else None
+            if m:
+                rows.append((m.group(1), " ".join(cells[1].split())))
+        self.assertEqual(sorted(n for n, _ in rows), names, "one row for each reference file")
+        for name, when in rows:
             self.assertGreater(len(when.split()), 5, f"{name}: say when to read it")
-        # and every reference file SKILL.md or a reference file names is there
-        for doc in [self.SKILL, *self.REFS.glob("*.md")]:
-            for name in re.findall(r"references/([\w.-]+\.md)", doc.read_text(encoding="utf-8")):
-                self.assertIn(name, names, f"{doc.name} names a missing references/{name}")
+        # every reference file SKILL.md names is there
+        for name in re.findall(r"references/([\w.-]+\.md)", self.text()):
+            self.assertIn(name, names, f"SKILL.md names a missing references/{name}")
+        # a reference file names its neighbours by file name (references/x.md would be references/references/)
+        for doc in self.REFS.glob("*.md"):
+            text = doc.read_text(encoding="utf-8")
+            self.assertNotIn("references/", text, doc.name)
+            for name in re.findall(r"`([\w.-]+\.md)`", text):
+                self.assertIn(name, [*names, "SKILL.md"], f"{doc.name} names a missing {name}")
 
     def test_safety_rules_are_in_skill_md_itself(self):
-        rules = self.section("Safety rules")
+        rules = " ".join(self.section("Safety rules").split())  # line breaks and spacing do not matter
         for needle in ("`--dry-run`", "explicit user confirmation", "`--delete-original`", "`--delete-vr-original`",
-                       "`--delete-dups`", "`--limit 1` is not a one-file trial", "`--collect-vr`",
-                       "Never overwrite a file to restore one", "Never use `pkill -f` or `killall`",
-                       "Only one real run per root", "only after the user says yes", "Never install drivers"):
+                       "`--delete-dups`", "ask the user which copy to keep", "`--limit 1` is not a one-file trial",
+                       "`--collect-vr`", "Never overwrite a file to restore one", "Never use `pkill -f` or `killall`",
+                       "Only one real run per root", "Could not confirm that the background run started",
+                       "only after the user says yes", "Never install drivers"):
             self.assertIn(needle, rules)
 
     def test_body_lines_are_short(self):
