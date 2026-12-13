@@ -205,7 +205,7 @@ class Originals:
         the last name is dropped, and of a folder name inside the path a single trailing dot ('BK.' is read as 'BK'),
         while a trailing space or two dots there are kept ('BK ', 'BK..'). So a folder given as the last name must be
         compared as main() does (folder_keys), not by this alone. Not the same place as a share of the same disk
-        (\\\\localhost\\C$\\x for C:\\x): that is not found."""
+        (\\\\localhost\\C$\\x for C:\\x): main() finds that by the folder's file number (folder_id, named_in: #48)."""
         p = os.path.normcase(os.path.abspath(str(path)))
         m = os.name == "nt" and p.startswith("\\\\") and re.match(r"\\\\\?\\unc\\|\\\\[?.]\\(?=[a-z]:)", p)
         return os.path.normcase(os.path.abspath("\\\\" * m.group().endswith("unc\\") + p[m.end():])) if m else p
@@ -252,10 +252,7 @@ class Originals:
         Only the records of that file name are resolved, each folder once. The real paths of a name are those of its
         first lookup: rows record() adds later in the same run are not seen (the CLI picks its sources once, before
         converting)."""
-        if not hasattr(self, "by_name"):
-            self.by_name, self.real_dirs, self.real_named = collections.defaultdict(list), {}, {}
-            for k in self.kept:
-                self.by_name[os.path.basename(k)].append(os.path.dirname(k))
+        self.index()
         name = os.path.basename(real)
         if name not in self.real_named:  # the real paths of one file name, made once
             for d in self.by_name.get(name, ()):
@@ -267,6 +264,39 @@ class Originals:
             self.real_named[name] = {self.norm(os.path.join(self.real_dirs[d], name))
                                      for d in self.by_name.get(name, ())}
         return real in self.real_named[name]
+
+    def index(self):
+        """The recorded folders of each file name, made at the first lookup (named_real, named_in)."""
+        if not hasattr(self, "by_name"):
+            self.by_name, self.real_dirs, self.real_named = collections.defaultdict(list), {}, {}
+            self.dir_ids, self.named_ids = {}, {}
+            for k in self.kept:
+                self.by_name[os.path.basename(k)].append(os.path.dirname(k))
+
+    def named_in(self, folder, name):
+        """True when a record names a file called name (a normalised name) in a folder whose folder_id is folder: the
+        same folder by its file number, also by another spelling that norm and realpath leave apart, such as
+        \\\\localhost\\C$\\x for C:\\x (#48). The folder and the name are compared, not the file's own number, so a hard
+        link under another name or in another folder is not found. Only the records of that file name are looked up,
+        each folder once; as with named_real, the folders of a name are those of its first lookup."""
+        self.index()
+        if name not in self.named_ids:
+            for d in self.by_name.get(name, ()):
+                if d not in self.dir_ids:
+                    self.dir_ids[d] = folder_id(d)
+            self.named_ids[name] = {self.dir_ids[d] for d in self.by_name.get(name, ())} - {None}
+        return folder in self.named_ids[name]
+
+
+def folder_id(d):
+    """(st_dev, st_ino) of the folder at d, links and junctions followed: the same number by any path to it, a share
+    of this PC's disk included (#48). None when it cannot be read (missing, no access, an unreachable share) or its
+    file system gives no file number (0): such a folder is never taken for another."""
+    try:
+        st = os.stat(d)
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
 
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
@@ -2051,6 +2081,28 @@ def main():
             return Originals.norm(os.path.join(real_dirs[p.parent], p.name))
         except (OSError, ValueError):
             return None
+    # and by the file number of a folder (#48): the same folder by a path the tests above read apart, such as a share
+    # of this PC's disk (\\localhost\C$\x) for C:\x. A folder under root that is this run's backup or archive folder,
+    # and a file whose folder a record names with its name. Each folder read once; a folder that cannot be read, or
+    # whose file system gives no number, is only compared by the tests above
+    held_ids = {i for i in map(folder_id, held) if i}
+    dir_ids = {}
+
+    def dir_id(d):
+        if d not in dir_ids:
+            dir_ids[d] = folder_id(d)
+        return dir_ids[d]
+
+    def same_folder(p):
+        i = dir_id(p.parent)
+        if i and originals.named_in(i, os.path.basename(Originals.norm(p))):
+            return True
+        for d in p.parents:  # root and above: what root holds is input, as for real_keys
+            if d == root:
+                return False
+            if dir_id(d) in held_ids:
+                return True
+        return False
 
     def kept(p):
         if (any(h in p.parents for h in in_held) or (inside_keys and Originals.norm(p).startswith(inside_keys))
@@ -2058,7 +2110,8 @@ def main():
             return True
         r = real(p)
         return (r is None or r in originals.kept or originals.named_real(r)
-                or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys))
+                or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys)
+                or same_folder(p))
     kept_out = {p for p in videos if kept(p)}
     if kept_out:
         videos = [p for p in videos if p not in kept_out]
