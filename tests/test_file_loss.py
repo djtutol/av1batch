@@ -818,10 +818,10 @@ class BackupUnderRoot(Tmp):
         backup = {"outside": base / "OUT", "parent": base}.get(name, root / name)
         return root, backup
 
-    def convert(self, root, *extra):
+    def convert(self, root, *extra, ffmpeg=fake_ffmpeg):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = self.run_main(root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", *extra)
+            code = self.run_main(root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=ffmpeg)
         return code, out.getvalue()
 
     @staticmethod
@@ -1087,6 +1087,64 @@ class BackupUnderRoot(Tmp):
                     dups = (root / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
                     self.assertNotIn("BK/", dups)
 
+
+    @unittest.skipUnless(os.name == "nt", "the \\?\ long form of a path: Windows")
+    def test_long_and_plain_forms_of_one_path_are_the_same_place(self):
+        # review 2 of PR #46, finding 1: one Windows path given as \\?\C:\... in one place and as C:\... in another
+        long = lambda p: Path("\\\\?\\" + str(p))
+        cases = {  # (root given long, backup given long, the second run gives --backup-dir)
+            "backup long": (False, True, True), "root long": (True, False, True),
+            "long backup then default": (False, True, False),
+            "both long": (True, True, True), "both plain": (False, False, True)}  # the controls
+        for case, (root_long, backup_long, again) in cases.items():
+            for flag in ("--delete-original", "--delete-dups", "--find-dups"):
+                with self.subTest(case=case, flag=flag):
+                    base = self.tmp / (case.replace(" ", "_") + flag)
+                    root = long(base / "Videos") if root_long else base / "Videos"
+                    backup = long(base / "Videos" / "BK") if backup_long else base / "Videos" / "BK"
+                    self.write(base / "Videos" / "a.mp4", SRC_BYTES)
+                    self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                    self.assertEqual(self.ledger(root)["a.mp4"][2], str(backup / "a.mp4"))
+                    code, out = self.convert(root, *(("--backup-dir", backup) if again else ()), flag)
+                    self.assertEqual(code, None, out)
+                    self.assertIn("1 video file left out as kept originals", out)
+                    if flag != "--find-dups":
+                        self.assertIn("0 files to process", out)
+                    self.assert_original_kept(root)
+                    self.assertEqual(self.sources(root), {"a.mp4"}, out)
+                    if flag != "--delete-original":
+                        dups = (root / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
+                        self.assertNotIn("BK/", dups)
+
+    def test_converted_twice_output_in_the_backup_folder_is_not_a_duplicate(self):
+        # review 2 of PR #46, finding 2: state.tsv records two conversions of the same original, a.mp4 and BK/a.mp4;
+        # BK then becomes the backup folder. The output BK/a.mkv is left out as a kept original's place: the
+        # "converted twice" comparison, which finds outputs from state.tsv, must not delete it
+        base = self.tmp / "twice"
+        root, backup = base / "Videos", base / "Videos" / "BK"
+
+        def distinct(cmd, logfile):  # an output of its own bytes for each source
+            Path(cmd[-1]).write_bytes(hashlib.sha256(str(cmd[-1]).encode()).digest() * 3125)
+            return 0
+        for rel in ("a.mp4", "BK/a.mp4"):
+            self.write(root / rel, SRC_BYTES)
+        self.assertEqual(self.convert(root, "--backup-dir", base / "OUT", ffmpeg=distinct)[0], None)
+        for rel in ("a.mp4", "BK/a.mp4"):  # OUT's layout copied into BK, as the review did
+            self.write(backup / rel, SRC_BYTES)
+        outputs = {rel: (root / rel).read_bytes() for rel in ("a.mkv", "BK/a.mkv")}
+        self.assertNotEqual(*outputs.values())
+        for flag in ("--find-dups", "--delete-dups"):
+            with self.subTest(flag=flag):
+                code, out = self.convert(root, "--backup-dir", backup, flag)
+                self.assertEqual(code, None, out)
+                self.assertIn("3 video files left out as kept originals", out)
+                self.assertIn("not checked for duplicates: BK/BK/a.mp4, BK/a.mkv, BK/a.mp4", out)
+                self.assertEqual({rel: (root / rel).read_bytes() for rel in outputs}, outputs)
+                for p in (backup / "a.mp4", backup / "BK" / "a.mp4", base / "OUT" / "a.mp4", base / "OUT" / "BK" / "a.mp4"):
+                    self.assertEqual(p.read_bytes(), SRC_BYTES)
+                self.assertFalse([r for r in state_rows(root) if r[1] == "dup_deleted"], out)
+                dups = (root / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
+                self.assertNotIn("BK/", dups)
 
 if __name__ == "__main__":
     unittest.main()

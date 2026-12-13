@@ -170,7 +170,12 @@ class Originals:
 
     @staticmethod
     def norm(path):
-        return os.path.normcase(os.path.abspath(str(path)))
+        """path as compared, never as opened. Windows: \\\\?\\C:\\x, \\\\.\\C:\\x and \\\\?\\UNC\\srv\\x are compared
+        as C:\\x and \\\\srv\\x (#44). The rest is read as a plain path, so a name only the long form keeps apart
+        (a trailing dot or space) is taken for the same place: a file is left out rather than deleted."""
+        p = os.path.normcase(os.path.abspath(str(path)))
+        m = os.name == "nt" and p.startswith("\\\\") and re.match(r"\\\\\?\\unc\\|\\\\[?.]\\(?=[a-z]:)", p)
+        return os.path.normcase(os.path.abspath("\\\\" * m.group().endswith("unc\\") + p[m.end():])) if m else p
 
     def record(self, rel, where, path, size, mtime_ns=""):
         with self.lock:
@@ -206,19 +211,20 @@ class Originals:
         """True when a recorded path, junctions and links in its folder resolved, is the normalised real path real.
         Only the records of that file name are resolved, each folder once."""
         if not hasattr(self, "by_name"):
-            self.by_name, self.real_dirs = collections.defaultdict(list), {}
+            self.by_name, self.real_dirs, self.real_named = collections.defaultdict(list), {}, {}
             for k in self.kept:
                 self.by_name[os.path.basename(k)].append(os.path.dirname(k))
         name = os.path.basename(real)
-        for d in self.by_name.get(name, ()):
-            if d not in self.real_dirs:
-                try:
-                    self.real_dirs[d] = os.path.realpath(d)
-                except (OSError, ValueError):
-                    self.real_dirs[d] = d
-            if self.norm(os.path.join(self.real_dirs[d], name)) == real:
-                return True
-        return False
+        if name not in self.real_named:  # the real paths of one file name, made once
+            for d in self.by_name.get(name, ()):
+                if d not in self.real_dirs:
+                    try:
+                        self.real_dirs[d] = os.path.realpath(d)
+                    except (OSError, ValueError):
+                        self.real_dirs[d] = d
+            self.real_named[name] = {self.norm(os.path.join(self.real_dirs[d], name))
+                                     for d in self.by_name.get(name, ())}
+        return real in self.real_named[name]
 
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
@@ -392,12 +398,13 @@ def restore_quarantined(folder, on_restore=None, recorded=None):
                     say(f"    kept {q}: {name} is taken")
 
 
-def find_dups(root, files, state_path, backup, archive, work, delete):
+def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambda p: False):
     """Find video files with the same content and write them to <work>/duplicates.tsv.
     Two kinds: identical files under root (same size and MD5), and a file not yet converted that is
     identical to the original of one already converted (original in the backup dir or the archive).
     Kept copy: the converted one, else one under a top-level VR folder, else the shallower path.
-    With delete, the other copies are deleted and logged. Returns the deleted paths."""
+    With delete, the other copies are deleted and logged. kept(p): p is a kept original's place (main), never
+    in a group, even as an output found from state.tsv. Returns the deleted paths."""
     cache_path = work / "hash_cache.json"
     try:
         cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -528,7 +535,7 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
         for d in ds:
             out = root / Path(d).with_suffix(".mkv")
             h = orig_md5(d, dsize)
-            if h and out.is_file():
+            if h and out.is_file() and not kept(out):  # an output in a kept place: not compared, not deleted (#44)
                 by_md5[h].append(out)
                 src_of[out] = d
         # equal originals say only that the two conversions began alike: each output must also still be
@@ -1940,9 +1947,9 @@ def main():
 
     try:
         originals = Originals(work)  # only read here; written when an original moves
-    except OSError as e:  # it may name originals kept under root: going on without it could delete them (#44)
-        sys.exit(f"Cannot read {work / ORIGINALS} ({e}); nothing was changed. "
-                 "Close what holds it or fix its permissions, then run again.")
+    except (OSError, UnicodeDecodeError) as e:  # it may name originals kept under root: going on could delete them (#44)
+        sys.exit(f"Cannot read {work / ORIGINALS} ({e}); no video, {state_path.name} or {ORIGINALS} was changed. "
+                 "Close what holds it, fix its permissions, or make it UTF-8 text, then run again.")
     if not report_only:  # a dry run must not touch the temp output of a run in progress
         for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run (a --try run's are its own)
             if TRIAL_DIR not in t.relative_to(root).parts[:-1]:
@@ -1960,7 +1967,9 @@ def main():
     # backup folder). Not sources, so --delete-original never converts and deletes one, and not duplicates (#44)
     # Also by real path: a junction or link to the backup folder or to a recorded original is the same file, and a
     # path that cannot be resolved is left out too (each folder resolved once)
-    inside = root in backup.parents
+    # compared by Originals.norm: a path given as \\?\C:\... and one given as C:\... are the same place
+    key_root, key_backup = (os.path.join(Originals.norm(x), "") for x in (root, backup))
+    inside = len(key_backup) > len(key_root) and key_backup.startswith(key_root)
     real_backup = os.path.join(Originals.norm(os.path.realpath(backup)), "")
     real_root = os.path.join(Originals.norm(os.path.realpath(root)), "")
     root_in_backup = real_root.startswith(real_backup)  # --backup-dir root or above it: what root holds is input
@@ -1977,7 +1986,7 @@ def main():
             return None
 
     def kept(p):
-        if (inside and backup in p.parents) or originals.named(p):
+        if (inside and Originals.norm(p).startswith(key_backup)) or originals.named(p):
             return True
         r = real(p)
         return (r is None or (r.startswith(real_backup) and not (root_in_backup and r.startswith(real_root)))
@@ -2005,7 +2014,7 @@ def main():
         why = deleted_dups_in_use(root, work) if report_only else None
         if why:
             sys.exit(f"{why} Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
-        gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only)
+        gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only, kept)
         if args.find_dups:
             return
         files = [p for p in files if p not in gone]

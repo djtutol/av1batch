@@ -28,10 +28,16 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   gives as where an original is kept (`backup`, any row, by path alone; for a set-aside name, its name without the suffix too).
   Junction and link paths are resolved: a video whose real location is one of those is left out, and so is one whose real location cannot be found.
   It says so at its start (`N video file(s) left out as kept originals, ...: <first names>`).
-  Such a file is not converted, not deleted by `--delete-original`, and not a duplicate for `--find-dups` or `--delete-dups`.
+  Such a file is not converted, not deleted by `--delete-original`, and never chosen as a copy to delete by `--find-dups` or `--delete-dups`
+  (nor an output `state.tsv` finds in such a place for a file converted twice).
+  Exception: with `--backup-dir` the root itself or a folder above it, plain input under the root is not left out.
+  Windows paths are compared with `\\?\C:\...`, `\\.\C:\...` and `\\?\UNC\...` taken as `C:\...` and `\\server\...`, so writing one side that way changes nothing;
+  a name only the long form keeps apart (a trailing dot or space) is taken for the same place, and left out.
   A new video at a path an old record names, or a plain video in this run's backup folder, is left out too:
-  to convert it, the user gives it another name, or a place outside the backup folder that no record names. Never suggest editing `originals.tsv`.
-- An `originals.tsv` that exists but cannot be read stops the run with `Cannot read ...; nothing was changed.` and exit code 1.
+  to process it again, the user puts it at a path both outside this run's backup folder and named by no record
+  (renaming it inside the backup folder is not enough). Never suggest editing `originals.tsv`.
+- An `originals.tsv` that exists but cannot be read (also text that is not UTF-8) stops the run with exit code 1:
+  `Cannot read ...; no video, state.tsv or originals.tsv was changed.` The start line of `av1batch.log` is still written.
 - Not protected, as in earlier versions: an earlier backup folder in the root that the record does not point to
   (no `originals.tsv`, a row cut short in its path, or the root moved or renamed since: the record holds old absolute paths),
   originals archived to an `--archive-dir` inside the root, and videos in a `--trial-dir` inside the root.
