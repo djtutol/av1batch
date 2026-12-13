@@ -84,10 +84,22 @@ def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
         f.write(f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
 
 
+# VR in a file or folder name: VR on its own ([VR] ..., _VR_, VR/, VR180) with no letter or digit before it and
+# no letter after it, or a release code with VR at the start or end of its letters (ABCVR-123, VRKM-123).
+# DVR, driver or survival are not VR; a code needs two letters before VR, so a DVR-001 recording is not either.
+VR_NAME = re.compile(r"(?<![a-z0-9])(?:vr(?![a-z])|[a-z]{2,}vr-\d|vr[a-z]+-\d)", re.IGNORECASE)
+
+
 def is_vr(rel, vs):
-    """VR guess: 'vr' in path (ABCVR-123, [VR] ...), 2:1 side-by-side >= 3840 wide, or square >= 2160."""
+    """Why a file is taken for VR, or None: a file or folder name in its path (VR_NAME), or its picture
+    (2:1 side-by-side 3840 or more wide, or square 2160 or more)."""
+    for part in re.split(r"[\\/]", rel):
+        if VR_NAME.search(part):
+            return f"name ({part})"
     w, h = int(vs.get("width") or 0), int(vs.get("height") or 0)
-    return "vr" in rel.lower() or (w >= 3840 and w == 2 * h) or (w >= 2160 and w == h)
+    if (w >= 3840 and w == 2 * h) or (w >= 2160 and w == h):
+        return f"resolution ({w}x{h})"
+    return None
 
 
 MOVED = "moved from "  # note of a state.tsv row written for a file collect_group moved; it is not a conversion
@@ -155,7 +167,7 @@ def name_key(name):
 def vr_group(p, root):
     """VR files group by base name, across folders (part 1 of 2 / part 2 of 2); VR files without one
     group by folder. A folder of many differently named files is therefore not one group."""
-    if "vr" not in str(p.relative_to(root)).lower():
+    if not VR_NAME.search(str(p.relative_to(root))):
         return p
     code = name_key(p.stem)
     return ("name", code) if code else (str(p.parent), None)
@@ -1516,6 +1528,9 @@ def main():
             continue
         vr = is_vr(rel, vs)
         delete = args.delete_original and (args.delete_vr_original or not vr)
+        if vr:
+            say(f"    VR by {vr}" + ("; its original is kept despite --delete-original"
+                                       if args.delete_original and not delete else ""))
         if not delete and os.path.lexists(backup / rel):  # checked again at the move; this saves the encode
             say(f"    skip: {BACKUP_TAKEN} ({backup / rel}); move or rename it, then re-run with --retry-failed")
             append_state(state_path, rel, "fail", size, 0, 0, BACKUP_TAKEN)

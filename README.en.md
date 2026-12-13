@@ -154,6 +154,15 @@ At the end of a run, `Space this run` counts only this run's files and keeps thr
 
 Example: 10 GB shrinks to 4 GB. The video is 6 GB smaller, but with the original kept on the same drive the drive has 4 GB *less* free (`expected -4.00 GB`). Deleting the original gives `+6.00 GB`; a backup on another drive gives `+6.00 GB` on the folder's drive and `-10.00 GB` on the backup drive. `observed` also includes anything else written to that drive meanwhile. A drive that cannot be seen from here (an archive drive not mounted in WSL) is shown as `not available`, not guessed.
 
+## VR originals
+
+A file taken for VR keeps its original in `<root>_orig` even with `--delete-original`; add `--delete-vr-original` to delete those too. A file is VR by either rule:
+
+- Name: a file or folder name below the folder has `VR` standing apart, with no letter or digit before it and no letter after it (`[VR] title.mp4`, `title_VR_.mp4`, `VR\title.mp4`, `title VR180.mp4`), or a release code with VR at the end or start of its letters followed by `-` and digits (`ABCVR-123`, `VRKM-123`; two letters or more before VR). Case does not matter. `DVR\clip.mp4`, `driver.mp4`, `survival.mp4` and `DVR-001.mp4` are not VR by name.
+- Resolution: 2:1 and 3840 wide or more, or square and 2160 or more.
+
+The log line `VR by name (<name>)` or `VR by resolution (<w>x<h>)` says which rule matched. The VR groups that are run back to back use the name rule only.
+
 ## Encoders
 
 - `--encoder auto` (default): at run start, a 0.5 s test encode of a generated picture. NVENC if it works, else SVT-AV1 (CPU, about 4x slower). The choice and the reason go to the log (`encoder choice:`). If neither works it stops and says what to fix.
