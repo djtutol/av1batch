@@ -748,8 +748,12 @@ class RestoreDocsPowerShell(RestoreDocs, Tmp):
         script = self.tmp / "restore.ps1"
         script.write_text("\ufeff" + block, encoding="utf-8")
         exe = shutil.which("powershell.exe") or shutil.which("pwsh")
-        return subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-                              capture_output=True, text=True, timeout=120)
+        r = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                           capture_output=True, timeout=120)
+        # PowerShell encodes its piped output with the console's output code page (949, 65001, 437, ...); the
+        # text only goes into failure messages, so read it as bytes and decode without ever failing
+        r.stdout, r.stderr = (b.decode("utf-8", errors="replace") for b in (r.stdout, r.stderr))
+        return r
 
 
 @unittest.skipUnless(os.name != "nt" and shutil.which("awk"), "the shell restore runs on Linux, WSL and macOS")
@@ -865,9 +869,12 @@ class ArchiveSchedules(ArchiveOutcome):
         self.word = "CONFLICT"
         real = self.powershell
 
+        replaced = []  # once: a later archive pass of the same run must not set the new file aside too
+
         def conflict_and_replace(cmd, *a, env=None, **kw):
             r = real(cmd, *a, env=env, **kw)
-            if env and "AV1_SRC" in env:
+            if env and "AV1_SRC" in env and not replaced:
+                replaced.append(True)
                 src = Path(env["AV1_SRC"])
                 Path(str(src).split(av1batch.QUARANTINE[1])[0]).write_bytes(b"new")
             return r

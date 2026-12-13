@@ -1,0 +1,103 @@
+# Runs tests/ on every pull request and every push to main.
+#
+# Runners: Windows is the main target (Python 3.8, the minimum the README and setup-windows.ps1
+# accept, and 3.12, what setup-windows.ps1 -Install puts in). One Linux job on 3.8 runs the tests
+# Windows skips (the README's sh restore example). macOS is left out: its only own test path is the
+# same sh restore, and macOS minutes cost ten times Linux minutes in a private repository.
+#
+# ffmpeg: a BtbN build (the source the README names for Linux/WSL; libsvtav1, libx264, aac) is put
+# on each runner and given to the tests through AV1BATCH_FFDIR, so the real-ffmpeg trial runs instead
+# of being skipped. FFMPEG_BRANCH picks BtbN's rolling build of one release branch rather than master;
+# BtbN keeps only the newest release branches, so when the download fails, move it to a newer one.
+# The job summary gives unittest's totals (skipped=N); each skipped test and its reason is in the log.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FFMPEG_BRANCH: "9.1"
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python: "3.8"
+          - os: windows-latest
+            python: "3.12"
+          # pinned: setup-python has Python 3.8 builds for Ubuntu up to 24.04
+          - os: ubuntu-24.04
+            python: "3.8"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "ffmpeg-n$env:FFMPEG_BRANCH-latest-win64-gpl-$env:FFMPEG_BRANCH"
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$name.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
+          "AV1BATCH_FFDIR=$(Join-Path $env:RUNNER_TEMP "$name\bin")" >> $env:GITHUB_ENV
+
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          curl -sSfL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n$FFMPEG_BRANCH-latest-linux64-gpl-$FFMPEG_BRANCH.tar.xz" \
+            | tar xJ --strip-components=1 -C "$RUNNER_TEMP/ffmpeg"
+          echo "AV1BATCH_FFDIR=$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_ENV"
+
+      - name: Check ffmpeg
+        shell: bash
+        run: |
+          "$AV1BATCH_FFDIR/ffmpeg" -hide_banner -version | sed -n 1p
+          "$AV1BATCH_FFDIR/ffprobe" -hide_banner -version | sed -n 1p
+          encoders=$("$AV1BATCH_FFDIR/ffmpeg" -hide_banner -encoders)
+          for e in libsvtav1 libx264 aac; do  # each one: the real-ffmpeg trial needs all three
+            echo "$encoders" | grep -E "^ [A-Z.]{6} $e " || { echo "::error::ffmpeg has no $e encoder"; exit 1; }
+          done
+
+      # The other-volume tests run where the folder below is on another volume than the temp
+      # folder (tmpfs on Linux); otherwise they skip and say so.
+      - name: Run tests
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then other=/dev/shm/av1batch-other; else other="$RUNNER_TEMP/av1batch-other"; fi
+          mkdir -p "$other"
+          export AV1BATCH_TEST_OTHER_VOLUME="$other"
+          set +e
+          python -m unittest discover -s tests -v > "$RUNNER_TEMP/test-output.txt" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/test-output.txt"
+          {
+            echo "### ${{ matrix.os }} / Python ${{ matrix.python }}"
+            echo
+            echo '```'
+            grep -E '^(Ran |OK|FAILED)' "$RUNNER_TEMP/test-output.txt"
+            echo '```'
+            echo
+            echo "Each skipped test and its reason: the log of the Run tests step."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
