@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_file_loss import SRC_BYTES, Tmp, fake_ffmpeg, fake_probe, state_rows  # noqa: E402
+from test_file_loss import SRC_BYTES, Tmp, as_ffmpeg, fake_ffmpeg, fake_probe, state_rows  # noqa: E402
 import av1batch  # noqa: E402
 
 GB = 10 ** 9
@@ -51,7 +51,7 @@ class Run(Tmp):
         patches = [mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]),
                    mock.patch.object(av1batch.subprocess, "run", self.ff),
                    mock.patch.object(av1batch, "probe", probe),
-                   mock.patch.object(av1batch, "run_ffmpeg", ffmpeg),
+                   mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(ffmpeg)),
                    mock.patch.object(av1batch, "extract_covers", lambda *a: []),
                    mock.patch.object(av1batch, "decode_errors", lambda *a: None)]
         if volumes:
@@ -472,7 +472,7 @@ class ArchiveOutcome(Run):
         out = io.StringIO()
         with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]), \
                 mock.patch.object(av1batch, "probe", fake_probe), \
-                mock.patch.object(av1batch, "run_ffmpeg", fake_ffmpeg), \
+                mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(fake_ffmpeg)), \
                 mock.patch.object(av1batch, "extract_covers", lambda *a: []), \
                 mock.patch.object(av1batch, "decode_errors", lambda *a: None), redirect_stdout(out):
             av1batch.main()
@@ -716,11 +716,14 @@ class RestoreDocs:
 
     def test_fails_closed_without_changing_anything(self):
         out = self.write(self.root / "sub" / "clip.mkv", b"av1 output")
-        cases = {"no record": None, "deleted": "deleted", "size differs": "size"}
+        # source (PR #33 review 1, finding 8): the original stayed at its own path, here the very file at dst
+        cases = {"no record": None, "deleted": "deleted", "size differs": "size", "source": "source"}
         for name, kind in cases.items():
             with self.subTest(name):
                 if kind == "deleted":
                     self.led.record("sub/clip.mkv", "deleted", "", 10)
+                elif kind == "source":
+                    self.led.record("sub/clip.mkv", "source", out, out.stat().st_size)
                 elif kind == "size":
                     p = self.original("sub/clip.mkv", b"orig" * 100)
                     p.write_bytes(b"replaced")  # another file now at the recorded place

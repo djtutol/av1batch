@@ -4,10 +4,11 @@ Read this when the user asks where an original is, wants one back, or wants to u
 
 ## Find it: `<root>/.av1batch/originals.tsv`
 
-- Tab separated. Read the first four columns: path, `deleted`|`backup`|`archive`, location, source bytes. Newer rows have a fifth column (a modification time the script uses; it may be empty).
+- Tab separated. Read the first four columns: path, `deleted`|`backup`|`archive`|`source`, location, source bytes. Newer rows have a fifth column (a modification time the script uses; it may be empty).
 - The last row for a path is current.
 - Use it, not a guessed `_orig` or archive path, when telling the user where an original is or how to restore it.
 - An archive conflict leaves the original in the backup folder, and the record says `backup`.
+- `source`: the source gave errors while read (or could not be checked for them), so under `--delete-original` the original was left at its own path. Nothing needs restoring; the output is beside it (`output=` in its `state.tsv` note). Do not give the restore steps for it.
 - Files converted before this record existed: read the log's `original:` and `archive:` lines.
 
 ## Restore it

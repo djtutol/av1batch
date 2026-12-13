@@ -130,7 +130,7 @@ def reachable(path):
 
 
 def read_ledger():
-    """originals.tsv from av1batch: rel -> (deleted|backup|archive, path, size); the last row per rel counts."""
+    """originals.tsv from av1batch: rel -> (deleted|backup|archive|source, path, size); the last row per rel counts."""
     out = {}
     try:
         for line in open(os.path.join(WORK, "originals.tsv"), encoding="utf-8"):
@@ -181,7 +181,7 @@ def originals(converted, ledger, backups):
             if not reachable(path):
                 add("unknown", size)
             elif os.path.isfile(path) and os.path.getsize(path) == rec_size:  # another file there is not it
-                add("kept" if where == "backup" else "archived", size, path)
+                add("kept" if where in ("backup", "source") else "archived", size, path)  # source: left in place
             else:
                 add("missing", size)
             continue

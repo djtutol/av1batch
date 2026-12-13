@@ -5,6 +5,7 @@ Read this when the user asks how a run is going, what it saved, or what failed. 
 ## Log: `av1batch.log`
 
 - Show the last lines: the current `[i/N] file` line, then `done:`, `skip:` or `FAIL` lines.
+- A `note: errors reading the source` line after a `done:` line: see "Report back" in `SKILL.md`. Each run lists, near its start, the files converted in earlier runs from a source with errors reading it, and marks a recorded path where it no longer finds the file (`not found at this recorded path`).
 - A background run's outcome is the `Result:` line after `=== run start (pid <pid>)` with its PID; earlier runs' lines above it are not this run's.
 
 ## Per-file results: `state.tsv`
@@ -13,7 +14,7 @@ Tab separated: path, status, source bytes, output bytes, ratio, encode seconds, 
 
 Status values:
 
-- `done`: converted.
+- `done`: converted. A note with `source_errors=<lines> original=<source|backup> output=<path>` after `out_md5=` means the source gave errors while read (`source_errors=unchecked`: they could not be checked): the output may be missing parts of it, and the original was kept (`source`: at its own path despite `--delete-original`; `backup`: in the backup folder as usual).
 - `skip_av1`: already AV1.
 - `skip_ratio`: not worth it.
 - `skip_noprobe`: unreadable.

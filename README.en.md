@@ -88,7 +88,7 @@ Once the one-file trial looks good. `D:\Videos` stands for your folder. Nothing 
    python av1batch.py D:\Videos --detach
    ```
    `--detach` starts the conversion as a background process apart from the terminal and waits until that run holds the folder's lock and has opened its log (the encoder test before that can take a minute or two). Then it prints the PID and where the log (`<folder>\.av1batch\av1batch.log`) and the output file (`<folder>\.av1batch\run.out`) are, and returns 0. That 0 means the conversion is under way, not that it succeeded: the outcome is the last `Result:` line below `=== run start (pid <PID>)` with that PID in the log. The run keeps going when the terminal closes, and a path with spaces needs only one pair of quotes, as in `'D:\My Videos'`. If the run ends before it converts (another run on the folder, no encoder), it shows that output and exit code instead; if it cannot confirm the start within 5 minutes, it says `Could not confirm that the background run started` and returns 1.
-   To free the space, decide yourself once you have checked the outputs: adding `--delete-original` deletes each verified original (VR originals are still kept). This cannot be undone.
+   To free the space, decide yourself once you have checked the outputs: adding `--delete-original` deletes each verified original (VR originals, and originals of files whose source gave errors while read or could not be checked for them, are still kept). This cannot be undone.
 
 - Stop after the current file: `New-Item D:\Videos\.av1batch\STOP`. Resume: run the same command again.
 - Progress: `Get-Content D:\Videos\.av1batch\av1batch.log -Tail 20 -Wait`.
@@ -97,7 +97,9 @@ Linux, WSL and macOS work the same with `python3` and paths such as `/mnt/d/Vide
 
 ## Restore an original
 
-`<folder>\.av1batch\originals.tsv` records where each original is. Columns: the original's path, `backup`/`archive`/`deleted`, location, size; with several lines for one file, the **last** one is current. The commands below take only lines whose first column is exactly the given path, check that a file of the recorded size is at the recorded location, move the output aside to `<name>.av1.mkv`, and move the original back. If anything cannot be confirmed, or a target already exists, they stop without overwriting anything. This also works when the original has the output's name (an H.264 `clip.mkv`).
+`<folder>\.av1batch\originals.tsv` records where each original is. Columns: the original's path, `backup`/`archive`/`deleted`/`source`, location, size; with several lines for one file, the **last** one is current. The commands below take only lines whose first column is exactly the given path, check that a file of the recorded size is at the recorded location, move the output aside to `<name>.av1.mkv`, and move the original back. If anything cannot be confirmed, or a target already exists, they stop without overwriting anything. This also works when the original has the output's name (an H.264 `clip.mkv`).
+
+Do not use these commands for an original whose state is `source`: the source gave errors while read, so the original was left at its own path and there is nothing to restore, and its output may have another name such as `<name>.av1.mkv`. The commands go on only when the state is `backup` or `archive`, and otherwise stop without changing anything.
 
 Change only the `$root` and `$rel` lines, then paste the whole block into PowerShell.
 
@@ -109,7 +111,7 @@ Change only the `$root` and `$rel` lines, then paste the whole block into PowerS
   $row  = Get-Content -LiteralPath $list -Encoding UTF8 |
           Where-Object { ($_ -split "`t")[0] -ceq $rel } | Select-Object -Last 1
   $f = @(if ($row) { $row -split "`t" })
-  if ($f.Count -lt 4 -or $f[1] -eq 'deleted' -or -not (Test-Path -LiteralPath $f[2] -PathType Leaf) -or
+  if ($f.Count -lt 4 -or $f[1] -notin 'backup', 'archive' -or -not (Test-Path -LiteralPath $f[2] -PathType Leaf) -or
       (Get-Item -LiteralPath $f[2]).Length -ne [long]$f[3]) { throw "original not confirmed; nothing changed: $row" }
   $orig  = $f[2]
   $dst   = Join-Path $root $rel.Replace('/', '\')
@@ -129,7 +131,8 @@ On Linux, WSL and macOS change `root` and `rel`. The recorded location must be a
   rel='sub/clip.mkv'        # the original's path: first column of state.tsv, / separated
   row=$(awk -F'\t' -v r="$rel" '$1 == r' "$root/.av1batch/originals.tsv" | tail -n 1)
   where=$(printf '%s\n' "$row" | cut -f2); orig=$(printf '%s\n' "$row" | cut -f3); size=$(printf '%s\n' "$row" | cut -f4)
-  if [ -z "$row" ] || [ "$where" = deleted ] || [ ! -f "$orig" ] || [ "$(wc -c < "$orig")" -ne "$size" ]; then
+  if [ -z "$row" ] || { [ "$where" != backup ] && [ "$where" != archive ]; } || [ ! -f "$orig" ] ||
+     [ "$(wc -c < "$orig")" -ne "$size" ]; then
     echo "original not confirmed; nothing changed: $row" >&2; exit 1
   fi
   dst="$root/$rel"; out="${dst%.*}.mkv"; aside="${dst%.*}.av1.mkv"
@@ -143,6 +146,7 @@ On Linux, WSL and macOS change `root` and `rel`. The recorded location must be a
 - Moved on with `--archive-dir`: the record says `archive` and the full archive path, the same as the log's `archive: <file> -> <path>` line.
 - If the archive step could not move it (another file of that name already there, not enough space), the original stays in the backup folder and the record stays `backup` (log: `archive: kept on backup disk`). If a new file took its name meanwhile, the original is kept as `<name>.av1arch-<token>` and the record names that file. A same-named file in the archive folder is then not this original.
 - `deleted` means `--delete-original` removed it; it cannot be restored. Files converted before this record existed: use the log's `original:` line and any `archive:` line after it.
+- `source` means the source gave errors while read, so the original was left at its own path despite `--delete-original`. It is at the recorded location: there is nothing to restore. The output is beside it (`output=` in the `state.tsv` note). The commands above stop on this state.
 
 ## Reading the space report
 
@@ -151,7 +155,7 @@ At the end of a run, `Space this run` counts only this run's files and keeps thr
 | Line | Meaning | Kind |
 |---|---|---|
 | `video size: A -> B (C smaller)` | originals minus outputs, wherever the originals went | from file sizes |
-| `originals:` | `deleted`, `kept in <backup>`, or `moved on to <archive>` | checked at the end |
+| `originals:` | `deleted`, `kept in <backup>`, `left in place` (errors reading the source), or `moved on to <archive>` | checked at the end |
 | `drive of ...: expected ..., observed ...` | one line per drive involved (folder, backup, archive); a drive holding several of them is counted once | `expected` from file sizes; `observed` is free space measured at start and end |
 
 Example: 10 GB shrinks to 4 GB. The video is 6 GB smaller, but with the original kept on the same drive the drive has 4 GB *less* free (`expected -4.00 GB`). Deleting the original gives `+6.00 GB`; a backup on another drive gives `+6.00 GB` on the folder's drive and `-10.00 GB` on the backup drive. `observed` also includes anything else written to that drive meanwhile. A drive that cannot be seen from here (an archive drive not mounted in WSL) is shown as `not available`, not guessed.
@@ -164,17 +168,44 @@ A folder run ends with one line on this run's files (on screen and as the last l
 Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
 ```
 
-`, N not started` is added when `--limit`, `STOP` or low free space left files undone, `(N failed in earlier runs, not retried: add --retry-failed)` when files that failed before were left out, and `(N files of 1,000,000 bytes or less left out)` when small video files were left out; both together share one pair of brackets, separated by `;`.
+`, N not started` is added when `--limit`, `STOP` or low free space left files undone, `(N failed in earlier runs, not retried: add --retry-failed)` when files that failed before were left out, `(N converted from a source with errors reading it, original(s) kept)` when such a file was converted in this run, `(N converted without a check for errors reading the source, original(s) kept)` when a file was converted whose check could not be finished, `(N converted in earlier runs from a source with errors reading it, listed at the start)` for those of earlier runs, and `(N files of 1,000,000 bytes or less left out)` when small video files were left out; several share one pair of brackets, separated by `;`.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | ran to the end and no file failed in this run. Skipped files, files left by a stop and earlier failures that were not retried still give 0 |
+| 0 | ran to the end, and in this run no file failed and no file was converted from a source that gave errors while read or could not be checked for them. Skipped files, files left by a stop and earlier failures that were not retried still give 0 |
 | 1 | could not start: no usable encoder, another run on the same folder, an `--archive-dir` problem and the like. `--check-encoder` gives 1 when no encoder works |
 | 2 | wrong options or arguments |
 | 3 | ran to the end, but at least one file failed in this run (`fail` in `state.tsv`). `--try` gives 3 when it could not convert the file |
+| 4 | ran to the end with no failed file, but in this run a file was converted from a source that gave errors while read, or whose check for them could not be finished; its original is kept ([Sources that give errors while read](#sources-that-give-errors-while-read)). With a failed file too, 3. `--try` gives 4 when it made the output and the check came out that way |
 | 130 | interrupted with Ctrl+C |
 
 `--detach` returns 0 once the background run holds the lock and is converting; a run that ends before that gives its own exit code, and a start not confirmed within 5 minutes gives 1. The conversion's outcome is the log's `Result:` line.
+
+## Sources that give errors while read
+
+ffmpeg can finish an encode and exit 0 while leaving out the parts of a source it could not read. The output check compares frame counts only when the source's header gives one (an MKV usually does not), so a shorter output can pass it. So when the **last successful attempt**, the encode that made the output, gave any line ffmpeg wrote at `-loglevel error` while reading or decoding the source, or those lines could not be checked to the end, av1batch does this.
+
+- av1batch counts the lines from ffmpeg's output while it encodes. The same text goes to that file's log in `.av1batch/logs/`, but the check does not open the log again, so another program holding the log open, or removing it, does not change the outcome. If ffmpeg's output could not be read to its end, that is taken as "not checked", not as no errors.
+- Lines not counted: those from the encoder and the output side, SVT-AV1's settings (`Svt[info]`), the progress lines, and lines worded exactly as ffmpeg words them when the GPU cannot decode a 10-bit H.264 source and ffmpeg decodes it on the CPU instead: `[h264 @ …] Hardware is lacking required capabilities`, `[h264 @ …] Failed setup for format cuda: hwaccel initialisation returned error.`, and the same `cuarray` line (seen on an RTX 4060 with ffmpeg n9.1). Any other error line in the same log still counts.
+- For a file tried again, only the lines of the last attempt, the one that made the output, count. Errors in a failed earlier attempt only (GPU decode, NVENC) do not make this case.
+- The file is still converted, so files with light errors that converted before (broadcast recordings, for example) do not become failures.
+- Even with `--delete-original`, its original is neither deleted nor replaced: it stays at its own path. The output is `<name>.mkv`; when the original is an `.mkv` of that name, the output goes to `<name>.av1.mkv` (then `<name>.av1 (2).mkv` and so on), as `--try` names its outputs. `originals.tsv` records `source`.
+- An exception: a VR original goes to the backup folder despite `--delete-original` unless `--delete-vr-original` is given, and so it does in this case too, recorded as `original=backup`.
+- The default backup and `--archive-dir` move the original as before; the notes below are there so you know before deleting the backup.
+- An original left at its own path and its output are not moved by `--collect-vr` (`collect: <file> left in place: ...`) and not deleted as duplicates by `--delete-dups` (`dup: kept <file> ...`), whether left in this run or an earlier one. Other copies with the same content are handled by the usual rules.
+- Log: after the file's `done:` line, `note: errors reading the source: ffmpeg reported N lines (first: ...; log: ...)`, or `note: errors reading the source could not be checked (...)`; with `--delete-original` also `original: kept at <original> (not deleted despite --delete-original: errors reading the source)` (`... could not be checked)` when not checked).
+- `state.tsv`: status `done`, with `source_errors=<lines, or unchecked> original=<source|backup> output=<output path>` after `out_md5=…` in the note.
+- Outcome: the `Result:` line's brackets get `N converted from a source with errors reading it, original(s) kept`, or for files not checked `N converted without a check for errors reading the source, original(s) kept`, and with no failed file the run ends with exit code 4. `--try` makes the same check, prints the `note:` and ends with 4.
+- A later run does not convert the file again (it is `done`) and leaves the original where it is. Every run (`--dry-run` too) lists such files near the start and adds `N converted in earlier runs from a source with errors reading it, listed at the start` to the `Result:` brackets. Earlier runs' files do not change the exit code.
+- That list looks at the recorded paths when it is given: a missing output gets `(not found at this recorded path)`, and a missing original left in place `original not found at its recorded path <path>`. It does not look for files moved elsewhere.
+- The list comes on every run as long as the file's row is in `state.tsv`: also after you have played the output and deleted the original yourself, when it says the original was not found. No option takes a file off the list.
+
+Not caught (as tested with synthetic videos):
+
+- Damage in streams copied as they are (audio, subtitles, attachments): they are not decoded during the encode, so nothing reaches the log. A 40-second MP4 with only its audio damaged ended `done`. The start, middle and end test decode catches such damage only where it reads.
+- What is caught depends on the decode path. Encoding with NVENC (the default when `--encoder auto` picks NVENC), a supported codec is decoded on the GPU. An MKV with part of some slices damaged and a TS with its last video packet damaged gave error lines with CPU decode (SVT, `--no-hwdec`) but none with GPU decode, so they were not caught.
+- Damage ffmpeg passes over without an error line. The damaged video packets tried (MKV, MP4) and an MKV cut short (`File ended prematurely`) all gave error lines, but not every kind of damage was tried.
+- The other way round, a TS recording that starts mid-stream, whose frames before the first keyframe cannot be decoded (`non-existing PPS`, `no frame!`), is caught: those frames are missing from the output, so its original is kept.
 
 ## VR originals
 
@@ -190,7 +221,7 @@ The log line `VR by name (<name>)` or `VR by resolution (<w>x<h>)` says which ru
 - `--encoder auto` (default): at run start, a 0.5 s test encode of a generated picture. NVENC if it works, else SVT-AV1 (CPU, about 4x slower). The choice and the reason go to the log (`encoder choice:`). If neither works it stops and says what to fix.
 - `--dry-run` and `--find-dups` stay quick: they go by ffmpeg's encoder list, without a test encode.
 - `--encoder nvenc` or `--encoder svt` is used as given, with no test and no fallback.
-- When `auto` picks NVENC and the ffmpeg build also has `libsvtav1`, a file whose NVENC encode ends with an ffmpeg error is encoded again with SVT in the same run, in folder runs and `--try` alike. The log says `retrying with libsvtav1 (CPU)`, and the `encoder choice:` line ends with `a file NVENC cannot encode is tried again with libsvtav1 (CPU)`. A file whose output fails the check is not encoded again; if SVT fails too, the file is recorded as `fail` as before. This SVT retry stops at the first error decoding the source (ffmpeg `-xerror`), so a damaged source fails instead of becoming a shorter output. If the build has no `libsvtav1`, a failed NVENC encode says so and what to do. The usual case is a 4:2:2 or 4:4:4 source (camcorders, screen recordings, editing intermediates): AV1 NVENC on an RTX 4060 refused both.
+- When `auto` picks NVENC and the ffmpeg build also has `libsvtav1`, a file whose NVENC encode ends with an ffmpeg error is encoded again with SVT in the same run, in folder runs and `--try` alike. The log says `retrying with libsvtav1 (CPU)`, and the `encoder choice:` line ends with `a file NVENC cannot encode is tried again with libsvtav1 (CPU)`. A file whose output fails the check is not encoded again; if SVT fails too, the file is recorded as `fail` as before. This SVT retry uses ffmpeg `-xerror`: when ffmpeg ends abnormally on an error decoding the source, the file is recorded as `fail` and its original stays. Damage in copied streams (audio, subtitles) and in the container is not all checked. `--encoder svt` given by the user and NVENC encodes do not stop this way; [Sources that give errors while read](#sources-that-give-errors-while-read) applies to them instead. If the build has no `libsvtav1`, a failed NVENC encode says so and what to do. The usual case is a 4:2:2 or 4:4:4 source (camcorders, screen recordings, editing intermediates): AV1 NVENC on an RTX 4060 refused both.
 - SVT encodes 4:2:0 only, so a 4:2:2 or 4:4:4 source becomes 4:2:0: less colour detail, the same bit depth up to 10-bit. This holds for the fallback and for `--encoder svt`. Once such a file is converted (`done`, or a `--try` output), the log says `note: source pixel format <format> is not 4:2:0`; skipped and failed files get no note. Originals are kept in the backup folder by default; if you need their colour detail (for editing), do not use `--delete-original`.
 - Hardware: NVIDIA RTX 40 series or newer for AV1 NVENC. RTX 30 and older have no AV1 encoder. AMD (RX 7000 and newer) and Intel (Arc, recent integrated GPUs) have AV1 hardware encoders, but av1batch does not use them yet; on those PCs it converts with SVT on the CPU.
 

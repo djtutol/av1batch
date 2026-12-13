@@ -52,6 +52,7 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
 - 큰 파일부터 처리하고, 중간에 멈춰도 다시 실행하면 이어서 처리합니다.
 - 샘플을 먼저 인코딩해 보고, 용량이 충분히 줄지 않을 파일은 건너뜁니다.
 - 변환본의 코덱, 길이, 트랙 수, 프레임 수를 확인하고 실제로 디코딩해 본 뒤에만 원본을 옮기거나 지웁니다.
+- 변환본을 만든 인코딩에서 ffmpeg 가 원본을 읽다가 오류 줄을 남겼거나 그 확인을 끝내지 못한 파일은 변환하되, `--delete-original` 이어도 원본을 지우지 않고 알립니다([원본을 읽다 난 오류](#원본을-읽다-난-오류)).
 - 원본은 기본으로 지우지 않고 `<폴더>_orig` 로 옮겨 둡니다. 지우는 것은 옵션을 붙였을 때뿐이고, VR 원본은 그때도 보존합니다. 다른 드라이브로 옮겨 둘 수도 있습니다.
 - 쓸 수 있는 인코더를 짧은 시험 인코딩으로 확인해 NVIDIA GPU(NVENC)나 CPU(SVT-AV1)를 자동으로 고릅니다.
 - 끝나면 영상 크기가 줄어든 양과 디스크 여유 공간의 실제 변화를 따로 보여 줍니다.
@@ -94,11 +95,13 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
    python av1batch.py D:\Videos --detach
    ```
    `--detach` 는 변환을 터미널과 떨어진 백그라운드 프로세스로 띄우고, 그 실행이 폴더의 잠금을 잡고 로그를 열 때까지 기다린 뒤(그 전의 인코더 시험에 1~2분 걸릴 수 있음) PID 와 로그(`<폴더>\.av1batch\av1batch.log`)·출력 파일(`<폴더>\.av1batch\run.out`) 위치를 보여 주고 0 으로 돌아옵니다. 이 0 은 변환이 시작됐다는 뜻이지 변환이 성공했다는 뜻이 아닙니다. 최종 결과는 로그에서 그 PID 의 `=== run start (pid <PID>)` 줄 아래 마지막 `Result:` 줄로 확인합니다. 터미널을 닫아도 계속 돌고, 경로에 공백이 있으면 `'D:\My Videos'` 처럼 따옴표로 한 번만 감싸면 됩니다. 같은 폴더의 다른 실행이 있거나 인코더가 없어 변환 전에 끝나면 그 출력과 종료 코드를 대신 보여 주고, 5분 안에 시작을 확인하지 못하면 `Could not confirm that the background run started` 와 함께 1 로 끝납니다.
-   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요. `--delete-original` 을 더하면 검증을 통과한 원본을 지웁니다(VR 원본은 그래도 보존). 되돌릴 수 없습니다.
+   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요. `--delete-original` 을 더하면 검증을 통과한 원본을 지웁니다(VR 원본과, 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일의 원본은 그래도 보존). 되돌릴 수 없습니다.
 
 ### 원본 되돌리기
 
-원본이 지금 어디 있는지는 `<폴더>\.av1batch\originals.tsv` 에 적혀 있습니다. 열은 원본의 경로, 상태(`backup`·`archive`·`deleted`), 원본 위치, 크기이고, 한 파일에 줄이 여러 개면 **마지막 줄**이 지금 위치입니다. 아래 명령은 첫 열이 정확히 같은 줄만 골라 그 위치에 크기가 같은 파일이 있는지 확인한 뒤, 변환본을 `<이름>.av1.mkv` 로 비켜 두고 원본을 제자리로 옮깁니다. 확인되지 않거나 대상에 이미 파일이 있으면 아무것도 덮어쓰지 않고 멈춥니다. 원본이 `clip.mkv` 처럼 변환본과 이름이 같아도 됩니다.
+원본이 지금 어디 있는지는 `<폴더>\.av1batch\originals.tsv` 에 적혀 있습니다. 열은 원본의 경로, 상태(`backup`·`archive`·`deleted`·`source`), 원본 위치, 크기이고, 한 파일에 줄이 여러 개면 **마지막 줄**이 지금 위치입니다. 아래 명령은 첫 열이 정확히 같은 줄만 골라 그 위치에 크기가 같은 파일이 있는지 확인한 뒤, 변환본을 `<이름>.av1.mkv` 로 비켜 두고 원본을 제자리로 옮깁니다. 확인되지 않거나 대상에 이미 파일이 있으면 아무것도 덮어쓰지 않고 멈춥니다. 원본이 `clip.mkv` 처럼 변환본과 이름이 같아도 됩니다.
+
+상태가 `source` 인 원본에는 아래 명령을 쓰지 마세요. 원본을 읽다 오류가 나서 원래 경로에 그대로 둔 원본이라 되돌릴 것이 없고, 변환본은 `<이름>.av1.mkv` 같은 다른 이름일 수 있습니다. 아래 명령은 상태가 `backup` 이나 `archive` 일 때만 진행하고, 그 밖에는 아무것도 바꾸지 않고 멈춥니다.
 
 `$root` 와 `$rel` 두 줄만 바꿔 PowerShell 에 통째로 붙여 넣습니다.
 
@@ -110,7 +113,7 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
   $row  = Get-Content -LiteralPath $list -Encoding UTF8 |
           Where-Object { ($_ -split "`t")[0] -ceq $rel } | Select-Object -Last 1
   $f = @(if ($row) { $row -split "`t" })
-  if ($f.Count -lt 4 -or $f[1] -eq 'deleted' -or -not (Test-Path -LiteralPath $f[2] -PathType Leaf) -or
+  if ($f.Count -lt 4 -or $f[1] -notin 'backup', 'archive' -or -not (Test-Path -LiteralPath $f[2] -PathType Leaf) -or
       (Get-Item -LiteralPath $f[2]).Length -ne [long]$f[3]) { throw "원본을 확인하지 못해 아무것도 바꾸지 않음: $row" }
   $orig  = $f[2]
   $dst   = Join-Path $root $rel.Replace('/', '\')
@@ -130,7 +133,8 @@ Linux·WSL·macOS 에서는 `root` 와 `rel` 만 바꿔 붙여 넣습니다. 기
   rel='sub/clip.mkv'        # 원본의 경로: state.tsv 첫 열, / 로 구분
   row=$(awk -F'\t' -v r="$rel" '$1 == r' "$root/.av1batch/originals.tsv" | tail -n 1)
   where=$(printf '%s\n' "$row" | cut -f2); orig=$(printf '%s\n' "$row" | cut -f3); size=$(printf '%s\n' "$row" | cut -f4)
-  if [ -z "$row" ] || [ "$where" = deleted ] || [ ! -f "$orig" ] || [ "$(wc -c < "$orig")" -ne "$size" ]; then
+  if [ -z "$row" ] || { [ "$where" != backup ] && [ "$where" != archive ]; } || [ ! -f "$orig" ] ||
+     [ "$(wc -c < "$orig")" -ne "$size" ]; then
     echo "원본을 확인하지 못해 아무것도 바꾸지 않음: $row" >&2; exit 1
   fi
   dst="$root/$rel"; out="${dst%.*}.mkv"; aside="${dst%.*}.av1.mkv"
@@ -144,6 +148,7 @@ Linux·WSL·macOS 에서는 `root` 와 `rel` 만 바꿔 붙여 넣습니다. 기
 - `--archive-dir` 로 옮겨졌으면 기록은 `archive` 와 아카이브 쪽 전체 경로입니다. 로그의 `archive: <파일> -> <경로>` 줄과 같습니다.
 - 아카이브에 이름이 같은 다른 파일이 있거나 공간이 모자라 옮기지 못하면 원본은 백업 폴더에 남고 기록도 `backup` 그대로입니다(로그 `archive: kept on backup disk`). 그 사이 새 파일이 원래 이름을 차지했다면 원본은 `<이름>.av1arch-<번호>` 로 남고, 기록도 그 이름입니다. 아카이브 폴더의 같은 이름 파일은 이때 이 원본이 아닙니다.
 - `deleted` 는 `--delete-original` 로 지운 원본이라 되돌릴 수 없습니다. 이 기록 파일이 생기기 전에 변환한 파일은 로그의 `original:` 줄과 그 뒤의 `archive:` 줄로 찾습니다.
+- `source` 는 원본을 읽다 오류가 나서 `--delete-original` 이어도 원본을 제자리에 둔 경우입니다. 원본은 기록된 위치(원래 경로)에 있으니 되돌릴 것이 없습니다. 변환본은 그 옆에 있습니다(`state.tsv` 메모의 `output=`). 위 명령은 이 상태에서 멈춥니다.
 
 ## 준비물
 
@@ -164,7 +169,7 @@ ffmpeg 위치는 이렇게 정합니다.
    - `--encoder nvenc`·`--encoder svt` 로 정하면 시험 없이 그대로 씁니다. 그 인코더가 ffmpeg 에 없을 때만 바로 종료합니다. 파일이 줄줄이 실패로 기록되지 않게 하기 위해서입니다.
    - 자동 선택이 NVENC 를 고르고 ffmpeg 에 `libsvtav1` 도 있으면, NVENC 인코딩이 ffmpeg 오류로 끝난 파일을 같은 실행 안에서 SVT 로 한 번 더 인코딩합니다(폴더 변환과 `--try` 모두). 로그에 `retrying with libsvtav1 (CPU)` 가 남고, `encoder choice:` 줄 끝에 `a file NVENC cannot encode is tried again with libsvtav1 (CPU)` 가 붙습니다. 출력 검증에서 실패한 파일은 다시 인코딩하지 않습니다. SVT 도 실패하면 전처럼 `fail` 로 기록합니다.
      - 흔한 경우는 4:2:2·4:4:4 원본(캠코더, 화면 녹화, 편집용 중간 파일)입니다. RTX 4060 의 AV1 NVENC 는 둘 다 받지 않았습니다.
-     - 이 SVT 재시도는 원본 디코딩 오류가 처음 나는 곳에서 멈춥니다(ffmpeg `-xerror`). 손상된 원본은 짧아진 출력이 되지 않고 `fail` 로 남습니다. 직접 준 `--encoder svt` 와 NVENC 인코딩은 이렇게 멈추지 않습니다.
+     - 이 SVT 재시도는 ffmpeg `-xerror` 를 씁니다. ffmpeg 가 원본 디코딩 오류로 비정상 종료하면 `fail` 로 남기고 원본을 둡니다. 복사하는 스트림(오디오·자막)과 컨테이너의 손상을 모두 검사하지는 않습니다. 직접 준 `--encoder svt` 와 NVENC 인코딩은 이렇게 멈추지 않고, 대신 [원본을 읽다 난 오류](#원본을-읽다-난-오류)를 따릅니다.
      - ffmpeg 에 `libsvtav1` 이 없으면 NVENC 가 실패한 파일에 그 사실과 할 일(`--check-encoder` 로 확인, `libsvtav1` 이 든 빌드를 `AV1BATCH_FFDIR` 로 지정, `--retry-failed --encoder svt`)을 한 줄로 알립니다.
      - 알려진 한계: SVT 재시도 중에는 진행 패널이 실패한 NVENC 시도의 속도와 진행률을 보여 줍니다.
 4. SVT(`libsvtav1`)는 4:2:0 만 인코딩하므로 4:2:2·4:4:4 원본은 4:2:0 으로 바뀝니다. 색 정보가 줄고, 비트 깊이는 10-bit 까지 그대로입니다. 자동 대체와 `--encoder svt` 모두 그렇습니다. 그런 파일이 변환되면(`done`, `--try` 는 출력이 생긴 뒤) 로그에 `note: source pixel format <형식> is not 4:2:0` 이 남습니다. 건너뛰거나 실패한 파일, 회색조 원본, ffprobe 가 픽셀 형식을 주지 않는 원본에는 남지 않습니다.
@@ -454,9 +459,35 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
    - 프레임 수(±1%)
    - 앞·중간·끝 디코딩
    - 용량 비율(`--max-ratio`, 기본 0.85)
-5. 통과하면 `<이름>.mkv` 로 확정하고(수정 시각 보존) 원본을 옮기거나 지웁니다. 변환본을 먼저 확정하므로 중간에 죽어도 둘 다 잃지 않습니다.
+5. 통과하면 `<이름>.mkv` 로 확정하고(수정 시각 보존) 원본을 옮기거나 지웁니다. 변환본을 먼저 확정하므로 중간에 죽어도 둘 다 잃지 않습니다. 마지막 성공 시도에서 원본을 읽다 난 오류 줄이 있거나 그 확인을 끝내지 못한 파일은 `--delete-original` 이어도 원본을 지우지 않습니다(아래).
 
 실패하거나 검증을 통과하지 못하면 임시 파일만 지우고 원본은 그대로 둡니다.
+
+### 원본을 읽다 난 오류
+
+ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 인코딩을 끝내며 0 을 돌려줄 수 있습니다. 위 검증의 프레임 수 비교는 원본 헤더에 프레임 수가 있을 때만 하므로(MKV 는 보통 없음) 짧아진 출력이 검증을 통과할 수 있습니다. 그래서 변환본을 만든 **마지막 성공 시도**의 인코딩에서 ffmpeg 가 원본을 읽거나 디코딩하다 남긴 오류 줄(`-loglevel error`)이 하나라도 있거나, 그 줄을 끝까지 확인하지 못했으면 이렇게 합니다.
+
+- 오류 줄은 av1batch 가 인코딩하는 동안 ffmpeg 의 출력에서 셉니다. 같은 내용이 그 파일 로그(`.av1batch/logs/`)에 남지만, 판정에 로그 파일을 다시 열지 않으므로 다른 프로그램이 로그를 열고 있거나 지워도 판정은 같습니다. ffmpeg 의 출력을 끝까지 읽지 못했으면 오류가 없다고 보지 않고 "확인하지 못함" 으로 다룹니다.
+- 세지 않는 줄: 인코더·출력 쪽 줄, SVT-AV1 의 설정 출력(`Svt[info]`), 진행 줄, 그리고 GPU 가 10-bit H.264 를 디코드하지 못해 ffmpeg 가 CPU 디코드로 넘어갈 때 남기는 정확히 이 문구의 줄들입니다: `[h264 @ …] Hardware is lacking required capabilities`, `[h264 @ …] Failed setup for format cuda: hwaccel initialisation returned error.`, 같은 문구의 `cuarray` 줄(RTX 4060, ffmpeg n9.1 에서 확인). 같은 로그에 다른 오류 줄이 함께 있으면 그 줄은 셉니다.
+- 다시 시도한 파일은 변환본을 만든 마지막 시도의 줄만 셉니다. 실패한 앞 시도(GPU 디코드 시도, NVENC 시도)에만 오류가 있었으면 이 경우가 아닙니다.
+- 변환은 그대로 합니다. 가벼운 오류가 있는 방송 녹화본처럼 전부터 변환되던 파일이 실패로 바뀌지 않게 하기 위해서입니다.
+- `--delete-original` 이어도 원본을 지우거나 변환본으로 교체하지 않고 제자리에 둡니다. 변환본은 `<이름>.mkv` 이고, 원본도 `.mkv` 라 이름이 겹치면 `--try` 와 같은 규칙으로 `<이름>.av1.mkv`(있으면 `<이름>.av1 (2).mkv` …)에 둡니다. `originals.tsv` 에는 `source` 로 남습니다.
+- 예외: VR 원본은 `--delete-vr-original` 이 없으면 `--delete-original` 이어도 원래 백업 폴더로 가므로, 이 경우에도 백업으로 옮기고 `original=backup` 으로 남깁니다.
+- 기본 백업과 `--archive-dir` 는 전과 같이 원본을 옮깁니다. 나중에 백업을 지우기 전에 알 수 있도록 아래처럼 표시합니다.
+- 제자리에 둔 원본과 그 변환본은 `--collect-vr` 가 옮기지 않고(`collect: <파일> left in place: ...`), `--delete-dups` 가 중복으로 지우지 않습니다(`dup: kept <파일> ...`). 이번 실행과 이전 실행에서 남긴 것 모두 그렇습니다. 같은 내용의 다른 사본은 지금 규칙대로 다룹니다.
+- 로그: 그 파일의 `done:` 줄 뒤에 `note: errors reading the source: ffmpeg reported N lines (first: ...; log: ...)` 를 남깁니다. 확인하지 못했으면 `note: errors reading the source could not be checked (...)` 입니다. `--delete-original` 이면 `original: kept at <원본> (not deleted despite --delete-original: errors reading the source)`(확인하지 못했으면 `... could not be checked)`)도 남깁니다.
+- `state.tsv`: 상태는 `done` 이고, 메모에 `out_md5=…` 뒤로 `source_errors=<줄 수, 확인하지 못했으면 unchecked> original=<source|backup> output=<변환본 경로>` 가 붙습니다.
+- 결과: `Result:` 줄 괄호에 `N converted from a source with errors reading it, original(s) kept`, 확인하지 못한 파일은 `N converted without a check for errors reading the source, original(s) kept` 가 붙고, 이번 실행에 실패한 파일이 없으면 종료 코드 4 로 끝납니다([종료 코드](#종료-코드와-마지막-줄)). `--try` 도 같은 판정으로 `note:` 를 남기고 4 로 끝납니다.
+- 다시 실행하면 그 파일은 `done` 이라 다시 변환하지 않고 원본도 그대로 둡니다. 실행할 때마다(`--dry-run` 포함) 시작 부분에 그런 파일의 목록을 다시 보여 주고, `Result:` 줄 괄호에 `N converted in earlier runs from a source with errors reading it, listed at the start` 를 붙입니다. 이전 실행의 이 경우는 종료 코드에 넣지 않습니다.
+- 그 목록은 알릴 때 파일이 기록된 경로에 있는지 확인합니다. 변환본이 없으면 `(not found at this recorded path)`, 제자리에 둔 원본이 없으면 `original not found at its recorded path <경로>` 라고 적습니다. 옮겨진 파일을 찾아 짐작하지는 않습니다.
+- 이 목록은 그 파일의 `state.tsv` 기록이 남아 있는 한 실행마다 나옵니다. 변환본을 재생해 확인하고 원본을 직접 지운 뒤에도 계속 나오고, 그때는 원본을 찾지 못했다고 적습니다. 목록에서 빼는 옵션은 없습니다.
+
+잡지 못하는 경우(합성 영상으로 확인한 범위):
+
+- 그대로 복사하는 스트림(오디오, 자막, 첨부)의 손상. 인코딩 중에 디코딩하지 않으므로 로그에 남지 않습니다. 오디오만 손상된 40초 MP4 는 `done` 이었습니다. 앞·중간·끝 디코딩 검증이 손상 위치를 지나면 걸리지만 그 밖은 놓칩니다.
+- 디코드 경로에 따라 잡히는 것이 다릅니다. NVENC 로 인코딩할 때(`--encoder auto` 가 NVENC 를 고르면 이것이 기본) 지원하는 코덱은 GPU 로 디코드합니다. 슬라이스 일부만 손상된 MKV 와 마지막 영상 패킷이 손상된 TS 는 CPU 디코드(SVT, `--no-hwdec`)에서는 오류 줄을 남겼지만 GPU 디코드에서는 남기지 않아 걸리지 않았습니다.
+- ffmpeg 가 오류 줄 없이 넘어가는 손상. 시험한 영상 패킷 손상(MKV, MP4)과 끝이 잘린 MKV(`File ended prematurely`)는 모두 오류 줄을 남겼지만, 모든 손상 유형을 시험하지는 않았습니다.
+- 반대로, 녹화 중간부터 시작해 첫 키프레임 전 프레임을 디코딩하지 못하는 TS 녹화본(`non-existing PPS`, `no frame!`)은 이 경우로 잡힙니다. 그 프레임이 실제로 출력에서 빠지므로 원본을 남깁니다.
 
 ### 공간 변화 읽기
 
@@ -465,7 +496,7 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 | 줄 | 뜻 | 성격 |
 |---|---|---|
 | `video size: A -> B (C smaller)` | 원본과 변환본 크기의 차이. 원본을 어디에 두든 같음 | 파일 크기로 계산 |
-| `originals:` | 원본이 어디로 갔는지: 지움(`deleted`), 백업 폴더에 보관(`kept in`), `--archive-dir` 로 옮김(`moved on to`) | 끝날 때 확인 |
+| `originals:` | 원본이 어디로 갔는지: 지움(`deleted`), 백업 폴더에 보관(`kept in`), 원본을 읽다 오류가 나서 제자리에 둠(`left in place`), `--archive-dir` 로 옮김(`moved on to`) | 끝날 때 확인 |
 | `drive of ...: expected ..., observed ...` | 관련 드라이브(변환 폴더, 백업, 아카이브)마다 한 줄. 같은 드라이브는 한 번만 셈 | `expected` 는 파일 크기로 계산한 예상, `observed` 는 시작과 끝의 여유 공간 측정값 |
 
 예를 들어 원본 10 GB 가 4 GB 로 줄어도, 원본을 같은 드라이브의 `<폴더>_orig` 에 보관하면 영상은 6 GB 줄었지만 드라이브 여유 공간은 4 GB 줄어듭니다(`expected -4.00 GB`). 원본을 지우면 `+6.00 GB`, 백업이 다른 드라이브면 변환 폴더 드라이브 `+6.00 GB`, 백업 드라이브 `-10.00 GB` 입니다.
@@ -528,14 +559,15 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
 ```
 
-`--limit`·`STOP`·여유 공간 부족으로 멈춰 남은 파일이 있으면 `, N not started` 가, 이전 실행에서 실패해 이번에 다시 시도하지 않은 파일이 있으면 `(N failed in earlier runs, not retried: add --retry-failed)` 가, 1,000,000 바이트 이하라서 빠진 영상 파일이 있으면 `(N files of 1,000,000 bytes or less left out)` 이 붙습니다. 둘 다 있으면 한 괄호 안에 `;` 로 이어 적습니다.
+`--limit`·`STOP`·여유 공간 부족으로 멈춰 남은 파일이 있으면 `, N not started` 가, 이전 실행에서 실패해 이번에 다시 시도하지 않은 파일이 있으면 `(N failed in earlier runs, not retried: add --retry-failed)` 가, 원본을 읽다 오류가 난 파일을 변환했으면 `(N converted from a source with errors reading it, original(s) kept)` 가, 그 확인을 끝내지 못한 파일을 변환했으면 `(N converted without a check for errors reading the source, original(s) kept)` 가, 이전 실행에서 그렇게 변환한 파일이 있으면 `(N converted in earlier runs from a source with errors reading it, listed at the start)` 가, 1,000,000 바이트 이하라서 빠진 영상 파일이 있으면 `(N files of 1,000,000 bytes or less left out)` 이 붙습니다. 여럿이면 한 괄호 안에 `;` 로 이어 적습니다.
 
 | 종료 코드 | 뜻 |
 |---|---|
-| 0 | 끝까지 실행했고 이번 실행에서 실패한 파일이 없음. 건너뛴 파일, 멈춰서 남은 파일, 다시 시도하지 않은 이전 실패가 있어도 0 |
+| 0 | 끝까지 실행했고 이번 실행에서 실패한 파일도, 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일도 없음. 건너뛴 파일, 멈춰서 남은 파일, 다시 시도하지 않은 이전 실패가 있어도 0 |
 | 1 | 시작하지 못함: 쓸 수 있는 인코더 없음, 같은 폴더의 다른 실행, `--archive-dir` 조건 등. `--check-encoder` 는 쓸 수 있는 인코더가 없을 때 1 |
 | 2 | 옵션이나 인자가 잘못됨 |
 | 3 | 끝까지 실행했지만 이번 실행에서 실패한 파일(`state.tsv` 의 `fail`)이 하나 이상 있음. `--try` 는 그 파일을 변환하지 못했을 때 3 |
+| 4 | 끝까지 실행했고 실패한 파일은 없지만, 이번 실행에서 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일을 변환함(원본은 남김, [원본을 읽다 난 오류](#원본을-읽다-난-오류)). 실패한 파일도 있으면 3. `--try` 는 출력을 만들었지만 같은 판정이었을 때 4 |
 | 130 | Ctrl+C 로 중단 |
 
 `--detach` 는 백그라운드 실행이 잠금을 잡고 변환을 시작하면 0 으로 돌아옵니다. 변환 전에 끝난 실행은 그 실행의 종료 코드를, 시작을 5분 안에 확인하지 못하면 1 을 냅니다. 변환의 결과는 로그의 `Result:` 줄에 있습니다.
@@ -553,7 +585,7 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 | `--skip-codec` | `hevc` | 이 코덱 원본은 건드리지 않음. `none` 이면 모두 변환 |
 | `--max-ratio` | 0.85 | 출력이 원본의 이 비율보다 크면 원본 유지 |
 | `--backup-dir` | `<root>_orig` | 원본(삭제하지 않는 경우) 백업 위치 |
-| `--delete-original` | 꺼짐 | 검증 통과 시 원본 삭제 (VR 제외) |
+| `--delete-original` | 꺼짐 | 검증 통과 시 원본 삭제 (VR 과 원본을 읽다 오류가 난 파일 제외) |
 | `--delete-vr-original` | 꺼짐 | VR 원본도 삭제 |
 | `--archive-dir` | 없음 | 백업된 원본을 옮길 Windows 폴더 (Windows·WSL) |
 | `--min-free-gb` | 30 | 여유 공간이 이보다 작아지면 멈춤 |
