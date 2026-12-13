@@ -743,6 +743,19 @@ def build_cmd(args, src, tmp, info, vs, sample_at=None, covers=(), strict=False)
     return cmd
 
 
+def strict_check_cmd(src, vs):
+    """Decode the source's video stream once more on the CPU, all of it, with -err_detect explode, writing nothing: run
+    before an original is deleted or replaced, when the encode gave no error reading the source. The stricter decoder
+    reports damage the encode's decode passes over without a line (common in HEVC, #37). In the encode itself it would
+    drop each frame it reports from the output (#37), so it runs apart from it. ffmpeg can still exit 0 after such
+    errors: count the lines (source_errors), not only the exit code."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-stats", "-stats_period", "5",
+           "-err_detect", "explode"]
+    if src.suffix.lower() in {".avi", ".wmv", ".flv"}:  # read as the encode reads it (build_cmd)
+        cmd += ["-fflags", "+genpts"]
+    return cmd + ["-i", str(src), "-map", f"0:{vs['index']}", "-f", "null", "-"]
+
+
 def estimate_ratio(args, src, info, vs, dur):
     """Encode 3 x 20 s video-only samples; predict output/original size ratio."""
     if not dur or dur < 300:
@@ -795,9 +808,10 @@ def decode_errors(path, dur, hwdec):
 
 
 # lines of an encode log that are not about reading the source: the encoder and the output side, and SVT-AV1's
-# settings, which it prints as Svt[info] lines whatever ffmpeg's log level
+# settings, which it prints as Svt[info] lines whatever ffmpeg's log level; and the discard muxer of the strict check
+# (strict_check_cmd), whose "[null @" lines are timestamp notes, as decode_errors has them
 NOT_SOURCE = ("frame=", "Svt[", "[libsvtav1 @", "[av1_nvenc @", "[out#", "[vost#", "[enc:", "Last message repeated",
-              "av1batch:")
+              "av1batch:", "[null @")
 # what ffmpeg (n9.1, RTX 4060) writes when the GPU cannot decode a sound 10-bit H.264 source, which it then decodes on
 # the CPU, all of it: these exact lines only, so any other line of the h264 decoder still counts
 HWDEC_FALLBACK = re.compile(r"\[h264 @ (0x)?[0-9a-fA-F]+\] (Hardware is lacking required capabilities"
@@ -1901,7 +1915,8 @@ def main():
     ap.add_argument("--backup-dir", type=Path, help="where originals go (default: <root>_orig)")
     ap.add_argument("--delete-original", action="store_true",
                     help="delete originals instead of moving them (an original to delete is decoded on the CPU, also with "
-                         "nvenc, and kept if that gives errors; damage that gives no error line is not caught: README)")
+                         "nvenc, and if that gives no error, once more with -err_detect explode; it is kept if either "
+                         "gives errors. Damage that gives no error line in either is not caught: README)")
     ap.add_argument("--delete-vr-original", action="store_true",
                     help="with --delete-original, delete VR originals too (default: VR originals are moved to backup)")
     ap.add_argument("--archive-dir", metavar="WINPATH",
@@ -2368,13 +2383,28 @@ def main():
             outcome(rel, "skip_ratio", size, out_size, secs)
             continue
 
+        # errors reading the source: the output may lack part of it, so its original is neither deleted nor replaced
+        # (or the encode could not be checked for them): it stays at its own path despite --delete-original
+        n_err, first_err, checked = source_errors(used_log)
+        err_log = used_log
+        if delete and not n_err and checked:
+            # an original to delete or replace, from an encode with no error reading the source: decoded once more
+            # with -err_detect explode (#37). Its error lines, or a check that did not end with exit code 0 and all of
+            # ffmpeg's messages read, keep the original as the encode's own errors do
+            err_log = log.with_suffix(".check.log")
+            say("    strict check (--delete-original): decoding the video once more on the CPU (-err_detect explode)")
+            try:
+                check_rc = run_ffmpeg(strict_check_cmd(src, vs), err_log)
+            except KeyboardInterrupt:
+                tmp.unlink(missing_ok=True)
+                say("\nInterrupted. Partial output removed; re-run to resume.")
+                sys.exit(130)
+            n_err, first_err, checked = source_errors(err_log)
+            checked = checked and (check_rc == 0 or n_err > 0)
         st = src.stat()
         os.utime(tmp, (st.st_atime, st.st_mtime))
         # the output's bytes, so --delete-dups can later tell it from another file of its name and size
         out_hash = md5_file(tmp)
-        # errors reading the source: the output may lack part of it, so its original is neither deleted nor replaced
-        # (or the encode could not be checked for them): it stays at its own path despite --delete-original
-        n_err, first_err, checked = source_errors(used_log)
         flagged = n_err > 0 or not checked
         why_kept = "errors reading the source" + ("" if n_err else " could not be checked")
         keep = delete and flagged
@@ -2454,7 +2484,7 @@ def main():
             say(f"    {chroma_note(vs)}")
         note = f"out_md5={out_hash}"
         if flagged:
-            say(f"    {source_errors_note(n_err, first_err, used_log, checked)}")
+            say(f"    {source_errors_note(n_err, first_err, err_log, checked)}")
             source_errors_done += n_err > 0
             unchecked_done += not n_err
             note += (f" source_errors={n_err or 'unchecked'} original={'source' if keep else 'backup'} "

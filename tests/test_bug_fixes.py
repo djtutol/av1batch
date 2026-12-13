@@ -1,7 +1,8 @@
 """Regression tests for bug issues #9 (exit code when a file fails), #10 (detached runs with spaces in the
 path), #17 (VR taken from a 'vr' anywhere in the path), #27 (small files left out without a word), #28 (4:2:2
-and 4:4:4 sources failing on NVENC), #31 (a source with read errors replaced by a shorter output) and #34 (damage the
-GPU decoder passes over without an error line), on synthetic files in a temp folder.
+and 4:4:4 sources failing on NVENC), #31 (a source with read errors replaced by a shorter output), #34 (damage the
+GPU decoder passes over without an error line) and #37 (damage the CPU decoder passes over without one unless given
+-err_detect explode), on synthetic files in a temp folder.
 
 ffmpeg/ffprobe are replaced by stubs, except in the one detached run that starts a real background process and the
 classes that need real ffmpeg (skipped without it).
@@ -1524,6 +1525,172 @@ class GpuDecodeDamage(Run):
         self.assertNotIn("CPU decode (", self.log())
 
 
+# what real ffmpeg (N-122095, -loglevel error) wrote for the strict check (-err_detect explode) of an HEVC MP4 whose
+# video packets 1-15 had all but the first third of each payload zeroed: the encode's decode wrote no line for it, and
+# this check exited 0 (#37). The "[null @" lines are the discard muxer's, and not counted
+EXPLODE_LOG = ("[vist#0:0/hevc @ 000001f550b19f00] [dec:hevc @ 000001f550bfee80] Decoding error: Invalid data found "
+               "when processing input\r\n"
+               "    Last message repeated 14 times\r\n"
+               "[null @ 000001f552bf8fc0] Application provided invalid, non monotonically increasing dts to muxer in "
+               "stream 0: 15 >= 12\r\n"
+               "frame=  120 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.03 bitrate=N/A speed=16.6x "
+               "elapsed=0:00:00.24    \r\n")
+
+
+class StrictDecoderOnly:
+    """A stand-in ffmpeg for #37: a file whose name has 'silent' has damage that the encode's decode writes no line for,
+    as the HEVC decoder does for some damage, and the strict check (-err_detect explode) writes EXPLODE_LOG for it and
+    exits 0. 'failcheck': the strict check exits 1 with no line. 'broken': the encode itself writes BROKEN_LOG.
+    interrupt: a Ctrl+C in the strict check of a file whose name has it.
+    calls: (file name, 'check' or 'encode') of each run."""
+    strict_check = True
+
+    def __init__(self, interrupt=None):
+        self.calls, self.interrupt = [], interrupt
+
+    def __call__(self, cmd, logfile):
+        src = Path(cmd[cmd.index("-i") + 1])
+        if "-err_detect" in cmd:
+            self.calls.append((src.name, "check"))
+            if self.interrupt and self.interrupt in src.name:
+                raise KeyboardInterrupt
+            write_log(cmd, logfile, EXPLODE_LOG if "silent" in src.name else "")
+            return 1 if "failcheck" in src.name else 0
+        self.calls.append((src.name, "encode"))
+        write_log(cmd, logfile, BROKEN_LOG if "broken" in src.name else SOUND_LOG)
+        Path(cmd[-1]).write_bytes(b"\0" * 100_000)
+        return 0
+
+    def runs(self, name):
+        return [k for n, k in self.calls if n == name]
+
+
+class StrictCheck(Run):
+    """#37: damage the encode's decode writes no line for (common in HEVC) let --delete-original delete or replace the
+    original. An original the run deletes or replaces, from an encode with no error reading the source, is now decoded
+    once more with -err_detect explode; its lines, or a check that fails without one, keep the original at its own path
+    as the encode's own errors do (#31's path: source_errors, originals.tsv 'source', exit code 4, listed again later).
+    ffmpeg can exit 0 after such errors: the lines decide. Runs that delete no original run no such check."""
+
+    def setUp(self):
+        super().setUp()
+        self.ffmpeg = StrictDecoderOnly()
+
+    def run_folder(self, *extra, ffmpeg=None):
+        return self.main(self.root, "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=ffmpeg or self.ffmpeg,
+                         probe=av1_probe)
+
+    def test_damage_only_the_strict_check_reports_keeps_its_original_and_the_rest_convert(self):
+        for opts in (("--encoder", "svt", "--delete-original"), ("--delete-original",)):  # auto picks NVENC here
+            with self.subTest(opts):
+                self.root = self.tmp / "-".join(opts) / "Videos"
+                self.ffmpeg.calls.clear()
+                mkv = self.write(self.root / "a silent.mkv", SRC_BYTES + b"a")
+                mp4 = self.write(self.root / "b silent.mp4", SRC_BYTES + b"b")
+                c, d = self.write(self.root / "c.mkv", SRC_BYTES + b"c"), self.write(self.root / "d.mp4", SRC_BYTES)
+                before = {p: sha(p) for p in (mkv, mp4)}
+                codes = []
+                for run in range(2):
+                    codes.append(self.run_folder(*opts))
+                    for p, h in before.items():  # at the same path, the same bytes, after each run
+                        self.assertTrue(p.is_file(), f"{p.name} gone after run {run + 1}:\n{self.log()}")
+                        self.assertEqual(sha(p), h, f"{p.name} changed after run {run + 1}")
+                self.assertEqual(codes, [av1batch.SOURCE_ERRORS_EXIT, None])
+                for p in (mkv, mp4, c, d):  # each encoded once and checked once; the second run neither
+                    self.assertEqual(self.ffmpeg.runs(p.name), ["encode", "check"], p.name)
+                rows = {r[0]: r for r in state_rows(self.root)}
+                self.assertRegex(rows[mkv.name][6], r"^out_md5=[0-9a-f]{32} source_errors=1 original=source "
+                                                    r"output=a silent\.av1\.mkv$")
+                self.assertRegex(rows[mp4.name][6], r" source_errors=1 original=source output=b silent\.mkv$")
+                self.assertEqual({k: v[0] for k, v in ledger(self.root).items()},
+                                 {mkv.name: "source", mp4.name: "source", c.name: "deleted", d.name: "deleted"})
+                self.assertEqual(c.read_bytes(), b"\0" * 100_000)  # replaced by its output, as before
+                self.assertFalse(d.exists())
+                for name in (c.name, d.name):
+                    self.assertNotIn("source_errors", rows[name][6])
+                first, second = self.log().split("=== run start")[1:]
+                self.assertEqual(first.count("    strict check (--delete-original): decoding the video once more on "
+                                             "the CPU (-err_detect explode)\n"), 4)
+                self.assertIn(f"original: kept at {mkv} (not deleted despite --delete-original: errors reading the "
+                              "source)", first)
+                self.assertIn("note: errors reading the source: ffmpeg reported 1 line (first: [vist#0:0/hevc @ "
+                              "000001f550b19f00] [dec:hevc @ 000001f550bfee80] Decoding error: Invalid data found when "
+                              "processing input; log: ", first)
+                self.assertIn("a silent.mkv.check.log). The output may be missing parts", first)
+                self.assertIn("Result: 4 converted, 0 skipped, 0 failed (2 converted from a source with errors reading "
+                              "it, originals kept); exit code 4", first)
+                self.assertIn("2 files converted in earlier runs from a source with errors reading it", second)
+                self.assertIn("b silent.mkv: 1 error line; original kept at b silent.mp4\n", second)
+
+    def test_a_check_that_fails_without_a_line_keeps_the_original_as_unchecked(self):
+        src = self.write(self.root / "x failcheck.mkv", SRC_BYTES)
+        self.assertEqual(self.run_folder("--encoder", "svt", "--delete-original"), av1batch.SOURCE_ERRORS_EXIT)
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertRegex(state_rows(self.root)[-1][6], r" source_errors=unchecked original=source "
+                                                       r"output=x failcheck\.av1\.mkv$")
+        log = self.log()
+        self.assertIn("(not deleted despite --delete-original: errors reading the source could not be checked)", log)
+        self.assertIn("(1 converted without a check for errors reading the source, original kept); exit code 4", log)
+
+    def test_an_encode_with_errors_keeps_its_original_without_the_check(self):
+        src = self.write(self.root / "broken silent.mkv", SRC_BYTES)
+        self.assertEqual(self.run_folder("--encoder", "svt", "--delete-original"), av1batch.SOURCE_ERRORS_EXIT)
+        self.assertEqual(self.ffmpeg.runs(src.name), ["encode"])  # kept already: the encode's 3 lines
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertRegex(state_rows(self.root)[-1][6], r" source_errors=3 original=source ")
+        self.assertNotIn("strict check", self.log())
+
+    def test_no_check_where_no_original_is_deleted(self):
+        # the default backup, a VR original without --delete-vr-original, --try: as on main, no check, and the silent
+        # damage is not caught (the original is backed up or left as it is)
+        b = self.write(self.root / "b silent.mp4", SRC_BYTES + b"b")
+        self.assertIsNone(self.run_folder("--encoder", "svt"))
+        vr = self.write(self.root / "VR" / "c silent.mkv", SRC_BYTES + b"c")
+        self.assertIsNone(self.run_folder("--encoder", "svt", "--delete-original"))
+        self.assertEqual((self.tmp / "Videos_orig" / "b silent.mp4").read_bytes(), SRC_BYTES + b"b")
+        self.assertEqual((self.tmp / "Videos_orig" / "VR" / "c silent.mkv").read_bytes(), SRC_BYTES + b"c")
+        t = self.write(self.tmp / "t silent.mp4", SRC_BYTES)
+        self.assertEqual(self.main("--try", t, "--encoder", "svt", ffmpeg=self.ffmpeg, probe=av1_probe), 0)
+        self.assertEqual([k for _, k in self.ffmpeg.calls], ["encode"] * 3)
+        self.assertNotIn("strict check", self.log() + self.out)
+        self.assertEqual(sorted(p.name for p in (self.root / ".av1batch" / "logs").iterdir()),
+                         ["VR__c silent.mkv.log", "b silent.mp4.log"])
+
+    def test_delete_dups_leaves_an_original_the_check_kept(self):
+        src = self.write(self.root / "z" / "silent.ts", SRC_BYTES)
+        self.assertEqual(self.run_folder("--encoder", "svt", "--delete-original"), av1batch.SOURCE_ERRORS_EXIT)
+        self.write(self.root / "copy.ts", SRC_BYTES)  # the same bytes, at a shallower path: the copy kept by rank
+        self.assertIsNone(self.run_folder("--find-dups"))
+        for _ in range(2):
+            self.run_folder("--encoder", "svt", "--delete-dups", "--delete-original", ffmpeg=fake_ffmpeg_sound)
+            self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertIn("dup: kept z/silent.ts (same as copy.ts): original kept for errors reading the source",
+                      self.log())
+        self.assertNotIn("dup: deleted z/silent.ts", self.log())
+
+    def test_interrupted_in_the_check_removes_the_output_and_leaves_the_original(self):
+        src = self.write(self.root / "a silent.mkv", SRC_BYTES)
+        code = self.run_folder("--encoder", "svt", "--delete-original", ffmpeg=StrictDecoderOnly(interrupt="silent"))
+        self.assertEqual(code, 130)
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertEqual(list(self.root.rglob("*" + av1batch.TMP_SUFFIX)), [])
+        self.assertEqual([r[1] for r in state_rows(self.root)], [])
+        self.assertIn("Interrupted. Partial output removed; re-run to resume.", self.log())
+
+    def test_the_check_command_and_what_counts(self):
+        vs = {"index": 2}
+        cmd = av1batch.strict_check_cmd(Path("a.mp4"), vs)
+        self.assertEqual(cmd[1:], ["-hide_banner", "-nostdin", "-loglevel", "error", "-stats", "-stats_period", "5",
+                                   "-err_detect", "explode", "-i", "a.mp4", "-map", "0:2", "-f", "null", "-"])
+        self.assertEqual(av1batch.strict_check_cmd(Path("a.AVI"), vs)[8:12],
+                         ["-err_detect", "explode", "-fflags", "+genpts"])
+        seen = [0, "", False]
+        for line in re.split(r"[\r\n]", EXPLODE_LOG):
+            av1batch.count_source_error(seen, line.strip())
+        self.assertEqual(seen[:2], [1, "[vist#0:0/hevc @ 000001f550b19f00] [dec:hevc @ 000001f550bfee80] Decoding "
+                                       "error: Invalid data found when processing input"])
+
+
 class FailingPipe:
     """A child's stderr pipe whose reads fail (OSError) once `after` bytes have been read, or at its end when after is
     None (the child has finished and exited 0 by then)."""
@@ -1962,6 +2129,84 @@ class GpuDecodeDamageRealFFmpeg(Tmp):
                          {"sound.mp4": "deleted", "intact.mkv": "deleted"})
         self.assertFalse((self.root / "intact.av1.mkv").exists())  # the output took the original's name, in place
         for name in ("slice.av1.mkv", "partial.mkv", "sound.mkv", "intact.mkv"):
+            self.assertEqual(av1batch.main_video(av1batch.probe(self.root / name))["codec_name"], "av1")
+
+
+def has_encoder(name):
+    r = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True)
+    return any(line.split()[1:2] == [name] for line in r.stdout.splitlines())
+
+
+@unittest.skipUnless(FFMPEG and FFPROBE, "needs ffmpeg and ffprobe (PATH or AV1BATCH_FFDIR)")
+class StrictCheckRealFFmpeg(Tmp):
+    """#37 with real ffmpeg, the whole script as a user runs it (--encoder svt --delete-original): an HEVC MKV whose
+    last video packet has all but the first third of its payload zeroed, and an MP4 of the same stream with packets
+    1-15 zeroed that way, give no error line when decoded as the encode decodes them; -err_detect explode writes error
+    lines for both and still exits 0 (ffmpeg N-122095 and n9.1). Their originals are now kept at their own path; a
+    sound HEVC MKV and a sound H.264 MP4 are converted and their originals deleted as before. Skipped without libx265
+    (to make the HEVC files)."""
+
+    def setUp(self):
+        super().setUp()
+        if not has_encoder("libx265"):
+            self.skipTest("needs an ffmpeg with libx265 (to make the HEVC sources)")
+        self.root = self.tmp / "Videos"
+        self.root.mkdir()
+        src = ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=2", "-f", "lavfi", "-i",
+               "sine=frequency=440:sample_rate=48000:duration=2"]
+        good = self.root / "sound.mkv"
+        subprocess.run([FFMPEG, "-v", "error", *src, "-c:v", "libx265", "-preset", "veryfast", "-crf", "13", "-pix_fmt",
+                        "yuv420p", "-g", "60", "-x265-params", "pools=4:log-level=error", "-c:a", "aac", str(good)],
+                       check=True)
+        subprocess.run([FFMPEG, "-v", "error", *src, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt",
+                        "yuv420p", "-c:a", "aac", str(self.root / "h264.mp4")], check=True)
+        packets = json.loads(subprocess.run(
+            [FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pos,size", "-of", "json",
+             str(good)], capture_output=True, text=True, check=True).stdout)["packets"]
+
+        def zeroed(which):
+            data = bytearray(good.read_bytes())
+            for p in which:
+                start, size = int(p["pos"]) + 4, int(p["size"])  # past the 4-byte block header
+                data[start + size // 3:start + size] = bytes(size - size // 3)
+            return bytes(data)
+        (self.root / "last.mkv").write_bytes(zeroed(packets[-1:]))
+        front = self.tmp / "front.mkv"
+        front.write_bytes(zeroed(packets[1:16]))
+        subprocess.run([FFMPEG, "-v", "error", "-i", str(front), "-map", "0", "-c", "copy",
+                        str(self.root / "front.mp4")], check=True)
+        self.damaged = {n: (self.root / n).read_bytes() for n in ("last.mkv", "front.mp4")}
+        for p in self.root.iterdir():  # above the floor for a folder run
+            self.assertGreater(p.stat().st_size, av1batch.MIN_BYTES, p.name)
+
+    def test_damage_only_explode_reports_keeps_its_original_and_sound_files_convert(self):
+        for name in self.damaged:  # the shape of #37: no line without explode; lines, and still exit code 0, with it
+            path = self.root / name
+            vs = av1batch.main_video(av1batch.probe(path))
+            plain = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-i", str(path), "-map",
+                                    f"0:{vs['index']}", "-f", "null", "-"], capture_output=True, text=True)
+            self.assertEqual((plain.returncode, plain.stderr), (0, ""), name)
+            strict = subprocess.run(av1batch.strict_check_cmd(path, vs), capture_output=True, text=True)
+            self.assertEqual(strict.returncode, 0, name)
+            self.assertIn("Invalid data found when processing input", strict.stderr, name)
+        r = subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), str(self.root), "--encoder", "svt",
+                            "--preset", "12", "--delete-original", "--skip-codec", "none", "--no-estimate",
+                            "--min-free-gb", "0", "--max-ratio", "2"],  # sizes of so short a file are not the point
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+        for name, data in self.damaged.items():  # before: last.mkv replaced by its output, front.mp4 deleted
+            self.assertEqual((self.root / name).read_bytes(), data, f"{name}:\n{r.stdout}")
+        self.assertEqual(r.returncode, av1batch.SOURCE_ERRORS_EXIT, r.stdout + r.stderr)
+        self.assertIn("Result: 4 converted, 0 skipped, 0 failed (2 converted from a source with errors reading it, "
+                      "originals kept); exit code 4", r.stdout)
+        rows = {r[0]: r for r in state_rows(self.root)}
+        self.assertRegex(rows["last.mkv"][6], r" source_errors=\d+ original=source output=last\.av1\.mkv$")
+        self.assertRegex(rows["front.mp4"][6], r" source_errors=\d+ original=source output=front\.mkv$")
+        for name in ("sound.mkv", "h264.mp4"):
+            self.assertEqual(rows[name][1], "done")
+            self.assertNotIn("source_errors", rows[name][6])
+        self.assertFalse((self.root / "h264.mp4").exists())  # deleted, as before
+        self.assertFalse((self.root / "sound.av1.mkv").exists())  # the output took the original's name, in place
+        for name in ("last.av1.mkv", "front.mkv", "sound.mkv", "h264.mkv"):
             self.assertEqual(av1batch.main_video(av1batch.probe(self.root / name))["codec_name"], "av1")
 
 
