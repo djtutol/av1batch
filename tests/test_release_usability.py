@@ -928,6 +928,79 @@ class ArchiveSchedules(ArchiveOutcome):
         t = status(self.root)["totals"]
         self.assertEqual((t["kept_files"], t["missing_files"]), (1, 0))
 
+    def overlapping_passes(self, more_runs):
+        """#23: the archive pass the run starts with starts late, after the conversion has moved the original into the
+        backup folder, so it and the pass after the conversion both take the backup's name. The archive refuses each
+        time and, each time, a new file (new1, new2, ...) takes the name meanwhile: the original and new1 stay set
+        aside under .av1arch- names. more_runs later runs with the archive add a conflict each (new2, ...)."""
+        self.word = "CONFLICT"
+        real_ps, real_archive, real_move = self.powershell, av1batch.archive_backups, av1batch.move_to_backup
+        moved, passes, written = threading.Event(), [], []
+
+        def conflict_and_replace(cmd, *a, env=None, **kw):
+            r = real_ps(cmd, *a, env=env, **kw)
+            if env and "AV1_SRC" in env:
+                written.append(b"new%d" % (len(written) + 1))
+                Path(env["AV1_SRC"].split(av1batch.QUARANTINE[1])[0]).write_bytes(written[-1])
+            return r
+
+        def late_first_pass(*a):
+            passes.append(a)
+            if len(passes) == 1:
+                moved.wait(10)  # it lists the backup folder only once the conversion's original is there
+            return real_archive(*a)
+
+        def move(src, dst):
+            ok = real_move(src, dst)
+            if dst.parent.name == "sub":
+                moved.set()
+            return ok
+        self.powershell = conflict_and_replace
+        with mock.patch.object(av1batch, "archive_backups", late_first_pass), \
+                mock.patch.object(av1batch, "move_to_backup", move):
+            self.convert()
+        self.assertEqual(len(passes), 2)
+        for _ in range(more_runs):
+            self.convert()  # nothing to convert: its one pass sets the file at the name aside, and a new one comes
+        self.powershell = real_ps
+        self.word = "OK"
+        return self.root.with_name("Videos_orig") / "sub" / "clip.mkv", written
+
+    def test_overlapping_archive_passes_then_the_original_gets_its_name_back(self):
+        # whichever set-aside file is listed first, the next run gives the name to the one originals.tsv names
+        for more_runs in (0, 1):
+            for original_last in (True, False):
+                with self.subTest(more_runs=more_runs, original_last=original_last):
+                    self.root = self.tmp / f"{more_runs}-{original_last}" / "Videos"
+                    self.write(self.root / "sub" / "clip.mkv", SRC_BYTES)
+                    bak, written = self.overlapping_passes(more_runs)
+                    aside = sorted(p for p in bak.parent.iterdir() if av1batch.QUARANTINE[1] in p.name)
+                    self.assertEqual(len(aside), 2 + more_runs)  # the original and new1 (new2, ... from later runs)
+                    where, path = ledger(self.root)["sub/clip.mkv"][:2]
+                    self.assertEqual(where, "backup")
+                    self.assertIn(Path(path), aside)
+                    self.assertEqual(Path(path).read_bytes(), SRC_BYTES)
+                    self.assertEqual(bak.read_bytes(), written[-1])
+                    bak.unlink()  # the name is free again
+                    kept = sorted(p.read_bytes() for p in bak.parent.iterdir())
+                    self.assertEqual(kept, sorted([SRC_BYTES] + written[:-1]))
+                    real_rglob = Path.rglob
+
+                    def rglob(path, pattern, *a, **kw):  # the set-aside files, the original listed last or first
+                        found = list(real_rglob(path, pattern, *a, **kw))
+                        if pattern != "*.av1*-*":
+                            return iter(found)
+                        return iter(sorted(found, key=lambda q: (q.read_bytes() == SRC_BYTES) == original_last))
+                    with mock.patch.object(Path, "rglob", rglob):
+                        self.main(self.root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0")
+                    self.assertEqual(bak.read_bytes(), SRC_BYTES)
+                    self.assertEqual(ledger(self.root)["sub/clip.mkv"][:2], ["backup", str(bak)])
+                    self.assertEqual(sorted(p.read_bytes() for p in bak.parent.iterdir()), kept)  # no bytes lost
+                    self.assertEqual(sum(av1batch.QUARANTINE[1] in p.name for p in bak.parent.iterdir()),
+                                     1 + more_runs)  # the new files stay set aside, their name being taken
+                    t = status(self.root)["totals"]
+                    self.assertEqual((t["kept_files"], t["missing_files"]), (1, 0))
+
     def test_panel_does_not_take_a_wrong_size_file_for_the_original(self):
         self.word = "CONFLICT"
         self.convert()

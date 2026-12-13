@@ -177,6 +177,10 @@ class Originals:
             self.record(h[0], where, dst, size, mtime_ns)
             return h[0]
 
+    def holds(self, path):
+        """True when a record says an original is in the backup at path."""
+        return self.norm(path) in self.held
+
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
 NAME_KEY = re.compile(r"(?<![a-z])([a-z]{2,})[-_ ]?(\d{2,5})(?!\d)", re.I)
@@ -327,11 +331,16 @@ def remove_verified(path, expect, also=None):
     return False
 
 
-def restore_quarantined(folder, on_restore=None):
+def restore_quarantined(folder, on_restore=None, recorded=None):
     """Give files left set aside by an interrupted run (or by an archive conflict) their names back, never
     over another file. on_restore(old, new, size, mtime_ns) is told of each one, so a record naming the
-    set-aside name can follow the file."""
-    for q in folder.rglob("*.av1*-*") if folder.is_dir() else []:
+    set-aside name can follow the file. recorded(path) says whether a record names the set-aside file at path:
+    of files set aside from one name (two archive passes took it, and a new file came each time), such a file
+    gets the name back first, whatever order the folder lists them in (#23)."""
+    found = folder.rglob("*.av1*-*") if folder.is_dir() else []
+    if recorded:
+        found = sorted(found, key=lambda q: not recorded(q))  # stable: the others keep the folder's order
+    for q in found:
         for tag in QUARANTINE:
             name, sep, token = q.name.rpartition(tag)
             if sep and name and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and q.is_file():
@@ -1857,7 +1866,7 @@ def main():
         # left under another name: the record of where an original is follows it to its name
         restored = lambda old, new, size, mtime_ns: originals.moved(old, "backup", new, size, mtime_ns)
         restore_quarantined(root, restored)
-        restore_quarantined(backup, restored)
+        restore_quarantined(backup, restored, originals.holds)
 
     videos = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
               and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
