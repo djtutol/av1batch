@@ -13,6 +13,7 @@ Read this when `--check-encoder` fails, a program is missing, or the user asks a
    `powershell -ExecutionPolicy Bypass -File <skill folder>\scripts\setup-windows.ps1`
 2. It ends with `Missing: ...` (exit 1) or `Everything av1batch needs is here` (exit 0).
    - The next command it prints (install, or the encoder check) names the files by full path in single quotes, for PowerShell. The line below it, `(in cmd.exe: ...)`, is the same command for cmd.exe, in double quotes. Run the one for the shell in use.
+   - cmd.exe expands `%name%` inside double quotes too: a path holding `%name%` of a variable that is set (such as `%USERNAME%` typed as part of a folder name) becomes another path there. For such a path, use the PowerShell line.
 3. Install only after the user says yes, by adding `-Install`. It installs through winget only what is missing (Python 3.12, Gyan.FFmpeg).
 4. Then the user opens a new terminal.
 
@@ -31,6 +32,6 @@ Elsewhere (Linux, WSL, macOS), point the user to the setup section of the reposi
   - Known limit: while the SVT retry runs, the progress pane still shows the failed NVENC attempt's speed and progress.
 - SVT (`libsvtav1`) encodes 4:2:0 only, so a 4:2:2 or 4:4:4 source becomes 4:2:0: less colour detail, the same bit depth up to 10-bit. That holds with `--encoder svt` too. Once such a file is converted (`done`, or a `--try` output), the log says `note: source pixel format <format> is not 4:2:0`; a skipped or failed file gets no note, nor does a gray source or one whose pixel format ffprobe does not give.
   - The default keeps the original in the backup folder. If the user needs the colour detail (for editing), tell them before they add `--delete-original`.
-- With NVENC, a supported source is decoded on the GPU, except a file whose original the run deletes or replaces under `--delete-original`: that one is decoded on the CPU (log: `CPU decode (--delete-original): ...`), because the GPU decoder passes over some damage the CPU decoder reports. On an RTX 4060 with a 32-thread CPU this added 0-3% to the encode time of 8-bit H.264 and HEVC and 76% for 4K 10-bit HEVC; a slower CPU can add more.
+- With NVENC, a supported source is decoded on the GPU, except a file whose original the run deletes or replaces under `--delete-original`: that one is decoded on the CPU (the log says `CPU decode (--delete-original): ...` for such a file only), because the GPU decoder passes over some damage the CPU decoder reports. On an RTX 4060 with a 32-thread CPU this changed the encode time of 8-bit H.264 and HEVC by -3% to +3% and added 76% for 4K 10-bit HEVC; a slower CPU can add more.
 - Pass `--encoder nvenc` or `--encoder svt` only when the user asks for one; it is then used as given, with no test or fallback.
 - AMD and Intel GPUs are not used by av1batch; on them it runs SVT on the CPU.

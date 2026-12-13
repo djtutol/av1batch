@@ -11,11 +11,14 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves or deletes the original.
 - A file whose last successful encode gave errors from reading the source (a damaged or cut-short file), or could not be checked for them, is still converted.
   Its original is not deleted or replaced, even with `--delete-original` (a VR original goes to `<root>_orig` unless `--delete-vr-original` is given).
-  `--collect-vr` does not move such an original or its output, and `--delete-dups` does not delete them.
+  Under `--delete-original` it stays at its own path (`original=source`): `--collect-vr` does not move that original or its output, and `--delete-dups` does not delete them.
+  Only those are protected: an original that went to the backup (default runs, or a VR original without `--delete-vr-original`) is backed up as usual, and `--collect-vr` can move its output.
+  If reading ffmpeg's messages fails during an encode (`reading ffmpeg's messages failed`), that attempt is stopped and fails like an ffmpeg error: its output is never committed, the original is not touched, and with no retry left the file is `fail`.
   With no failed file, the run ends with exit code 4 (a failure gives 3 instead).
-  Damage in copied streams (audio, subtitles) gives no such error and is not caught.
-  The GPU decoder passes over some damage the CPU decoder reports, so an original `--delete-original` deletes or replaces is decoded on the CPU, also on NVENC (log: `CPU decode (--delete-original): ...`).
-  Damage the CPU decoder does not report either (common in tests on HEVC) is still not caught, and its original is deleted.
+  Copied streams (audio, subtitles) are not decoded during the encode, so damage there gives no such error; the output check's test decode can still catch it where it reads.
+  The GPU decoder passes over some damage the CPU decoder reports, so an original `--delete-original` deletes or replaces is decoded on the CPU, also on NVENC.
+  The log says `CPU decode (--delete-original): ...` only for a file that would have been decoded on the GPU; `--encoder svt` and `--no-hwdec` decode on the CPU anyway.
+  Damage the CPU decoder does not report either (common in tests on HEVC) is still not caught: when the original is to be deleted and the file passes the other checks, the original is deleted.
 - When `auto` picks NVENC and the ffmpeg build has `libsvtav1`, a file NVENC cannot encode (a 4:2:2 or 4:4:4 source) is tried again with SVT in the same run. SVT makes such a file 4:2:0, and the log says so once it is converted (`references/setup.md`).
   That retry uses ffmpeg `-xerror`: if ffmpeg ends on an error decoding the source, the file fails and its original stays.
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
@@ -69,8 +72,10 @@ These hold for every request, whether or not a reference file was read.
 - `--collect-vr` moves VR files of one name spread over several folders into one folder after the group is done. It is off by default (no file changes folder); add it only when the user asks for that regrouping.
 - Never overwrite a file to restore one (steps in `references/originals.md`).
 - To end a run at once, use Ctrl+C or kill it by its PID only. Never use `pkill -f` or `killall`: they can match other processes, including the shell that runs them.
-- Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …". `--dry-run` and `--find-dups` take no lock, so they can run alongside a run in progress.
-  A search stops instead of rewriting a report that lists deleted copies while another run is going on (`references/duplicates.md`).
+- Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …". `--dry-run` and `--find-dups` do not hold the lock, so they can run alongside a run in progress.
+  Exception, checked once when the search starts: when its report lists deleted copies, a search takes the lock for an instant to see whether a run holds it.
+  It stops (exit 1) instead of rewriting that report while another run is going on, or when the report or the lock cannot be read (`references/duplicates.md`).
+  A conversion started in that instant ends with "Another av1batch run …": run it again. `--try` takes no lock, so this never stops it.
   A `--find-dups` report made during a conversion is provisional; before deleting, search again after the conversion ends.
 - After `Could not confirm that the background run started`, check `run.out` and the log before starting again: the first run may still be starting.
 - Install programs only after the user says yes. Never install drivers.
@@ -125,6 +130,7 @@ Report back in the user's language.
 5. Files with a `note: errors reading the source` line (after `done:`; `--try`: after `output:`), and those a run lists at its start as converted in earlier runs from a source with errors reading it:
    - give the output path and where the original is (its `original:` line; under `--delete-original` it stays at its own path);
    - say that parts of the source may be missing from the output, and ask the user to play it before deleting the original or its backup;
-   - `could not be checked` means no errors were confirmed either way: report it the same way;
+   - `could not be checked` means no errors were confirmed either way: report it the same way. The list at the start and the `Result:` count of earlier runs put such files with those that gave errors;
+   - for an original that went to the backup, the list says `kept as a backup` from the record made at the time; it does not check that the backup is still there (`originals.tsv` says where it is);
    - a listed path marked `not found at this recorded path` was moved or deleted after the run: say so, and do not guess where it went;
    - the list comes on every run while the file's `state.tsv` row stays, also after the user has deleted the original.

@@ -301,7 +301,7 @@ class Detach(Run):
             other = "ba9876543210"
             return (f"\n=== 2026-12-13 10:00:00 --detach {other}: python av1batch.py x --encoder svt --detach\n"
                     f"[{other}] === run start (pid 7777): x --encoder svt --detach\n"
-                    f"[{other}]     \r    frame=   12 fps=3"  # its progress line, cut by this run's line
+                    f"[{other}]     \r    frame=   12 fps=3\n"  # its progress line, written whole (#40)
                     f"[{token}] Cannot run ffmpeg. Fix: install it.\n"
                     f"[{other}] Result: 0 converted, 0 skipped, 0 failed; exit code 0\n").encode()
         code, _ = self.detach(self.root, "--detach", child=FakeChild([1], overlapping))
@@ -313,6 +313,44 @@ class Detach(Run):
         text = (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8")  # both runs' lines stay
         self.assertIn("Cannot run ffmpeg", text)
         self.assertIn("Result: 0 converted, 0 skipped, 0 failed; exit code 0", text)
+
+    def test_tag_inside_another_runs_line_is_not_this_runs(self):
+        """#40: another run's line held this run's tag in its text (a --backup-dir path with it); it was shown on this
+        run's failure screen. Only a line that starts with the tag is this run's."""
+        def overlapping(token):
+            other = "ba9876543210"
+            return (f"\n=== 2026-12-13 10:00:00 --detach {other}: python av1batch.py x --detach\n"
+                    f"[{other}]     backup_dir=D:\\B [{token}] Result fake\n"
+                    f"[{token}] Cannot run ffmpeg. Fix: install it.\n"
+                    f"[{other}] Result: 0 converted, 0 skipped, 0 failed; exit code 0\n").encode()
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([1], overlapping))
+        self.assertEqual(code, 1)
+        shown = self.out.split("Its output")[1]
+        self.assertIn("    Cannot run ffmpeg. Fix: install it.\n", shown)
+        for other in ("Result fake", "Result:", "backup_dir"):
+            self.assertNotIn(other, shown)
+
+    def test_a_line_flushed_in_pieces_goes_out_whole(self):
+        """#40: a run flushed part of a line ('one'), another run then wrote a whole line, and the first run ended its
+        line ('two'): run.out had 'one[other] Result: 0' as this run's line, and 'two' was lost. A line now goes out
+        whole once it ends; one not ended when the run exits goes out with a line end."""
+        out = self.root / ".av1batch" / "run.out"
+        out.parent.mkdir()
+        header = "=== 2026-12-13 10:00:00 --detach 0123456789ab: "
+        out.write_text(header + "python av1batch.py x --detach\n", encoding="utf-8")
+        with open(out, "a", encoding="utf-8", newline="") as stream:
+            a, b = av1batch.Tagged(stream, "0123456789ab"), av1batch.Tagged(stream, "ba9876543210")
+            a.write("one")
+            a.flush()
+            b.write("Result: 0 converted, 0 skipped, 0 failed; exit code 0\n")
+            a.write("two\n")
+            a.write("\r    frame=   12 fps=3")  # a progress line the run never ended
+            a.end_line()
+            b.end_line()  # nothing left: writes nothing
+        self.assertEqual(out.read_bytes().decode("utf-8").split("\n")[1:],  # LF only: "\r" stays in its line
+                         ["[ba9876543210] Result: 0 converted, 0 skipped, 0 failed; exit code 0",
+                          "[0123456789ab] onetwo", "[0123456789ab] \r    frame=   12 fps=3", ""])
+        self.assertEqual(av1batch.detach_output(out, header, "0123456789ab"), ["onetwo"])
 
     def test_background_run_tags_its_own_lines(self):
         token = "0123456789ab"
@@ -552,6 +590,77 @@ class DupReportDuringRun(Run):
         self.report.write_text("# old\tkind\n", encoding="utf-8")
         self.assertIsNone(self.main(self.root, "--find-dups"))  # provisional, as before; nothing deleted to lose
         self.assertIn("\ta.mkv\tsub/b.mkv\tkept (report only)\n", self.report.read_text(encoding="utf-8"))
+
+    def search(self, report, held):
+        """--find-dups over a report of these bytes, with or without another run holding the root. Returns the exit
+        code (None: 0), and whether the report was left as it was."""
+        self.report.parent.mkdir(parents=True, exist_ok=True)
+        self.report.write_bytes(report)
+        if held:
+            self.hold_root()
+        code = self.main(self.root, "--find-dups")
+        return code, self.report.read_bytes() == report
+
+    def test_unusual_reports_end_without_a_traceback(self):
+        """#40: bytes that are not UTF-8 ended the search with UnicodeDecodeError, whether or not a run held the root;
+        a name with U+2028 in a kept row was taken for a deleted row; a report that cannot be read was written over.
+        A report is read as bytes, split at LF only, and a deleted row is six fields or more, the last 'deleted'."""
+        deleted = b"same\t0123\t0.00\ta.mkv\tsub/b.mkv\tdeleted\r\n"
+        cases = [  # name, report, another run holds the root, search goes on (writes the report anew)
+            ("not UTF-8, nothing deleted", b"# 2026 kind\n\xff\xfe\tkept (report only)\n", False, True),
+            ("not UTF-8, nothing deleted, held", b"# 2026 kind\n\xff\xfe\tkept (report only)\n", True, True),
+            ("not UTF-8 and a deleted row, held", b"# 2026 kind\xff\n" + deleted, True, False),
+            ("not UTF-8 and a deleted row", b"# 2026 kind\xff\n" + deleted, False, True),
+            ("U+2028 in a kept name, held",
+             "# 2026 kind\nsame\t0123\t0.00\ta.mkv\tdeleted\u2028abc.mp4\tkept (report only)\n".encode(), True, True),
+            ("deleted row without a header line, held", deleted, True, False),
+            ("deleted with a space after it, held", deleted.replace(b"deleted", b"deleted "), True, False),
+        ]
+        for name, report, held, goes_on in cases:
+            with self.subTest(name):
+                self.root = self.tmp / name / "Videos"
+                self.setUp_files()
+                code, same = self.search(report, held)
+                if goes_on:
+                    self.assertIsNone(code, self.out)
+                    self.assertIn("\ta.mkv\tsub/b.mkv\tkept (report only)\n", self.report.read_text(encoding="utf-8"))
+                else:
+                    self.assertIn("lists deleted duplicate copies (--delete-dups): it is not written over", str(code))
+                    self.assertTrue(same)
+
+    def setUp_files(self):
+        self.write(self.root / "a.mkv", SRC_BYTES)
+        self.write(self.root / "sub" / "b.mkv", SRC_BYTES)
+        self.report = self.root / ".av1batch" / "duplicates.tsv"
+
+    def test_report_that_cannot_be_read_is_not_written_over(self):
+        # a folder where the report should be: reading it fails (not 'no report'), and writing it would fail too.
+        # Before: the check let the search go on, and it ended with a traceback
+        self.report.mkdir(parents=True)
+        code = self.main(self.root, "--find-dups")
+        self.assertRegex(str(code), r"duplicates\.tsv cannot be read \(.+\): it is not written over\. ")
+        self.assertTrue(self.report.is_dir())
+
+    def test_lock_file_that_cannot_be_opened_stops_the_search(self):
+        """#40: with a deleted row, a lock file that cannot be opened for appending (read-only) ended the search with
+        PermissionError. Whether another run holds the root is then not known: the report is kept, in one line."""
+        report = b"# 2026 kind\nsame\t0123\t0.00\ta.mkv\tsub/b.mkv\tdeleted\n"
+        lock = Path(av1batch.lock_path(self.root.resolve()))
+        open(lock, "w").close()
+        os.chmod(lock, 0o444)
+        self.addCleanup(lambda: (os.chmod(lock, 0o644), lock.unlink()))
+        try:
+            open(lock, "a").close()
+            self.skipTest("a read-only file opens for appending here (run as root?)")
+        except PermissionError:
+            pass
+        code, same = self.search(report, held=False)
+        self.assertRegex(str(code), r"lists deleted duplicate copies \(--delete-dups\), and whether another av1batch "
+                                    r"run is working on .+ cannot be checked \(.+\): it is not written over\.")
+        self.assertTrue(same)
+        os.chmod(lock, 0o644)
+        self.assertIsNone(self.search(report, held=False)[0])  # nothing deleted to lose, no other run: goes on
+        self.assertNotIn("deleted", self.report.read_text(encoding="utf-8"))
 
 
 class VrName(Run):
@@ -1353,6 +1462,129 @@ class GpuDecodeDamage(Run):
         self.assertNotIn("CPU decode (", self.log())
 
 
+class FailingPipe:
+    """A child's stderr pipe whose reads fail (OSError) once `after` bytes have been read, or at its end when after is
+    None (the child has finished and exited 0 by then)."""
+
+    def __init__(self, pipe, after):
+        self.pipe, self.after, self.read_bytes = pipe, after, 0
+
+    def read(self, n=-1):
+        if self.after is not None and self.read_bytes >= self.after:
+            raise OSError(5, "Input/output error")
+        data = self.pipe.read(n)
+        if not data and self.after is None:
+            raise OSError(5, "Input/output error")
+        self.read_bytes += len(data)
+        return data
+
+    def close(self):
+        self.pipe.close()
+
+
+# a child playing ffmpeg: writes a 100,000-byte output, then its stats line for up to 10 s (or exits at once, 'quick')
+PLAYS_FFMPEG = ("import sys, time\nopen(sys.argv[1], 'wb').write(bytes(100000))\n"
+                "for i in range(1 if sys.argv[2] == 'quick' else 200):\n"
+                "    sys.stderr.write('frame=%d fps=30\\r' % i); sys.stderr.flush()\n"
+                "    time.sleep(0 if sys.argv[2] == 'quick' else 0.05)\n")
+
+
+class StderrReadFails(Run):
+    """#35: reading ffmpeg's stderr failing (OSError from the pipe) ended the run with a traceback and exit code 1, with
+    no Result line. ffmpeg is now ended, the attempt counts as failed (as an ffmpeg error does), and the run goes on to
+    the next file. The original of that file is not deleted, moved or replaced, and no output of it is committed: the
+    real child below has written a whole output when the read fails."""
+
+    def setUp(self):
+        super().setUp()
+        self.children = []
+
+    def popen(self, after):
+        real = subprocess.Popen
+
+        def popen(*a, **kw):
+            p = real(*a, **kw)
+            p.stderr = FailingPipe(p.stderr, after)
+            self.children.append(p)
+            self.addCleanup(p.stderr.close)
+            return p
+        return popen
+
+    def ffmpeg(self, names, after=20):
+        """A stand-in that runs the real run_ffmpeg on a child playing ffmpeg; for the sources in names, the pipe of
+        its stderr fails."""
+        def run(cmd, logfile):
+            src = Path(cmd[cmd.index("-i") + 1])
+            child = [sys.executable, "-c", PLAYS_FFMPEG, cmd[-1], "quick" if src.name not in names or after is None
+                     else "slow"]
+            if src.name not in names:
+                return REAL_RUN_FFMPEG(child, logfile)
+            with mock.patch.object(av1batch.subprocess, "Popen", self.popen(after)):
+                return REAL_RUN_FFMPEG(child, logfile)
+        return run
+
+    def test_run_ffmpeg_ends_the_child_and_returns_a_failure(self):
+        log = self.tmp / "ffmpeg.log"
+        for after in (20, None):  # while the child writes on; at the end of a child that exited 0
+            with self.subTest(after=after), redirect_stdout(io.StringIO()) as out:
+                self.children.clear()
+                with mock.patch.object(av1batch.subprocess, "Popen", self.popen(after)):
+                    rc = REAL_RUN_FFMPEG([sys.executable, "-c", PLAYS_FFMPEG, str(self.tmp / "out.mkv"),
+                                          "slow" if after else "quick"], log)
+                self.assertNotEqual(rc, 0)
+                self.assertIsNotNone(self.children[0].poll())  # the child has ended
+                self.assertEqual(av1batch.source_errors(log)[2], False)  # not checked to its end
+                self.assertIn("av1batch: reading ffmpeg's messages failed", log.read_text(errors="replace"))
+                self.assertIn("reading ffmpeg's messages failed", out.getvalue())
+
+    def test_folder_run_records_a_failure_keeps_the_original_and_goes_on(self):
+        # SVT deleting and backing up; NVENC with GPU decode, retried with CPU decode; auto picking NVENC, deleting
+        # (CPU decode), retried with SVT. Every attempt of a and m fails the same way
+        for opts in (("--encoder", "svt", "--delete-original"), ("--encoder", "svt"), ("--encoder", "nvenc"),
+                     ("--delete-original",)):
+            for after in (20, None):
+                with self.subTest(opts=opts, after=after):
+                    self.root = self.tmp / f"{'-'.join(opts)} {after}" / "Videos"
+                    a = self.write(self.root / "a.mkv", SRC_BYTES + b"a")  # an MKV: its output would take its name
+                    m = self.write(self.root / "m.mp4", SRC_BYTES + b"m")
+                    z = self.write(self.root / "z.mp4", SRC_BYTES)  # converted after them, as usual
+                    ffmpeg = self.ffmpeg({"a.mkv", "m.mp4"}, after)
+                    code = self.main(self.root, "--no-estimate", "--min-free-gb", "0", *opts, ffmpeg=ffmpeg,
+                                     probe=av1_probe)
+                    self.assertEqual(code, av1batch.FAILED_EXIT, self.out)
+                    for src, data in ((a, SRC_BYTES + b"a"), (m, SRC_BYTES + b"m")):
+                        self.assertEqual(src.read_bytes(), data)
+                    backup = self.root.with_name("Videos_orig")
+                    self.assertFalse((backup / "a.mkv").exists() or (backup / "m.mp4").exists())
+                    left = sorted(p.name for p in self.root.iterdir() if p.is_file())
+                    self.assertEqual(left, ["a.mkv", "m.mp4", "z.mkv"])  # no temp output, no output of a or m
+                    rows = {r[0]: r[1] for r in state_rows(self.root)}
+                    self.assertEqual(rows, {"a.mkv": "fail", "m.mp4": "fail", "z.mp4": "done"})
+                    self.assertEqual(set(ledger(self.root)), {"z.mp4"})  # no record of where a or m went
+                    if "--delete-original" in opts:
+                        self.assertFalse(z.exists())
+                    else:
+                        self.assertEqual((backup / "z.mp4").read_bytes(), SRC_BYTES)
+                    log = self.log()
+                    self.assertIn("reading ffmpeg's messages failed", log)
+                    self.assertIn("Result: 1 converted, 0 skipped, 2 failed; exit code 3", log)
+                    self.assertNotIn("Traceback", self.out)
+                    for p in self.children:
+                        self.assertIsNotNone(p.poll())
+
+    def test_try_fails_and_leaves_the_original(self):
+        src = self.write(self.root / "a.mp4", SRC_BYTES)
+        out_dir = self.root / av1batch.TRIAL_DIR
+        for after in (20, None):
+            with self.subTest(after=after):
+                self.assertEqual(self.main("--try", src, "--encoder", "svt", ffmpeg=self.ffmpeg({"a.mp4"}, after),
+                                           probe=av1_probe), av1batch.FAILED_EXIT)
+                self.assertEqual(src.read_bytes(), SRC_BYTES)
+                self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
+                self.assertIn("reading ffmpeg's messages failed", self.out)
+                self.assertIn("FAIL: ffmpeg rc=", self.out)
+
+
 def nvenc_works():
     """True when this machine's ffmpeg encodes with av1_nvenc (an NVIDIA GPU with an AV1 encoder)."""
     return bool(FFMPEG and FFPROBE) and av1batch.probe_encoder("nvenc")[0]
@@ -1361,9 +1593,10 @@ def nvenc_works():
 @unittest.skipUnless(FFMPEG and FFPROBE, "needs ffmpeg and ffprobe (PATH or AV1BATCH_FFDIR)")
 class GpuDecodeDamageRealFFmpeg(Tmp):
     """#34 with real ffmpeg on an NVIDIA GPU, the whole script as a user runs it (--encoder auto picks NVENC): the two
-    damaged sources of the issue, made as PR #33's review made them, keep their originals through a second run, and a
-    sound MP4 is converted and its original deleted as before. (RTX 4060, ffmpeg n9.1: with GPU decode both gave no
-    error line and their originals were replaced and deleted.) Skipped where NVENC does not encode."""
+    damaged sources of the issue, made as PR #33's review made them, keep their originals through a second run; a
+    sound MP4 is converted and its original deleted as before, and a sound MKV is replaced by its output in place (#38).
+    (RTX 4060, ffmpeg n9.1: with GPU decode both damaged files gave no error line and their originals were replaced and
+    deleted.) Skipped where NVENC does not encode."""
 
     def setUp(self):
         super().setUp()
@@ -1376,6 +1609,7 @@ class GpuDecodeDamageRealFFmpeg(Tmp):
                         "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:v", "libx264", "-pix_fmt",
                         "yuv420p", "-preset", "ultrafast", "-qp", "0", "-g", "30", "-c:a", "aac", str(good)], check=True)
         subprocess.run([FFMPEG, "-v", "error", "-i", str(good), "-c", "copy", str(self.root / "sound.mp4")], check=True)
+        shutil.copyfile(good, self.root / "intact.mkv")  # a sound MKV: its output takes its name
         packets = lambda p: json.loads(subprocess.run(
             [FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pos,size", "-of", "json", str(p)],
             capture_output=True, text=True, check=True).stdout)["packets"]
@@ -1405,15 +1639,21 @@ class GpuDecodeDamageRealFFmpeg(Tmp):
                 self.assertEqual((self.root / name).read_bytes(), data, f"{name} after run {run + 1}:\n{r.stdout}")
             if run == 0:
                 self.assertIn("encoder=nvenc", r.stdout)
-                self.assertIn("Result: 3 converted, 0 skipped, 0 failed (2 converted from a source with errors reading "
+                self.assertIn("Result: 4 converted, 0 skipped, 0 failed (2 converted from a source with errors reading "
                               "it, originals kept); exit code 4", r.stdout)
+                self.assertIn("CPU decode (--delete-original)", r.stdout)
         self.assertEqual(codes, [av1batch.SOURCE_ERRORS_EXIT, 0])
         rows = {r[0]: r for r in state_rows(self.root)}
         self.assertRegex(rows["slice.mkv"][6], r" source_errors=\d+ original=source output=slice\.av1\.mkv$")
         self.assertRegex(rows["partial.ts"][6], r" source_errors=\d+ original=source output=partial\.mkv$")
-        self.assertNotIn("source_errors", rows["sound.mp4"][6])
+        for name in ("sound.mp4", "intact.mkv"):
+            self.assertEqual(rows[name][1], "done")
+            self.assertNotIn("source_errors", rows[name][6])
         self.assertFalse((self.root / "sound.mp4").exists())  # deleted, as before
-        for name in ("slice.av1.mkv", "partial.mkv", "sound.mkv"):
+        self.assertEqual({k: v[0] for k, v in ledger(self.root).items() if k in ("sound.mp4", "intact.mkv")},
+                         {"sound.mp4": "deleted", "intact.mkv": "deleted"})
+        self.assertFalse((self.root / "intact.av1.mkv").exists())  # the output took the original's name, in place
+        for name in ("slice.av1.mkv", "partial.mkv", "sound.mkv", "intact.mkv"):
             self.assertEqual(av1batch.main_video(av1batch.probe(self.root / name))["codec_name"], "av1")
 
 
