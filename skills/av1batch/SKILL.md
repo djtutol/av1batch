@@ -5,7 +5,7 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 
 # av1batch
 
-`av1batch.py` converts the videos under a folder to AV1 (`.mkv`), largest first; the files of one VR group run back to back.
+`av1batch.py` converts the videos under a folder to AV1 (`.mkv`), usually largest first: the files of one VR group run back to back, and a group already started comes first.
 
 - Files of 1,000,000 bytes or less are left out. During the run, HEVC files are skipped unless `--skip-codec` says otherwise.
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves or deletes the original.
@@ -55,11 +55,12 @@ These hold for every request, whether or not a reference file was read.
   - `--delete-vr-original`: together with `--delete-original`, deletes VR originals too. On its own it deletes nothing.
   - `--delete-dups`: deletes duplicate copies at run start.
 - Before `--delete-dups`, run `--find-dups`, show its report and ask the user which copy to keep.
-- `--limit 1` is not a one-file trial: it works down a folder's queue (largest first) and stops after one file is converted in place, its original moved to the backup folder. A file that is skipped or fails does not count. For one file the user names, use `--try`.
+- `--limit 1` is not a one-file trial: it works down a folder's queue (usually largest first) and stops after one file is converted in place, its original moved to the backup folder. A file that is skipped or fails does not count. For one file the user names, use `--try`.
 - `--collect-vr` moves VR files of one name spread over several folders into one folder after the group is done. It is off by default (no file changes folder); add it only when the user asks for that regrouping.
 - Never overwrite a file to restore one (steps in `references/originals.md`).
 - To end a run at once, use Ctrl+C or kill it by its PID only. Never use `pkill -f` or `killall`: they can match other processes, including the shell that runs them.
 - Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …". `--dry-run` and `--find-dups` take no lock, so they can run alongside a run in progress.
+  A `--find-dups` report made during a conversion is provisional; before deleting, search again after the conversion ends.
 - After `Could not confirm that the background run started`, check `run.out` and the log before starting again: the first run may still be starting.
 - Install programs only after the user says yes. Never install drivers.
 
@@ -82,7 +83,7 @@ When the user names one video file (or asks to try one first and picks one), con
    - A dry run changes, moves and creates nothing (no `<root>/.av1batch` folder either) and runs no test encode; its `encoder choice:` line is from ffmpeg's encoder list only.
    - If it prints a `note:` that the backup is on the same drive, tell the user that free space will go down, not up, while originals are kept there.
 2. If the user has not tried a file yet, suggest `--try` on one of the listed files first.
-   - `--limit 1` then converts one file of the queue in place, with its original moved to `<root>_orig`, so nothing is lost.
+   - `--limit 1` then converts one file of the queue in place, with its original moved to `<root>_orig`, so nothing is lost. With `--dry-run` it shows only the first candidate, which may not be the file converted.
    - Show the user the `output:` and `original:` paths it prints. To undo a file, follow `references/originals.md`.
 3. A full collection takes hours to days. Start long runs in the background by adding `--detach`, the same on every system: `python3 <script> "<root>" [options] --detach`.
    - It returns 0 after printing `Started in the background: PID <pid>`, the log path and the run's raw output file (`<root>/.av1batch/run.out`, UTF-8). That 0 means only that the conversion is under way, not that it will succeed.

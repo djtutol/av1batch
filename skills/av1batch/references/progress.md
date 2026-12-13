@@ -9,7 +9,7 @@ Read this when the user asks how a run is going, what it saved, or what failed. 
 
 ## Per-file results: `state.tsv`
 
-Tab separated: path, status, source bytes, output bytes, ratio, encode seconds, note. Each recorded result appends a row, so one path can have several rows: for example a `fail` row, then a `done` row after `--retry-failed`. Files skipped by `--skip-codec` and files left out by size get no row.
+Tab separated: path, status, source bytes, output bytes, ratio, encode seconds, note. Each recorded result appends a row, so one path can have several rows: for example a `fail` row, then a `done` row after `--retry-failed`. A skip by `--skip-codec` adds no row, and files left out by size get none.
 
 Status values:
 
@@ -23,10 +23,11 @@ Status values:
 
 To summarize:
 
-1. Current status (how many files are done, failed or skipped now): take the last row for each path and count those by status. A file that failed and was converted later counts as `done`.
-2. Attempt history: all rows.
-3. Video size reduction over all runs: add up the source and output bytes of every `done` row. A `done` file is not processed again, so each conversion has one `done` row. Leave out `done` rows whose note starts with `moved from `: `--collect-vr` wrote them for a file it moved, not a conversion.
-4. That difference is the video size reduction over all runs, not free space gained. For one run's space, use its `Space this run` block in the log (see "Report back" in `SKILL.md`).
+1. Latest recorded status of each path: its last row. A file that failed and was converted later shows `done`. This is not a count of the files there now: a file `--collect-vr` moved keeps its old path's row and gets another at the new path.
+2. Record history: all rows. They are not conversion attempts: moves and duplicate deletions add rows, and a skip by `--skip-codec` adds none.
+3. Files converted and video size reduction over all runs: use the `done` rows whose note does not start with `moved from ` (`--collect-vr` wrote those for a file it moved, not a conversion). Count them, and add up their source and output bytes.
+4. A path is not processed again while its last status is `done`.
+5. The byte difference is the video size reduction over all runs, not free space gained. For one run, use its `Result:` line for the counts and its `Space this run` block in the log for space (see "Report back" in `SKILL.md`).
 
 ## Where the originals are
 
