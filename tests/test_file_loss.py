@@ -1621,5 +1621,153 @@ class BackupUnderRoot(Tmp):
                     self.assertIn("3 files to process", out)
                     os.chdir(here)
 
+    def test_folder_id_finds_one_folder_by_two_paths(self):
+        # #48: a folder and a link to it (a junction on Windows, a symlink elsewhere) have one folder_id; another
+        # folder, a missing one and a file system without file numbers (0) are never taken for it
+        real, other = self.tmp / "fid" / "real", self.tmp / "fid" / "other"
+        real.mkdir(parents=True)
+        other.mkdir()
+        link = self.tmp / "fid" / "link"
+        junction(link, real)
+        self.assertIsNotNone(av1batch.folder_id(real))
+        self.assertEqual(av1batch.folder_id(link), av1batch.folder_id(real))
+        self.assertNotEqual(av1batch.folder_id(other), av1batch.folder_id(real))
+        self.assertIsNone(av1batch.folder_id(self.tmp / "fid" / "missing"))
+        no_number = os.stat_result((0o40755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        with mock.patch.object(av1batch.os, "stat", return_value=no_number):
+            self.assertIsNone(av1batch.folder_id(real))
+        # a record naming link\a.mp4 names real\a.mp4: the same folder and name; not b.mp4, nor a.mp4 in another folder
+        work = self.tmp / "fid" / "work"
+        work.mkdir()
+        av1batch.Originals(work).record("a.mp4", "backup", link / "a.mp4", 1, 1)
+        originals = av1batch.Originals(work)
+        self.assertTrue(originals.named_in(av1batch.folder_id(real), "a.mp4"))
+        self.assertFalse(originals.named_in(av1batch.folder_id(real), "b.mp4"))
+        self.assertFalse(originals.named_in(av1batch.folder_id(other), "a.mp4"))
+        self.assertFalse(originals.named_in(None, "a.mp4"))
+
+    def test_folder_found_only_by_its_file_number_is_left_out(self):
+        # #48 without a share: os.path.realpath made to leave a link as it is (as it leaves \\localhost\C$\x apart from
+        # C:\x), so only the folder's file number tells the backup folder by a link from the folder itself. A link L
+        # outside root to <root>\BK, given as --backup-dir, or named by an earlier run's record (then the default backup)
+        for case in ("backup by a link", "record by a link"):
+            for flag in ("--delete-original", "--delete-dups", "--find-dups"):
+                with self.subTest(case=case, flag=flag):
+                    base = self.tmp / ("fnum_" + case.replace(" ", "_") + flag)
+                    root = base / "Videos"
+                    kept = self.write(root / "BK" / "a.mp4", SRC_BYTES)
+                    self.write(root / "x.mp4", SRC_BYTES)  # --delete-dups would keep it and delete BK\\a.mp4
+                    link = base / "L"
+                    junction(link, root / "BK")
+                    (root / ".av1batch").mkdir()
+                    st = kept.stat()
+                    av1batch.Originals(root / ".av1batch").record("a.mp4", "backup", link / "a.mp4", st.st_size,
+                                                                  st.st_mtime_ns)
+                    extra = ("--backup-dir", link) if case == "backup by a link" else ()
+                    if case == "backup by a link":  # no record names the file: the folder alone keeps it out
+                        (root / ".av1batch" / av1batch.ORIGINALS).unlink()
+                    with mock.patch.object(av1batch.os.path, "realpath", lambda p, *a, **kw: os.path.abspath(p)):
+                        code, out = self.convert(root, *extra, flag)
+                    self.assertEqual(code, None, out)
+                    self.assertIn("1 video file left out as kept originals", out)
+                    self.assertEqual(kept.read_bytes(), SRC_BYTES)
+                    self.assertFalse([r for r in state_rows(root) if r[0].startswith("BK/")], out)
+                    self.assertFalse([r for r in state_rows(root) if r[1] == "dup_deleted"], out)
+
+    def test_hard_linked_inputs_are_still_input(self):
+        # #48: the folder's file number is compared, never a file's. Two unrelated inputs hard linked to each other are
+        # both converted; a hard link under root to the backup original, under another name, is input too (as before
+        # #48), and deleting it after its conversion leaves the original's bytes at the recorded path
+        root, backup = self.layout("BK")
+        root = root.with_name("hardlinks")
+        backup = root / "BK"
+        self.write(root / "a.mp4", SRC_BYTES)
+        self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+        other = self.write(root / "in" / "p.mp4", self.OTHER)
+        try:
+            os.link(other, root / "in" / "q.mp4")
+            os.link(backup / "a.mp4", root / "z.mp4")
+        except OSError as e:
+            self.skipTest(f"no hard links here: {e}")
+        code, out = self.convert(root, "--backup-dir", backup, "--delete-original")
+        self.assertEqual(code, None, out)
+        self.assertIn("1 video file left out as kept originals", out)
+        self.assertEqual(self.sources(root), {"a.mp4", "in/p.mp4", "in/q.mp4", "z.mp4"}, out)
+        self.assert_original_kept(root)
+
+
+def share_of(p, form):
+    """p (a path on a drive, X:\\...) by this PC's administrative share: \\\\localhost\\X$\\... (form 'plain') or
+    \\\\?\\UNC\\localhost\\X$\\... (form 'long'). DriveAndSharePath runs only where the share reaches its temp folder."""
+    s = str(p)
+    return Path(("\\\\?\\UNC\\localhost\\" if form == "long" else "\\\\localhost\\") + s[0] + "$" + s[2:])
+
+
+def share_reaches(p):
+    """True when this PC's administrative share of p's drive can be reached here and is p, in both forms."""
+    if os.name != "nt" or not re.match(r"[A-Za-z]:\\", str(p)):
+        return False
+    try:
+        return all(os.path.samefile(share_of(p, form), p) for form in ("plain", "long"))
+    except OSError:
+        return False
+
+
+class DriveAndSharePath(Tmp):
+    """#48: one folder given by its drive path (C:\\...) in one place and by this PC's administrative share
+    (\\\\localhost\\C$\\..., \\\\?\\UNC\\localhost\\C$\\...) in another is one place. Runs only where that share can be
+    reached and is the temp folder; no share is made."""
+
+    convert, sources, assert_original_kept = BackupUnderRoot.convert, BackupUnderRoot.sources, \
+        BackupUnderRoot.assert_original_kept
+    ledger = staticmethod(BackupUnderRoot.ledger)
+
+    def setUp(self):
+        super().setUp()
+        if not share_reaches(self.tmp):
+            self.skipTest(f"this PC's administrative share of {self.tmp.drive} cannot be reached (Windows, an existing "
+                          "\\\\localhost\\X$ share)")
+
+    def test_drive_and_share_paths_of_one_folder_are_the_same_place(self):
+        # the issue's commands: the backup folder by the share (two spellings), the folder converted by the share, and
+        # the first run's backup by the share with the default backup in the next run
+        cases = {"backup by share": (False, True, True), "root by share": (True, False, True),
+                 "backup by share then default": (False, True, False)}
+        for case, (root_share, backup_share, again) in cases.items():
+            for form in ("plain", "long"):
+                for flag in ("--delete-original", "--delete-dups", "--find-dups"):
+                    with self.subTest(case=case, form=form, flag=flag):
+                        base = self.tmp / f"{case.replace(' ', '_')}_{form}{flag}"
+                        local = base / "Videos"
+                        self.write(local / "a.mp4", SRC_BYTES)
+                        root = share_of(local, form) if root_share else local
+                        backup = share_of(local / "BK", form) if backup_share else local / "BK"
+                        self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                        self.assertTrue(os.path.samefile(self.ledger(local)["a.mp4"][2], local / "BK" / "a.mp4"))
+                        code, out = self.convert(root, *(("--backup-dir", backup) if again else ()), flag)
+                        self.assertEqual(code, None, out)
+                        self.assertIn("1 video file left out as kept originals", out)
+                        self.assert_original_kept(local)
+                        self.assertEqual(self.sources(local), {"a.mp4"}, out)
+                        if flag != "--delete-original":
+                            dups = (local / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
+                            self.assertNotIn("BK/", dups)
+
+    def test_both_by_share_or_both_by_drive_as_before(self):
+        # the controls: the folder and its backup folder both by the share, or both by the drive path
+        for form in ("plain", "long", "drive"):
+            with self.subTest(form=form):
+                local = self.tmp / f"same_{form}" / "Videos"
+                self.write(local / "a.mp4", SRC_BYTES)
+                root = local if form == "drive" else share_of(local, form)
+                backup = local / "BK" if form == "drive" else share_of(local / "BK", form)
+                self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                code, out = self.convert(root, "--backup-dir", backup, "--delete-original")
+                self.assertEqual(code, None, out)
+                self.assertIn("1 video file left out as kept originals", out)
+                self.assert_original_kept(local)
+                self.assertEqual(self.sources(local), {"a.mp4"}, out)
+
+
 if __name__ == "__main__":
     unittest.main()

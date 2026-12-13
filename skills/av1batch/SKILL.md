@@ -35,8 +35,9 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   a backup folder named with a trailing space or two dots (`BK `, `BK..`, only reachable as `\\?\...`) has its videos left out;
   with the root written plainly, giving `BK` or `BK ` leaves out `BK`, `BK ` and `BK..`; with the root written `\\?\...`, giving `BK ` leaves out `BK` too, giving `BK` leaves out `BK` only.
   A single trailing dot (`BK.`) is compared as `BK`.
-  Not known as the same place: one folder written as `C:\...` and as a share of the same PC (`\\localhost\C$\...`);
-  then originals in the backup folder can be converted again and deleted. Tell the user to write one folder one way only.
+  One folder written as `C:\...` and as a share of the same PC (`\\localhost\C$\...`) is found by the folder's file number (checked with
+  `\\localhost\C$`); a folder whose number cannot be read gets the path tests only. Not checked: a share of another PC, a mapped network drive
+  mixed with its share path, a volume GUID path: tell the user to write such a folder one way only.
   A new video at a path an old record names, or a plain video in this run's backup or archive folder, is left out too:
   to process it again, the user puts it at a path both outside this run's backup and archive folders and named by no record
   (renaming it inside those folders is not enough). Never suggest editing `originals.tsv`.
