@@ -1725,8 +1725,7 @@ class DriveAndSharePath(Tmp):
     def setUp(self):
         super().setUp()
         if not share_reaches(self.tmp):
-            self.skipTest(f"this PC's administrative share of {self.tmp.drive} cannot be reached (Windows, an existing "
-                          "\\\\localhost\\X$ share)")
+            self.skipTest(f"this PC's administrative share (\\\\localhost\\X$, Windows) does not reach {self.tmp}")
 
     def test_drive_and_share_paths_of_one_folder_are_the_same_place(self):
         # the issue's commands: the backup folder by the share (two spellings), the folder converted by the share, and
