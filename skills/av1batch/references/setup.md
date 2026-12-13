@@ -21,6 +21,14 @@ Elsewhere (Linux, WSL, macOS), point the user to the setup section of the reposi
 
 - `python3 <script> --check-encoder` takes about a second and reads no video. It test-encodes a generated picture with each of av1batch's two encoders (NVENC, SVT) that the ffmpeg build has, prints `auto picks: nvenc|svt`, and a `Fix:` line when neither works (exit code 1).
 - Leave `--encoder` out. The default `auto` does the same test at run start: if NVENC fails it, the run uses SVT when SVT passes (CPU, about 4x slower), logging `encoder choice: ...` with the reason.
-- That choice is made once, at run start. In a folder run, a file that later fails with NVENC is recorded as `fail` (`--try` keeps no state file); it is not retried with SVT.
+- That choice is made once, at run start. When `auto` picks NVENC and the ffmpeg build also has `libsvtav1`, a file whose NVENC encode ends with an ffmpeg error is tried again with SVT in the same run, folder runs and `--try` alike. A file whose output fails the check is not.
+  - The log says `retrying with libsvtav1 (CPU)` for that file. The `encoder choice:` line ends with `a file NVENC cannot encode is tried again with libsvtav1 (CPU)` when this is on.
+  - The usual case is a 4:2:2 or 4:4:4 source (camcorders, screen recordings, editing intermediates): AV1 NVENC refused both on an RTX 4060.
+  - The SVT retry stops at the first error decoding the source (ffmpeg `-xerror`), so a damaged source fails rather than becoming a shorter output. `--encoder svt` given by the user and NVENC encodes do not stop this way.
+  - If SVT fails too, the file is recorded as `fail` as before (`--try` keeps no state file and exits 3). The `FAIL` line names the last attempt's log; the `state.tsv` note has the ffmpeg exit code and the end of that log.
+  - If the build has no `libsvtav1`, a failed NVENC encode says so and what to do: `--check-encoder`, a build with `libsvtav1` in `AV1BATCH_FFDIR`, then `--retry-failed --encoder svt` (`--try`: run it again with `--encoder svt`).
+  - Known limit: while the SVT retry runs, the progress pane still shows the failed NVENC attempt's speed and progress.
+- SVT (`libsvtav1`) encodes 4:2:0 only, so a 4:2:2 or 4:4:4 source becomes 4:2:0: less colour detail, the same bit depth up to 10-bit. That holds with `--encoder svt` too. Once such a file is converted (`done`, or a `--try` output), the log says `note: source pixel format <format> is not 4:2:0`; a skipped or failed file gets no note, nor does a gray source or one whose pixel format ffprobe does not give.
+  - The default keeps the original in the backup folder. If the user needs the colour detail (for editing), tell them before they add `--delete-original`.
 - Pass `--encoder nvenc` or `--encoder svt` only when the user asks for one; it is then used as given, with no test or fallback.
 - AMD and Intel GPUs are not used by av1batch; on them it runs SVT on the CPU.

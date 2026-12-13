@@ -23,7 +23,9 @@ av1batch 의 버전별 변경 내용입니다. 버전은 `.claude-plugin/plugin.
 
 ### 수정
 
+- `--encoder auto` 가 NVENC 를 고른 실행에서 NVENC 가 받지 않는 4:2:2·4:4:4 원본이 `fail`(종료 코드 3)로 끝나던 문제. 이제 NVENC 인코딩이 ffmpeg 오류로 끝난 파일은 같은 실행 안에서 SVT 로 한 번 더 인코딩합니다(ffmpeg 에 `libsvtav1` 이 있을 때, 폴더 변환과 `--try` 모두). 로그에 `retrying with libsvtav1 (CPU)` 를 남기고, `encoder choice:` 줄에 이 대체를 적습니다. `--encoder nvenc` 로 정한 실행은 전처럼 대체하지 않습니다. SVT 는 4:2:0 만 인코딩하므로 그런 원본의 출력은 4:2:0 이 되고(색 정보가 줄고 비트 깊이는 10-bit 까지 유지), 이는 `--encoder svt` 에서도 전부터 같았습니다. 이제 그런 4:2:2·4:4:4 원본이 변환되면(`done`, `--try` 는 출력이 생긴 뒤) 로그에 `note: source pixel format ... is not 4:2:0` 을 남깁니다. 이 SVT 재시도는 원본 디코딩 오류가 처음 나는 곳에서 멈춰(ffmpeg `-xerror`) 손상된 원본을 짧아진 출력으로 바꾸지 않고 `fail` 로 남깁니다. ffmpeg 에 `libsvtav1` 이 없으면 NVENC 가 실패한 파일에 그 사실과 할 일(`--check-encoder`, `--retry-failed --encoder svt`)을 알립니다. 다시 시도한 인코딩이 실패하면 `FAIL` 줄이 마지막 시도의 로그(`.cpu.log`, `.svt.log`)를 가리키고, `state.tsv` 의 메모는 종료 코드와 그 로그의 끝부분입니다. (#28)
 - Windows 에서 Ctrl+C 로 중단하면 1 로 끝나고 임시 출력(`.av1tmp.mkv`)과 `--try` 의 0바이트 결과 파일이 남던 문제. 이제 130 으로 끝나고 둘 다 지웁니다. 남은 경우(`--try` 의 표지 추출 중 중단)는 따로 다룹니다. (PR #20)
+- 1,000,000 바이트 이하인 영상 파일이 아무 표시 없이 폴더 변환에서 빠지던 문제. 기준은 그대로 두고, `--dry-run` 과 실제 실행이 `N files to process` 줄 아래에 `N video files of 1,000,000 bytes or less left out` 줄을, `Result:` 줄 괄호 안에 `N files of 1,000,000 bytes or less left out` 을 남깁니다. `state.tsv` 에 `done` 으로 기록된 원본과 같은 경로의 `.mkv` 출력과 마지막 상태가 `done` 이나 `skip_` 으로 시작하는 파일은 세지 않습니다(`--collect-vr` 로 옮겨진 출력은 셀 수 있습니다). 기준을 옵션으로 바꾸는 일은 하지 않았습니다. (#27)
 - 백업 위치에 같은 이름의 파일이 있어 실패로 기록한 파일의 로그 줄이 `skip:` 으로 남던 문제. 이제 `FAIL:` 입니다. (PR #20)
 
 ## 0.3.0 - 2026-12-11

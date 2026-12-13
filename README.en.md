@@ -76,6 +76,7 @@ Once the one-file trial looks good. `D:\Videos` stands for your folder. Nothing 
    ```powershell
    python av1batch.py D:\Videos --dry-run
    ```
+   Video files of 1,000,000 bytes or less are left out of folder runs. When there are any, a line below the summary says `N video files of 1,000,000 bytes or less left out`; they are not listed. `--try` converts one of them.
 3. Convert the first file of the queue in place. The original is moved, not deleted, to the same relative path under `D:\Videos_orig`.
    ```powershell
    python av1batch.py D:\Videos --limit 1
@@ -163,7 +164,7 @@ A folder run ends with one line on this run's files (on screen and as the last l
 Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
 ```
 
-`, N not started` is added when `--limit`, `STOP` or low free space left files undone, and `(N failed in earlier runs, not retried: add --retry-failed)` when files that failed before were left out.
+`, N not started` is added when `--limit`, `STOP` or low free space left files undone, `(N failed in earlier runs, not retried: add --retry-failed)` when files that failed before were left out, and `(N files of 1,000,000 bytes or less left out)` when small video files were left out; both together share one pair of brackets, separated by `;`.
 
 | Exit code | Meaning |
 |---|---|
@@ -189,6 +190,8 @@ The log line `VR by name (<name>)` or `VR by resolution (<w>x<h>)` says which ru
 - `--encoder auto` (default): at run start, a 0.5 s test encode of a generated picture. NVENC if it works, else SVT-AV1 (CPU, about 4x slower). The choice and the reason go to the log (`encoder choice:`). If neither works it stops and says what to fix.
 - `--dry-run` and `--find-dups` stay quick: they go by ffmpeg's encoder list, without a test encode.
 - `--encoder nvenc` or `--encoder svt` is used as given, with no test and no fallback.
+- When `auto` picks NVENC and the ffmpeg build also has `libsvtav1`, a file whose NVENC encode ends with an ffmpeg error is encoded again with SVT in the same run, in folder runs and `--try` alike. The log says `retrying with libsvtav1 (CPU)`, and the `encoder choice:` line ends with `a file NVENC cannot encode is tried again with libsvtav1 (CPU)`. A file whose output fails the check is not encoded again; if SVT fails too, the file is recorded as `fail` as before. This SVT retry stops at the first error decoding the source (ffmpeg `-xerror`), so a damaged source fails instead of becoming a shorter output. If the build has no `libsvtav1`, a failed NVENC encode says so and what to do. The usual case is a 4:2:2 or 4:4:4 source (camcorders, screen recordings, editing intermediates): AV1 NVENC on an RTX 4060 refused both.
+- SVT encodes 4:2:0 only, so a 4:2:2 or 4:4:4 source becomes 4:2:0: less colour detail, the same bit depth up to 10-bit. This holds for the fallback and for `--encoder svt`. Once such a file is converted (`done`, or a `--try` output), the log says `note: source pixel format <format> is not 4:2:0`; skipped and failed files get no note. Originals are kept in the backup folder by default; if you need their colour detail (for editing), do not use `--delete-original`.
 - Hardware: NVIDIA RTX 40 series or newer for AV1 NVENC. RTX 30 and older have no AV1 encoder. AMD (RX 7000 and newer) and Intel (Arc, recent integrated GPUs) have AV1 hardware encoders, but av1batch does not use them yet; on those PCs it converts with SVT on the CPU.
 
 ## Options added for first use

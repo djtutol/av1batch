@@ -1,16 +1,18 @@
 """Regression tests for bug issues #9 (exit code when a file fails), #10 (detached runs with spaces in the
-path) and #17 (VR taken from a 'vr' anywhere in the path), on synthetic files in a temp folder.
+path), #17 (VR taken from a 'vr' anywhere in the path), #27 (small files left out without a word) and #28 (4:2:2
+and 4:4:4 sources failing on NVENC), on synthetic files in a temp folder.
 
 ffmpeg/ffprobe are replaced by stubs, except in the one detached run that starts a real background process.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import _thread, io, os, shutil, subprocess, sys, threading, time, unittest
+import _thread, io, json, os, shutil, subprocess, sys, threading, time, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_file_loss import REPO, SCRIPTS, SRC_BYTES, state_rows  # noqa: E402
+from test_file_loss import REPO, SCRIPTS, SRC_BYTES, Tmp, fake_probe, state_rows  # noqa: E402
 from test_release_usability import Run  # noqa: E402
 import av1batch  # noqa: E402
 
@@ -55,7 +57,9 @@ class ExitCode(Run):
     def test_skips_are_counted_and_do_not_fail(self):
         self.write(self.root / "good.mkv", b"taken")  # good.mp4's output name is taken: skip_conflict
         self.assertIsNone(self.main(self.root, *CONV))
-        self.assertIn("Result: 1 converted, 1 skipped, 0 failed; exit code 0", self.last_line())
+        # good.mkv itself is a video file of 1,000,000 bytes or less: left out, and said so (#27)
+        self.assertIn("Result: 1 converted, 1 skipped, 0 failed (1 file of 1,000,000 bytes or less left out); "
+                      "exit code 0", self.last_line())
 
     def test_earlier_failure_is_reported_but_not_retried(self):
         self.assertEqual(self.main(self.root, *CONV, ffmpeg=fail_on("bad.mp4")), av1batch.FAILED_EXIT)
@@ -439,6 +443,264 @@ class VrName(Run):
         root = self.root
         self.assertEqual(av1batch.vr_group(root / "DVR" / "ABC-123A.mp4", root), root / "DVR" / "ABC-123A.mp4")
         self.assertEqual(av1batch.vr_group(root / "VR" / "x" / "ABC-123A.mp4", root), ("name", ("abc", 123)))
+
+
+def chroma_probe(path):
+    """fake_probe, with the source's pixel format taken from its name: '422' yuv422p, '444' yuv444p, else 4:2:0."""
+    info = fake_probe(path)
+    name = Path(path).name
+    if not name.endswith(av1batch.TMP_SUFFIX):
+        info["streams"][0]["pix_fmt"] = "yuv422p" if "422" in name else "yuv444p" if "444" in name else "yuv420p"
+    return info
+
+
+class NvencRefuses:
+    """A stand-in ffmpeg on an NVIDIA GPU whose AV1 encoder takes 4:2:0 only: av1_nvenc fails for the files
+    whose name has '422' or '444' (as 'Provided device doesn't support required NVENC features' does), and
+    anything else is converted. A file whose name has 'broken' has decode errors: as real ffmpeg does, it is
+    converted, shorter, unless the command has -xerror, which ends it with an error.
+    calls: (file name, encoder, GPU decode, -xerror) of each run."""
+
+    def __init__(self, svt_works=True):
+        self.svt_works, self.calls = svt_works, []
+
+    def __call__(self, cmd, logfile):
+        src, enc = Path(cmd[cmd.index("-i") + 1]), cmd[cmd.index("-c:v") + 1]
+        self.calls.append((src.name, enc, "-hwaccel" in cmd, "-xerror" in cmd))
+        if (enc == "av1_nvenc" and ("422" in src.name or "444" in src.name)) or (enc == "libsvtav1" and not self.svt_works):
+            Path(logfile).write_text(f"[{enc} @ 0x1] Provided device doesn't support required NVENC features\n")
+            return 4294967256  # what Windows reports for ffmpeg's -40
+        if "broken" in src.name and "-xerror" in cmd:
+            Path(cmd[-1]).write_bytes(b"partial")
+            Path(logfile).write_text("[h264 @ 0x1] Invalid NAL unit size (0 > 33116).\n")
+            return 183
+        Path(cmd[-1]).write_bytes(b"\0" * 100_000)
+        return 0
+
+    def encoders(self, name):
+        return [c[1] for c in self.calls if c[0] == name]
+
+    def strict(self, name):
+        return [c[3] for c in self.calls if c[0] == name]
+
+
+class NvencPixelFormat(Run):
+    """#28: with --encoder auto on NVENC, a file NVENC cannot encode (4:2:2, 4:4:4) is tried again with SVT in the
+    same run, folder runs and --try alike, and the log says so and, once converted, that the output is 4:2:0.
+    PR #30 review 1: the SVT retry stops at a decode error in the source (-xerror), so a damaged file fails and
+    keeps its original; a build without libsvtav1 says what to do."""
+
+    def setUp(self):
+        super().setUp()
+        self.ffmpeg = NvencRefuses()
+
+    def run_folder(self, *extra):
+        return self.main(self.root, "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=self.ffmpeg, probe=chroma_probe)
+
+    def test_folder_run_retries_with_svt_and_says_so(self):
+        for name in ("a422.mp4", "b444.mp4", "c420.mp4"):
+            self.write(self.root / name, SRC_BYTES + name.encode())
+        self.assertIsNone(self.run_folder())  # exit code 0
+        log = self.log()
+        self.assertIn("encoder=nvenc", log)
+        self.assertIn("Result: 3 converted, 0 skipped, 0 failed; exit code 0", log)
+        self.assertEqual(sorted(r[1] for r in state_rows(self.root)), ["done"] * 3)
+        # the GPU decode retry as before, then SVT; a 4:2:0 file is encoded once, with NVENC
+        self.assertEqual(self.ffmpeg.encoders("a422.mp4"), ["av1_nvenc", "av1_nvenc", "libsvtav1"])
+        self.assertEqual(self.ffmpeg.encoders("b444.mp4"), ["av1_nvenc", "av1_nvenc", "libsvtav1"])
+        self.assertEqual(self.ffmpeg.encoders("c420.mp4"), ["av1_nvenc"])
+        self.assertEqual(log.count("retrying with libsvtav1"), 2)
+        # ends with the preset: the progress pane reads it
+        self.assertIn("a422.mp4.cpu.log); retrying with libsvtav1 (CPU, stops at the first decode error in the source), "
+                      "svt preset 6", log)
+        self.assertEqual(self.ffmpeg.strict("a422.mp4"), [False, False, True])  # only the SVT retry is strict
+        self.assertEqual(self.ffmpeg.strict("c420.mp4"), [False])
+        # after that file's done: line
+        self.assertLess(log.index("done:", log.index("a422.mkv")), log.index("yuv422p is not 4:2:0"))
+        self.assertIn("source pixel format yuv422p is not 4:2:0; libsvtav1 encodes 4:2:0 only", log)
+        self.assertIn("source pixel format yuv444p is not 4:2:0", log)
+        self.assertEqual(log.count("is not 4:2:0"), 2)
+        self.assertIn("a file NVENC cannot encode is tried again with libsvtav1", log)
+
+    def test_try_retries_with_svt(self):
+        src = self.write(self.root / "clip 422.mp4", SRC_BYTES)
+        self.assertEqual(self.main("--try", src, ffmpeg=self.ffmpeg, probe=chroma_probe), 0)
+        self.assertEqual(self.ffmpeg.encoders(src.name), ["av1_nvenc", "av1_nvenc", "libsvtav1"])
+        self.assertTrue((self.root / av1batch.TRIAL_DIR / "clip 422.av1.mkv").is_file())
+        self.assertIn("retrying with libsvtav1 (CPU, stops at the first decode error in the source), svt preset 6",
+                      self.out)
+        self.assertEqual(self.ffmpeg.strict(src.name), [False, False, True])
+        self.assertIn("source pixel format yuv422p is not 4:2:0", self.out.split("output:")[1])
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+
+    def test_explicit_nvenc_has_no_fallback(self):
+        self.write(self.root / "a422.mp4", SRC_BYTES)
+        self.assertEqual(self.run_folder("--encoder", "nvenc"), av1batch.FAILED_EXIT)
+        self.assertEqual(self.ffmpeg.encoders("a422.mp4"), ["av1_nvenc", "av1_nvenc"])
+        self.assertEqual(state_rows(self.root)[-1][1], "fail")
+        self.assertNotIn("libsvtav1", self.log())
+
+    def test_build_without_svt_fails_as_before(self):
+        self.ff.listed = self.ff.works = {"av1_nvenc"}
+        self.write(self.root / "a422.mp4", SRC_BYTES)
+        self.assertEqual(self.run_folder(), av1batch.FAILED_EXIT)
+        self.assertEqual(self.ffmpeg.encoders("a422.mp4"), ["av1_nvenc", "av1_nvenc"])
+        self.assertIn("FAIL (ffmpeg rc=4294967256), see ", self.log())
+        # what to do instead, with options that exist
+        self.assertIn("this ffmpeg build has no libsvtav1, so the file was not tried with SVT. Check with "
+                      "--check-encoder, point AV1BATCH_FFDIR at a build with libsvtav1, then re-run with "
+                      "--retry-failed --encoder svt", self.log())
+
+    def test_try_in_a_build_without_svt_says_what_to_do(self):
+        self.ff.listed = self.ff.works = {"av1_nvenc"}
+        src = self.write(self.root / "clip 422.mp4", SRC_BYTES)
+        self.assertEqual(self.main("--try", src, ffmpeg=self.ffmpeg, probe=chroma_probe), av1batch.FAILED_EXIT)
+        self.assertIn("this ffmpeg build has no libsvtav1", self.out)
+        self.assertIn("run --try again with --encoder svt", self.out)
+
+    def test_damaged_source_fails_in_the_svt_retry_and_keeps_its_original(self):
+        # an MKV: fake_probe gives no nb_frames, so the frame count check cannot catch a shorter output
+        src = self.write(self.root / "broken422.mkv", SRC_BYTES)
+        self.assertEqual(self.run_folder("--delete-original"), av1batch.FAILED_EXIT)
+        self.assertEqual(self.ffmpeg.strict(src.name), [False, False, True])
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertEqual(list(self.root.rglob("*" + av1batch.TMP_SUFFIX)), [])
+        self.assertEqual(state_rows(self.root)[-1][:2], ["broken422.mkv", "fail"])
+        self.assertIn("Invalid NAL unit size", state_rows(self.root)[-1][6])
+        log = self.log()
+        self.assertIn("FAIL (ffmpeg rc=183), see ", log)
+        self.assertIn("Result: 0 converted, 0 skipped, 1 failed; exit code 3", log)
+        self.assertNotIn("is not 4:2:0", log)
+        self.assertFalse((self.root / ".av1batch" / "originals.tsv").exists()
+                         and "broken422" in (self.root / ".av1batch" / "originals.tsv").read_text(encoding="utf-8"))
+
+    def test_try_on_a_damaged_source_fails(self):
+        src = self.write(self.root / "broken 422.mkv", SRC_BYTES)
+        self.assertEqual(self.main("--try", src, ffmpeg=self.ffmpeg, probe=chroma_probe), av1batch.FAILED_EXIT)
+        self.assertEqual(self.ffmpeg.strict(src.name), [False, False, True])
+        self.assertEqual(list((self.root / av1batch.TRIAL_DIR).glob("*.mkv")), [])  # its .log stays, as before
+        self.assertNotIn("is not 4:2:0", self.out)
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+
+    def test_note_only_for_a_converted_file(self):
+        self.write(self.root / "a422.mp4", SRC_BYTES)
+        self.assertIsNone(self.run_folder("--max-ratio", "0.01"))  # converted, then kept as not worth it
+        self.assertEqual(state_rows(self.root)[-1][1], "skip_ratio")
+        self.assertNotIn("is not 4:2:0", self.log())
+        self.assertEqual(self.main("--try", self.root / "a422.mp4", "--encoder", "svt", "--dry-run",
+                                   ffmpeg=self.ffmpeg, probe=chroma_probe), 0)
+        self.assertNotIn("is not 4:2:0", self.out)
+
+    def test_svt_failing_too_records_the_svt_log(self):
+        self.ffmpeg.svt_works = False
+        self.write(self.root / "a422.mp4", SRC_BYTES)
+        self.assertEqual(self.run_folder(), av1batch.FAILED_EXIT)
+        log = self.log()
+        self.assertIn("a422.mp4.svt.log", log.split("FAIL (ffmpeg rc=")[1].splitlines()[0])
+        self.assertIn("libsvtav1 @ 0x1", state_rows(self.root)[-1][6])
+        self.assertIn("Result: 0 converted, 0 skipped, 1 failed; exit code 3", log)
+        self.assertNotIn("is not 4:2:0", log)  # nothing was converted
+
+    def test_try_failing_with_both_says_fail(self):
+        self.ffmpeg.svt_works = False
+        src = self.write(self.root / "clip 444.mp4", SRC_BYTES)
+        self.assertEqual(self.main("--try", src, ffmpeg=self.ffmpeg, probe=chroma_probe), av1batch.FAILED_EXIT)
+        self.assertEqual(self.ffmpeg.encoders(src.name), ["av1_nvenc", "av1_nvenc", "libsvtav1"])
+        self.assertIn("FAIL: ffmpeg rc=", self.out)
+
+    def test_svt_from_the_start_notes_the_pixel_format(self):
+        self.write(self.root / "a422.mp4", SRC_BYTES)
+        self.write(self.root / "c420.mp4", SRC_BYTES + b"c")
+        self.assertIsNone(self.run_folder("--encoder", "svt"))
+        self.assertEqual(self.ffmpeg.encoders("a422.mp4"), ["libsvtav1"])
+        self.assertEqual(self.ffmpeg.strict("a422.mp4"), [False])  # as given: not strict (unchanged)
+        self.assertEqual(self.log().count("is not 4:2:0"), 1)
+
+
+FFPROBE = shutil.which("ffprobe", path=os.environ.get("AV1BATCH_FFDIR"))
+
+
+@unittest.skipUnless(FFMPEG and FFPROBE, "needs ffmpeg and ffprobe (PATH or AV1BATCH_FFDIR)")
+class StrictSvtRealFFmpeg(Tmp):
+    """PR #30 review 1, with real ffmpeg: the conversion command the SVT retry runs (strict) ends with an error on
+    a 4:2:2 MKV with zeroed video packets, where the same command without -xerror makes a shorter output and
+    exits 0; a sound 4:2:2 MKV converts either way. (The retry itself needs NVENC to fail; NvencPixelFormat
+    covers that with a stand-in.)"""
+
+    def setUp(self):
+        super().setUp()
+        self.good, self.broken = self.tmp / "good.mkv", self.tmp / "broken.mkv"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=2", "-c:v", "libx264",
+                        "-pix_fmt", "yuv422p", str(self.good)], check=True)
+        r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pos,size",
+                            "-of", "json", str(self.good)], capture_output=True, text=True, check=True)
+        data = bytearray(self.good.read_bytes())
+        for p in json.loads(r.stdout)["packets"][30:]:  # the second half, past the 4-byte block header
+            start = int(p["pos"]) + 4
+            data[start:start + int(p["size"])] = bytes(int(p["size"]))
+        self.broken.write_bytes(bytes(data))
+
+    def encode(self, src, strict):
+        info = av1batch.probe(src)
+        vs = av1batch.main_video(info)
+        args = SimpleNamespace(encoder="svt", preset=12, crf=30, no_hwdec=True)
+        out = self.tmp / (src.stem + ("-strict" if strict else "") + av1batch.TMP_SUFFIX)
+        cmd = av1batch.build_cmd(args, src, out, info, vs, strict=strict)
+        return subprocess.run(cmd, capture_output=True, timeout=300).returncode
+
+    def test_strict_svt_fails_on_decode_errors_and_converts_a_sound_file(self):
+        self.assertNotIn("nb_frames", av1batch.main_video(av1batch.probe(self.broken)))  # MKV: no frame count
+        self.assertEqual(self.encode(self.good, strict=True), 0)
+        self.assertNotEqual(self.encode(self.broken, strict=True), 0)
+        self.assertEqual(self.encode(self.broken, strict=False), 0)  # why the retry needs it
+
+
+class SmallFiles(Run):
+    """#27: files of 1,000,000 bytes or less are still left out, but a dry run and a real run say how many and why."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.root / "tiny.mp4", SRC_BYTES[:217_503])
+        self.write(self.root / "exact.mp4", SRC_BYTES[:1_000_000])  # the boundary: left out
+        self.write(self.root / "over.mp4", SRC_BYTES[:1_000_001])  # one byte more: converted
+
+    def test_dry_run_says_how_many_are_left_out_and_why(self):
+        self.assertIsNone(self.main(self.root, "--dry-run"))
+        self.assertIn("1 files to process", self.out)
+        self.assertIn("2 video files of 1,000,000 bytes or less left out", self.out)
+        self.assertIn("over.mp4", self.out)
+        self.assertNotIn("exact.mp4", self.out)
+        self.assertNotIn("tiny.mp4", self.out)
+
+    def test_run_says_it_in_the_log_and_the_result_line(self):
+        self.assertIsNone(self.main(self.root, *CONV))
+        log = self.log()
+        self.assertIn("2 video files of 1,000,000 bytes or less left out", log)
+        self.assertIn("Result: 1 converted, 0 skipped, 0 failed (2 files of 1,000,000 bytes or less left out); "
+                      "exit code 0", log.strip().splitlines()[-1])
+        self.assertEqual([r[0] for r in state_rows(self.root)], ["over.mp4"])
+        self.assertEqual((self.root / "exact.mp4").read_bytes(), SRC_BYTES[:1_000_000])
+
+    def test_one_file_and_an_earlier_failure_share_the_brackets(self):
+        (self.root / "tiny.mp4").unlink()
+        self.assertEqual(self.main(self.root, *CONV, ffmpeg=fail_on("over.mp4")), av1batch.FAILED_EXIT)
+        self.write(self.root / "new.mp4", SRC_BYTES + b"n")
+        self.assertIsNone(self.main(self.root, *CONV))
+        self.assertIn("1 video file of 1,000,000 bytes or less left out", self.log())
+        self.assertIn("Result: 1 converted, 0 skipped, 0 failed (1 failed in earlier runs, not retried: add "
+                      "--retry-failed; 1 file of 1,000,000 bytes or less left out); exit code 0", self.log())
+
+    def test_small_outputs_of_earlier_conversions_are_not_counted(self):
+        (self.root / "tiny.mp4").unlink()
+        (self.root / "exact.mp4").unlink()
+        self.assertIsNone(self.main(self.root, *CONV))  # over.mkv: a 100,000-byte output
+        self.assertIsNone(self.main(self.root, *CONV))
+        self.assertTrue((self.root / "over.mkv").is_file())
+        self.assertNotIn("left out", self.log())
+
+    def test_try_still_converts_a_small_file(self):
+        self.assertEqual(self.main("--try", self.root / "tiny.mp4"), 0)
+        self.assertTrue((self.root / av1batch.TRIAL_DIR / "tiny.av1.mkv").is_file())
 
 
 if __name__ == "__main__":

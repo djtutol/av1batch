@@ -7,8 +7,9 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 
 `av1batch.py` converts the videos under a folder to AV1 (`.mkv`), usually largest first: the files of one VR group run back to back, and a group already started comes first.
 
-- Files of 1,000,000 bytes or less are left out. During the run, HEVC files are skipped unless `--skip-codec` says otherwise.
+- Video files of 1,000,000 bytes or less are left out; the dry run and the `Result:` line say how many (`--try` converts one of any size). During the run, HEVC files are skipped unless `--skip-codec` says otherwise.
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves or deletes the original.
+- When `auto` picks NVENC and the ffmpeg build has `libsvtav1`, a file NVENC cannot encode (a 4:2:2 or 4:4:4 source) is tried again with SVT in the same run; a source with decode errors then fails. SVT makes such a file 4:2:0, and the log says so once it is converted (`references/setup.md`).
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
 - By default originals are moved to `<root>_orig`, never deleted.
 
@@ -79,7 +80,7 @@ When the user names one video file (or asks to try one first and picks one), con
 
 ## Run a folder
 
-1. Dry run: `python3 <script> "<root>" --dry-run`. Show the user the summary line ("N files to process (X GB)") and the first few entries.
+1. Dry run: `python3 <script> "<root>" --dry-run`. Show the user the summary line ("N files to process (X GB)"), the `left out` line below it if there is one, and the first few entries.
    - A dry run changes, moves and creates nothing (no `<root>/.av1batch` folder either) and runs no test encode; its `encoder choice:` line is from ffmpeg's encoder list only.
    - If it prints a `note:` that the backup is on the same drive, tell the user that free space will go down, not up, while originals are kept there.
 2. If the user has not tried a file yet, suggest `--try` on one of the listed files first.
@@ -95,7 +96,7 @@ When the user names one video file (or asks to try one first and picks one), con
 
 Report back in the user's language.
 
-1. Outcome first: files converted, failures and why. A folder run that reaches its end prints `Result: N converted, M skipped, K failed; exit code C` (with `, N not started` after a stop, and a count of earlier failures not retried).
+1. Outcome first: files converted, failures and why. A folder run that reaches its end prints `Result: N converted, M skipped, K failed; exit code C` (with `, N not started` after a stop, and in brackets a count of earlier failures not retried and of files of 1,000,000 bytes or less left out).
    A run that could not start or was interrupted may have no `Result:` line. Exit codes:
    - 0: no file failed in this run.
    - 3: at least one file failed (read its `FAIL` line). `--try` gives 3 when the file could not be converted.
@@ -108,3 +109,4 @@ Report back in the user's language.
    - each drive's free-space change: `expected` is computed from file sizes, `observed` is measured and includes any other writes. Say "not available" where the log does, and do not add numbers from earlier runs.
 3. With the default backup on the same drive, the drive has less free space after converting; say so plainly.
 4. Then list anything the user should check. VR originals are kept in `<root>_orig`, or on the archive drive given with `--archive-dir`; the user may want to check playback before deleting them.
+   Files with a `note: source pixel format ... is not 4:2:0` line were made 4:2:0 (less colour detail): the note comes after the file's `done:` line (`--try`: after its `output:` line). Their originals are kept unless `--delete-original` was given.

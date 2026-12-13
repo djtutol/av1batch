@@ -9,7 +9,7 @@ Read this when the user asks how a run is going, what it saved, or what failed. 
 
 ## Per-file results: `state.tsv`
 
-Tab separated: path, status, source bytes, output bytes, ratio, encode seconds, note. Each recorded result appends a row, so one path can have several rows: for example a `fail` row, then a `done` row after `--retry-failed`. A skip by `--skip-codec` adds no row, and files left out by size get none.
+Tab separated: path, status, source bytes, output bytes, ratio, encode seconds, note. Each recorded result appends a row, so one path can have several rows: for example a `fail` row, then a `done` row after `--retry-failed`. A skip by `--skip-codec` adds no row, and files left out by size (1,000,000 bytes or less) get none; the run's summary and `Result:` line give their count.
 
 Status values:
 
