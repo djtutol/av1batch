@@ -7,8 +7,13 @@ import hashlib, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+REPO = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO / "skills" / "av1batch" / "scripts"  # av1batch.py and setup-windows.ps1 (#11)
+sys.path.insert(0, str(SCRIPTS))
 import av1batch  # noqa: E402
+
+# the script itself, not the repository root's launcher of the same name
+assert Path(av1batch.__file__).resolve() == SCRIPTS / "av1batch.py", av1batch.__file__
 
 SRC_BYTES = os.urandom(1_100_000)  # above the 1 MB floor for files main() picks up
 OLD_BACKUP = b"an earlier, different original that must survive" * 1000

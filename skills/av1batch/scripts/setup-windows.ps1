@@ -6,13 +6,18 @@
   only what the check found missing (Python 3.12, Gyan.FFmpeg); things that already work are left
   alone, so running it again is safe. Exit code 0 when everything is usable, 1 otherwise.
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File setup-windows.ps1
-  powershell -ExecutionPolicy Bypass -File setup-windows.ps1 -Install
+  powershell -ExecutionPolicy Bypass -File "<folder of this file>\setup-windows.ps1"
+  powershell -ExecutionPolicy Bypass -File "<folder of this file>\setup-windows.ps1" -Install
+  From the repository folder, <folder of this file> is .\skills\av1batch\scripts.
 #>
 param([switch]$Install)
 
 $ErrorActionPreference = 'Continue'
 $winget = if ($env:AV1BATCH_WINGET) { $env:AV1BATCH_WINGET } else { 'winget' }  # tests point this at a stand-in
+# the commands printed below name this file and av1batch.py beside it by full path, quoted, so they work
+# as printed from any folder (the repository's, or a copy of the skill folder alone)
+$selfPath = "`"$PSCommandPath`""
+$av1batchPath = "`"$(Join-Path $PSScriptRoot 'av1batch.py')`""
 
 function Find-Python {
     # the Microsoft Store "python" stub only prints a hint, so each candidate must actually run; every
@@ -90,12 +95,12 @@ if (-not ($r.Python -and $r.Python.StartsWith('OK'))) { $need += 'Python.Python.
 if (-not ($r.FFmpeg -and $r.FFmpeg.StartsWith('OK')) -or -not $r.FFprobe) { $need += 'Gyan.FFmpeg' }
 
 if (-not $need) {
-    Write-Output "Everything av1batch needs is here. Next: $script:Run av1batch.py --check-encoder"
+    Write-Output "Everything av1batch needs is here. Next: $script:Run $av1batchPath --check-encoder"
     exit 0
 }
 if (-not $Install) {
     Write-Output "Missing: $($need -join ', '). Nothing was changed."
-    Write-Output 'To install only these with winget, run:  powershell -ExecutionPolicy Bypass -File setup-windows.ps1 -Install'
+    Write-Output "To install only these with winget, run:  powershell -ExecutionPolicy Bypass -File $selfPath -Install"
     exit 1
 }
 if (-not (Get-Command $winget -ErrorAction SilentlyContinue)) {
@@ -113,7 +118,7 @@ Write-Output 'After installing:'
 $r = Test-Tools
 Show $r
 if (Test-Good $r) {
-    Write-Output "Done. Open a new PowerShell window so other programs see the new PATH, then: $script:Run av1batch.py --check-encoder"
+    Write-Output "Done. Open a new PowerShell window so other programs see the new PATH, then: $script:Run $av1batchPath --check-encoder"
     exit 0
 }
 if ($r.FFmpeg -and $r.FFmpeg.StartsWith('NOAV1')) {

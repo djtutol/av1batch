@@ -5,16 +5,15 @@ for Claude Code and Codex CLI.
 ffmpeg/ffprobe are replaced by stubs; nothing is installed and no client configuration is touched.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import hashlib, io, json, os, shutil, subprocess, sys, unittest
+import hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_file_loss import SRC_BYTES, Tmp  # noqa: E402
+from test_file_loss import REPO, SCRIPTS, SRC_BYTES, Tmp  # noqa: E402
 from test_release_usability import Run  # noqa: E402
 import av1batch  # noqa: E402
 
-REPO = Path(__file__).resolve().parents[1]
 SIBLING = b"another video in the same folder" * 40_000
 
 
@@ -164,7 +163,7 @@ class TrialRealFFmpeg(Tmp):
 
     def run_script(self, *args):
         env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONUTF8", "PYTHONIOENCODING")}
-        return subprocess.run([sys.executable, str(REPO / "av1batch.py"), *args], env=env, capture_output=True,
+        return subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), *args], env=env, capture_output=True,
                               timeout=300)
 
     def test_dry_run_then_trial_with_default_encoding(self):
@@ -180,6 +179,65 @@ class TrialRealFFmpeg(Tmp):
         self.assertEqual(self.src.read_bytes(), src_bytes)
         self.assertEqual(self.sibling.read_bytes(), SIBLING)
         self.assertFalse((self.dir / ".av1batch").exists())
+
+    def test_copied_skill_folder_runs_without_av1batch_script(self):
+        """#11: only skills/av1batch copied elsewhere (npx skills add, a manual copy), AV1BATCH_SCRIPT unset: the
+        script SKILL.md names, scripts/av1batch.py beside it, runs --try."""
+        skill = self.tmp / "copied skill" / "av1batch"
+        shutil.copytree(REPO / "skills" / "av1batch", skill, ignore=shutil.ignore_patterns("__pycache__"))
+        self.assertIn("`scripts/av1batch.py` in the folder of this `SKILL.md`", (skill / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertTrue((skill / "scripts" / "setup-windows.ps1").is_file())
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("AV1BATCH_SCRIPT", "PYTHONPATH")}
+        for args in (["--dry-run"], []):
+            r = subprocess.run([sys.executable, str(skill / "scripts" / "av1batch.py"), "--try", str(self.src), *args],
+                               env=env, cwd=self.tmp, capture_output=True, timeout=300, encoding="utf-8",
+                               errors="replace")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.dir / av1batch.TRIAL_DIR / "여름 휴가.av1.mkv").is_file())
+
+    def test_root_launcher_runs_the_script_and_passes_its_exit_code(self):
+        """#11: `python av1batch.py ...` in the repository folder still works, through the launcher left there."""
+        r = subprocess.run([sys.executable, str(REPO / "av1batch.py"), "--try", str(self.src), "--dry-run"],
+                           cwd=REPO, capture_output=True, timeout=300, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would write:", r.stdout)
+        not_video = self.write(self.dir / "not a video.mp4", b"text, not a video")
+        r = subprocess.run([sys.executable, str(REPO / "av1batch.py"), "--try", str(not_video)],
+                           cwd=REPO, capture_output=True, timeout=300, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, av1batch.FAILED_EXIT, r.stdout + r.stderr)
+        self.assertIn("FAIL: cannot read a video stream", r.stdout)
+
+
+class RootLauncher(unittest.TestCase):
+    """#11: the launcher at the repository root, without ffmpeg."""
+
+    def test_argument_error_exit_code_and_name(self):
+        r = subprocess.run([sys.executable, str(REPO / "av1batch.py"), "--try", str(REPO / "no such file.mp4")],
+                           capture_output=True, timeout=60, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("av1batch.py: error: --try: not a file", r.stderr)
+
+    def test_alone_without_the_skill_folder_says_so_in_one_line(self):
+        """#11 review finding 2: the launcher copied alone ends with one line naming the missing script, not a
+        traceback, and a code that is not 0."""
+        tmp = Path(tempfile.mkdtemp(prefix="av1batch-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        lone = tmp / "lone launcher" / "av1batch.py"
+        lone.parent.mkdir()
+        shutil.copy(REPO / "av1batch.py", lone)
+        r = subprocess.run([sys.executable, str(lone), "--help"], cwd=lone.parent, capture_output=True, timeout=60,
+                           encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr.splitlines(), [
+            f"av1batch.py: the script this file runs is not there: {lone.parent / 'skills' / 'av1batch' / 'scripts' / 'av1batch.py'} "
+            "(get the whole repository, or run skills/av1batch/scripts/av1batch.py from it)"])
+
+    def test_importing_it_runs_nothing(self):
+        r = subprocess.run([sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1]); print('imported')",
+                            str(REPO / "av1batch.py"), "--check-encoder"],
+                           capture_output=True, timeout=60, encoding="utf-8", errors="replace")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "imported"), r.stderr)
 
 
 @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "needs Windows PowerShell")
@@ -204,14 +262,41 @@ class SetupWindows(Tmp):
     def tool(self, name, line):
         (self.bin / (name + ".cmd")).write_text(f"@echo {line}\r\n", encoding="ascii")
 
-    def run_setup(self, *args):
+    def run_setup(self, *args, script=SCRIPTS / "setup-windows.ps1", cwd=None):
         env = {k: v for k, v in os.environ.items() if k.upper() not in ("PATH", "AV1BATCH_FFDIR")}
         system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
         env.update(PATH=f"{self.bin};{system}", AV1BATCH_WINGET=str(self.winget))
         r = subprocess.run([shutil.which("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                            str(REPO / "setup-windows.ps1"), *args], env=env, capture_output=True, text=True,
-                           timeout=120)
+                            str(script), *args], env=env, capture_output=True, text=True, timeout=120, cwd=cwd)
         return r.returncode, r.stdout
+
+    def printed_paths(self, out):
+        """The quoted file paths in the commands the check printed (install, then encoder check)."""
+        return [Path(p) for p in re.findall(r'-File "([^"]+)" -Install| "([^"]+)" --check-encoder', out)
+                for p in p if p]
+
+    def test_printed_commands_name_files_that_exist(self):
+        """#11 review finding 1: the commands the check prints name both files by full path, from the repository
+        folder (started as the README says) and from a copy of the skill folder alone
+        in a path with spaces, so they work as printed wherever they are run."""
+        copy = self.tmp / "copied skill" / "av1batch"
+        shutil.copytree(REPO / "skills" / "av1batch", copy, ignore=shutil.ignore_patterns("__pycache__"))
+        for where, script, cwd in (("repository", Path("skills") / "av1batch" / "scripts" / "setup-windows.ps1", REPO),
+                                   ("skill copy", Path("scripts") / "setup-windows.ps1", copy)):
+            with self.subTest(where=where):
+                for f in self.bin.iterdir():
+                    f.unlink()
+                here = (cwd / script).resolve()
+                code, out = self.run_setup(script=script, cwd=cwd)  # missing tools: prints the install command
+                self.assertEqual(code, 1, out)
+                self.assertEqual(self.printed_paths(out), [here], out)
+                self.tool("python", "3.12")
+                self.tool("ffmpeg", " V....D libsvtav1  SVT-AV1")
+                self.tool("ffprobe", "ffprobe version 7")
+                code, out = self.run_setup(script=script, cwd=cwd)  # all there: prints the encoder check
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.printed_paths(out), [here.parent / "av1batch.py"], out)
+                self.assertTrue((here.parent / "av1batch.py").is_file())
 
     def installed(self):
         return self.calls.read_text().split() if self.calls.exists() else []
@@ -227,6 +312,7 @@ class SetupWindows(Tmp):
         self.tool("python", "3.11")
         code, out = self.run_setup("-Install")
         self.assertEqual(code, 0, out)
+        self.assertEqual(self.printed_paths(out), [SCRIPTS / "av1batch.py"], out)  # in the "Done." line
         self.assertNotIn("Python.Python.3.12", self.installed())
         self.assertIn("Gyan.FFmpeg", self.installed())
         self.assertIn("--accept-package-agreements", self.installed())
@@ -287,13 +373,15 @@ class PluginManifests(unittest.TestCase):
             self.assertTrue((REPO / entry["source"] / ".claude-plugin" / "plugin.json").is_file(), entry)
 
     def test_skill_finds_the_script_inside_the_plugin(self):
-        """A plugin install is a copy of this folder: the skill's lookup (two folders up from SKILL.md)
+        """A plugin install is a copy of this folder: the skill's lookup (scripts/ beside SKILL.md, #11)
         must land on files that are in it, and the setup check must sit beside the script."""
-        skill = REPO / json.loads((REPO / ".claude-plugin/plugin.json").read_text())["skills"] / "av1batch" / "SKILL.md"
-        self.assertTrue(skill.is_file())
-        script = Path(os.path.realpath(skill)).parent.parent.parent / "av1batch.py"
-        self.assertTrue(script.is_file())
-        self.assertTrue((script.parent / "setup-windows.ps1").is_file())
+        for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
+            with self.subTest(manifest=rel):
+                skill = REPO / self.load(rel)["skills"] / "av1batch" / "SKILL.md"
+                self.assertTrue(skill.is_file())
+                script = skill.parent / "scripts" / "av1batch.py"
+                self.assertTrue(script.is_file())
+                self.assertTrue((script.parent / "setup-windows.ps1").is_file())
 
     @unittest.skipUnless(shutil.which("git") and (REPO / ".git").exists(), "needs a git checkout")
     def test_plugin_files_are_not_ignored(self):
@@ -301,9 +389,16 @@ class PluginManifests(unittest.TestCase):
         if subprocess.run(["git", "rev-parse"], cwd=REPO, env=env, capture_output=True).returncode:
             self.skipTest("git cannot read this checkout here (a worktree made on another system)")
         for rel in (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", ".codex-plugin/plugin.json",
-                    ".agents/plugins/marketplace.json", "setup-windows.ps1", "skills/av1batch/SKILL.md"):
+                    ".agents/plugins/marketplace.json", "skills/av1batch/SKILL.md", "skills/av1batch/scripts/av1batch.py",
+                    "skills/av1batch/scripts/setup-windows.ps1", "av1batch.py"):
             r = subprocess.run(["git", "check-ignore", "-q", rel], cwd=REPO, env=env)
             self.assertEqual(r.returncode, 1, f"{rel} is ignored by .gitignore")
+        # what a run can leave beside the script (cache, a root's state folder, a trial output): never tracked
+        for rel in ("skills/av1batch/scripts/__pycache__/av1batch.cpython-38.pyc", "skills/av1batch/scripts/.av1batch/run.out",
+                    "skills/av1batch/scripts/av1batch-trial/sample.av1.mkv",
+                    "skills/av1batch/scripts/av1batch-trial/sample.av1.mkv.log"):
+            r = subprocess.run(["git", "check-ignore", "--no-index", "-q", rel], cwd=REPO, env=env)
+            self.assertEqual(r.returncode, 0, f"{rel} is not ignored by .gitignore")
 
 
 if __name__ == "__main__":
