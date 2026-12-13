@@ -132,6 +132,55 @@ class Interrupt(Run):
         self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
         self.assertEqual(src.read_bytes(), SRC_BYTES)
 
+    def try_interrupted(self, src, covers):
+        try:
+            return self.main("--try", src, covers=covers)
+        except KeyboardInterrupt:  # (unittest would stop every test here)
+            self.fail("--try let Ctrl+C in the cover extraction through")
+
+    def test_try_interrupted_in_the_cover_extraction_leaves_no_file(self):
+        """#21: Ctrl+C while --try extracted a cover left the reserved output and temp output, both empty (and the
+        empty log), and a re-run wrote '<name>.av1 (2).mkv'."""
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        out_dir = self.root / av1batch.TRIAL_DIR
+        folders = []
+
+        def covers(src, info, work):
+            folders.append(work)
+            return interrupted_covers(src, info, work)
+        self.assertEqual(self.try_interrupted(src, covers), 130)
+        self.assertEqual(list(out_dir.iterdir()), [])
+        self.assertFalse(folders[0].exists())  # the cover begun went with its temp folder
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertEqual(self.main("--try", src), 0)  # the re-run gets the first name
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["clip.av1.mkv", "clip.av1.mkv.log"])
+
+    def test_try_interrupted_in_the_cover_extraction_leaves_files_of_those_names_alone(self):
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        out_dir = self.root / av1batch.TRIAL_DIR
+        names = ("clip.av1.mkv", "clip.av1.av1tmp.mkv", "clip.av1.mkv.log")  # the user's files, not this run's
+        for name in names:
+            self.write(out_dir / name, name.encode())
+        self.assertEqual(self.try_interrupted(src, interrupted_covers), 130)
+        self.assertEqual({p.name: p.read_bytes() for p in out_dir.iterdir()}, {n: n.encode() for n in names})
+
+    def test_folder_run_interrupted_in_the_cover_extraction_leaves_no_output(self):
+        """#21, the same moment in a folder run: no output name is reserved there and the temp output is not begun,
+        so the original stays alone in its folder (Ctrl+C ends the run as at the probe or the sample estimate)."""
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        with self.assertRaises(KeyboardInterrupt):
+            self.main(self.root, *CONV, covers=interrupted_covers)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".av1batch", "clip.mp4"])
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertIsNone(self.main(self.root, *CONV))  # a re-run converts it
+        self.assertTrue((self.root / "clip.mkv").is_file())
+
+
+def interrupted_covers(src, info, work):
+    """A stand-in extract_covers that has begun writing a cover, then gets Ctrl+C."""
+    (work / "cover0.jpg").write_bytes(b"partial")
+    raise KeyboardInterrupt
+
 
 def hold(lock):
     """Take a run's lock on this open lock file, as a run in progress holds it."""

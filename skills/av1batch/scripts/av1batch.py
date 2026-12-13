@@ -826,9 +826,15 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
         say(f"    would write: {trial_reserve(out_dir, src, create=False)[0]}")
         return 0
     out_dir.mkdir(parents=True, exist_ok=True)
-    final, tmp, log = trial_reserve(out_dir, src)
     with tempfile.TemporaryDirectory(prefix="av1batch-covers-") as covers_dir:
-        covers = extract_covers(src, info, Path(covers_dir))
+        # before the output names are reserved: Ctrl+C here leaves none of them behind, and a re-run gets the
+        # first name (#21). The covers go with this temp folder
+        try:
+            covers = extract_covers(src, info, Path(covers_dir))
+        except KeyboardInterrupt:
+            say("\nInterrupted. No output was written; the original was not touched.")
+            return 130
+        final, tmp, log = trial_reserve(out_dir, src)
         t0 = time.time()
         try:
             rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
