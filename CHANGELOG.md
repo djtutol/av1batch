@@ -8,6 +8,7 @@ av1batch 의 버전별 변경 내용입니다. 버전은 `.claude-plugin/plugin.
 
 - GitHub Actions 로 PR 과 main push 마다 `tests/` 를 실행합니다. Windows(Python 3.8, 3.12)와 Ubuntu(Python 3.8)에서 돌고, 실제 ffmpeg 로 하는 시험 변환 테스트도 포함합니다. (#8)
 - 이 변경 기록(`CHANGELOG.md`)을 추가했습니다. (#8)
+- MIT 라이선스(`LICENSE`)를 추가하고, Claude Code 플러그인 매니페스트(`av1batch`, `av1-progress`)에 `license` 를 적었습니다. (#8)
 
 ## 0.3.0 - 2026-12-11
 
