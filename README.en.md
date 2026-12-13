@@ -198,6 +198,6 @@ The log line `VR by name (<name>)` or `VR by resolution (<w>x<h>)` says which ru
 | `--try FILE` | - | convert only this file into a new file in an `av1batch-trial` folder beside it (`--trial-dir DIR` for another folder); the original and every other file stay as they are, no state folder is made. With `--dry-run` it writes nothing and only shows the output name it would use |
 | `--check-encoder` | off | test both encoders, show which one `auto` picks and how to fix a failure, then exit; needs no folder |
 | `--collect-vr` | off | after the last file of a VR group spread over several folders, move the group into one folder. Without it, no file changes folder |
-| `--detach` | off | start the conversion in the background, apart from the terminal and session, print its PID and where its log and output file (`<folder>/.av1batch/run.out`) are, and return. On macOS it keeps the Mac awake until the run ends. Not with `--dry-run`, `--find-dups` or `--try` |
+| `--detach` | off | start the conversion in the background, apart from the terminal and session, print its PID and where its log and output file (`<folder>/.av1batch/run.out`) are, and return. On macOS it keeps the Mac awake until the run ends. Not with `--dry-run`, `--find-dups`, `--try` or `--check-encoder` |
 
 All other options are listed in the [Korean README](README.md#옵션).

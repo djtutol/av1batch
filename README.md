@@ -554,7 +554,7 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 | `--find-dups` | 꺼짐 | 중복 리포트만 작성 |
 | `--delete-dups` | 꺼짐 | 실행 시작 시 중복 사본 삭제 후 변환 |
 | `--collect-vr` | 꺼짐 | 여러 폴더에 흩어진 같은 이름의 VR 묶음을 처리 후 한 폴더로 옮김 |
-| `--detach` | 꺼짐 | 변환을 터미널·세션과 떨어진 백그라운드로 띄우고 PID, 로그, 출력 파일(`<폴더>/.av1batch/run.out`) 위치를 보여 준 뒤 바로 돌아옴. macOS 는 끝날 때까지 잠자기 방지. `--dry-run`·`--find-dups`·`--try` 와는 함께 쓰지 않음 |
+| `--detach` | 꺼짐 | 변환을 터미널·세션과 떨어진 백그라운드로 띄우고 PID, 로그, 출력 파일(`<폴더>/.av1batch/run.out`) 위치를 보여 준 뒤 바로 돌아옴. macOS 는 끝날 때까지 잠자기 방지. `--dry-run`·`--find-dups`·`--try`·`--check-encoder` 와는 함께 쓰지 않음 |
 
 | 환경 변수 | 설명 |
 |---|---|

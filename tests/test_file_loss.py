@@ -98,7 +98,7 @@ class BackupCollision(Tmp):
         return self.run_main(self.root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=ffmpeg)
 
     def test_normal_backup_keeps_original_bytes(self):
-        self.convert()
+        self.assertIsNone(self.convert())  # main() returned: exit code 0
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
         self.assertFalse(self.src.exists())
         self.assertTrue((self.root / "sample.mkv").is_file())
