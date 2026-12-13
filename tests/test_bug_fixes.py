@@ -8,7 +8,7 @@ ffmpeg/ffprobe are replaced by stubs, except in the one detached run that starts
 classes that need real ffmpeg (skipped without it).
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import _thread, hashlib, io, json, os, re, shutil, subprocess, sys, threading, time, unittest
+import _thread, errno, hashlib, io, json, os, re, shutil, subprocess, sys, threading, time, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -1155,7 +1155,8 @@ class SourceErrors(Run):
         self.assertEqual(a.read_bytes(), b"\0" * 100_000)  # replaced by its output, as before
         self.assertFalse(b.exists())
         self.assertEqual(sorted(p.name for p in self.root.iterdir() if p.is_file()), ["a.mkv", "b.mkv"])
-        self.assertTrue(all(re.fullmatch(r"out_md5=[0-9a-f]{32}", r[6]) for r in state_rows(self.root)))
+        # and the strict check's time apart (#37)
+        self.assertTrue(all(re.fullmatch(r"out_md5=[0-9a-f]{32} check_secs=\d+\.\d", r[6]) for r in state_rows(self.root)))
         self.assertEqual({r[0] for r in ledger(self.root).values()}, {"deleted"})
         self.assertNotIn("errors reading the source", self.log())
         self.assertIn("Result: 2 converted, 0 skipped, 0 failed; exit code 0", self.last_line())
@@ -1599,15 +1600,15 @@ class StrictCheck(Run):
                 for p in (mkv, mp4, c, d):  # each encoded once and checked once; the second run neither
                     self.assertEqual(self.ffmpeg.runs(p.name), ["encode", "check"], p.name)
                 rows = {r[0]: r for r in state_rows(self.root)}
-                self.assertRegex(rows[mkv.name][6], r"^out_md5=[0-9a-f]{32} source_errors=1 original=source "
-                                                    r"output=a silent\.av1\.mkv$")
+                self.assertRegex(rows[mkv.name][6], r"^out_md5=[0-9a-f]{32} check_secs=\d+\.\d source_errors=1 "
+                                                    r"original=source output=a silent\.av1\.mkv$")
                 self.assertRegex(rows[mp4.name][6], r" source_errors=1 original=source output=b silent\.mkv$")
                 self.assertEqual({k: v[0] for k, v in ledger(self.root).items()},
                                  {mkv.name: "source", mp4.name: "source", c.name: "deleted", d.name: "deleted"})
                 self.assertEqual(c.read_bytes(), b"\0" * 100_000)  # replaced by its output, as before
                 self.assertFalse(d.exists())
                 for name in (c.name, d.name):
-                    self.assertNotIn("source_errors", rows[name][6])
+                    self.assertRegex(rows[name][6], r"^out_md5=[0-9a-f]{32} check_secs=\d+\.\d$")
                 first, second = self.log().split("=== run start")[1:]
                 self.assertEqual(first.count("    strict check (--delete-original): decoding the video once more on "
                                              "the CPU (-err_detect explode)\n"), 4)
@@ -1617,6 +1618,11 @@ class StrictCheck(Run):
                               "000001f550b19f00] [dec:hevc @ 000001f550bfee80] Decoding error: Invalid data found when "
                               "processing input; log: ", first)
                 self.assertIn("a silent.mkv.check.log). The output may be missing parts", first)
+                # the check's own time, apart from the encode's (secs and speed stay the encode's)
+                self.assertEqual(len(re.findall(r"    strict check: \d+\.\d s, exit code 0, 1 error line\n", first)),
+                                 2)
+                self.assertEqual(len(re.findall(r"    strict check: \d+\.\d s, exit code 0, 0 error lines\n",
+                                                first)), 2)
                 self.assertIn("Result: 4 converted, 0 skipped, 0 failed (2 converted from a source with errors reading "
                               "it, originals kept); exit code 4", first)
                 self.assertIn("2 files converted in earlier runs from a source with errors reading it", second)
@@ -1630,6 +1636,10 @@ class StrictCheck(Run):
                                                        r"output=x failcheck\.av1\.mkv$")
         log = self.log()
         self.assertIn("(not deleted despite --delete-original: errors reading the source could not be checked)", log)
+        # told apart from messages not all read
+        self.assertIn("note: errors reading the source could not be checked (the strict check ended with exit code 1 "
+                      "and no error line; log: ", log)
+        self.assertNotIn("messages were not all read", log)
         self.assertIn("(1 converted without a check for errors reading the source, original kept); exit code 4", log)
 
     def test_an_encode_with_errors_keeps_its_original_without_the_check(self):
@@ -1681,7 +1691,8 @@ class StrictCheck(Run):
         vs = {"index": 2}
         cmd = av1batch.strict_check_cmd(Path("a.mp4"), vs)
         self.assertEqual(cmd[1:], ["-hide_banner", "-nostdin", "-loglevel", "error", "-stats", "-stats_period", "5",
-                                   "-err_detect", "explode", "-i", "a.mp4", "-map", "0:2", "-f", "null", "-"])
+                                   "-err_detect", "explode", "-threads", "4", "-i", "a.mp4", "-map", "0:2", "-f", "null",
+                                   "-"])
         self.assertEqual(av1batch.strict_check_cmd(Path("a.AVI"), vs)[8:12],
                          ["-err_detect", "explode", "-fflags", "+genpts"])
         seen = [0, "", False]
@@ -1689,6 +1700,113 @@ class StrictCheck(Run):
             av1batch.count_source_error(seen, line.strip())
         self.assertEqual(seen[:2], [1, "[vist#0:0/hevc @ 000001f550b19f00] [dec:hevc @ 000001f550bfee80] Decoding "
                                        "error: Invalid data found when processing input"])
+        # only the discard muxer's timestamp note is left out: any other "[null @" line counts, in any log
+        for line, n in (("[null @ 0x55d0c1a2b3c0] Application provided invalid, non monotonically increasing dts to "
+                         "muxer in stream 0: 7 >= 7", 0),
+                        ("[null @ 000001f552bf8fc0] pts (12) < dts (15) in stream 0", 1),
+                        ("[null @ 000001f552bf8fc0] Application provided invalid, non monotonically increasing dts to "
+                         "muxer in stream 0: 15 >= 12 (more)", 1)):
+            seen = [0, "", False]
+            av1batch.count_source_error(seen, line)
+            self.assertEqual(seen[0], n, line)
+
+    def test_the_note_tells_a_failed_check_from_messages_not_all_read(self):
+        log = Path("x.check.log")
+        self.assertIn("(the strict check ended with exit code 1 and no error line; log: x.check.log)",
+                      av1batch.source_errors_note(0, "", log, False, 1))
+        self.assertIn("(ffmpeg's messages were not all read; log: x.check.log)",
+                      av1batch.source_errors_note(0, "", log, False))
+
+
+def utf8_len(s):
+    return len(s.encode())
+
+
+class NameCapped(StrictDecoderOnly):
+    """StrictDecoderOnly on a file system that refuses a file name over 255 bytes, as Linux file systems do."""
+
+    def __call__(self, cmd, logfile):
+        if utf8_len(Path(logfile).name) > 255:
+            raise OSError(errno.ENAMETOOLONG, "File name too long", str(logfile))
+        return super().__call__(cmd, logfile)
+
+
+class LogNames(Run):
+    """#37 (PR #53, review 1): a log is named after the file's path in the folder (its / as __), cut from the front to
+    251 bytes of UTF-8 so that '.log' fits in the 255-byte cap on file names. The strict check's '.check.log' took the
+    same cut, so a cut name of 246 to 251 bytes gave a check log name of 256 to 261: on a file system that refuses
+    it, the run stopped with the original in place, a temp output left and no state row. Now each suffix cuts the
+    name to fit (log_file); the .log keeps its name, and a name cut further ends with a short hash of the path."""
+
+    def bodies(self):
+        """rel -> the bytes of its cut .log name without '.log': 245 to 251 bytes, from Korean (3 bytes), a 4-byte
+        char and ASCII, with the path's / between folder and file."""
+        out = {}
+        for want in range(245, 252):
+            for char in ("가", "😀"):
+                for tail in ("x.mkv", "😀.mkv", "가😀.mkv"):
+                    head = want - 2 - utf8_len(tail)  # folder bytes; '__' takes 2
+                    rel = char * (head // utf8_len(char)) + "a" * (head % utf8_len(char)) + "/" + tail
+                    self.assertEqual(utf8_len(rel.replace("/", "__")), want, rel)
+                    out[rel] = want
+        return out
+
+    def test_each_suffix_fits_and_the_log_keeps_its_name(self):
+        old = lambda rel: rel.replace("/", "__")[-150:].encode()[-251:].decode(errors="ignore") + ".log"
+        for rel, n in self.bodies().items():
+            with self.subTest(rel=rel, bytes=n):
+                self.assertEqual(av1batch.log_file(self.tmp, rel), self.tmp / old(rel))
+                for suffix in (".check.log", ".cpu.log", ".svt.log"):
+                    name = av1batch.log_file(self.tmp, rel, suffix).name
+                    self.assertLessEqual(utf8_len(name), 255, name)
+                    self.assertTrue(name.endswith(suffix))
+                    if n + utf8_len(suffix) <= 255:  # as before: the .log's name with this suffix
+                        self.assertEqual(name, old(rel)[:-4] + suffix)
+                    else:
+                        self.assertRegex(name, r"~[0-9a-f]{8}" + re.escape(suffix) + "$")
+        # a short path keeps the names it had
+        self.assertEqual(av1batch.log_file(self.tmp, "a/b c.mp4", ".check.log").name, "a__b c.mp4.check.log")
+
+    def test_two_cut_names_that_meet_get_apart(self):
+        long = "가" * 80
+        # the same last 245 bytes: one .check.log without the hash
+        a, b = av1batch.log_file(self.tmp, f"A/{long}/x.mkv", ".check.log"), \
+            av1batch.log_file(self.tmp, f"B/{long}/x.mkv", ".check.log")
+        self.assertNotEqual(a, b)
+        # the same last 251 bytes: the .log names meet, as before; the check logs do not
+        c, d = f"{'가' * 60}/{long}/x.mkv", f"{'나' * 60}/{long}/x.mkv"
+        self.assertEqual(av1batch.log_file(self.tmp, c), av1batch.log_file(self.tmp, d))
+        self.assertNotEqual(av1batch.log_file(self.tmp, c, ".check.log"), av1batch.log_file(self.tmp, d, ".check.log"))
+
+    def test_a_long_korean_path_is_checked_and_the_run_goes_on(self):
+        # review 1's case: folder 240 bytes, file 5 bytes; cut name 247 bytes, .log 251, .check.log was 257
+        long = "가" * 80
+        sound = self.write(self.root / long / "x.mkv", SRC_BYTES + b"x")
+        silent = self.write(self.root / "A" / long / "x silent.mkv", SRC_BYTES + b"s")  # the same tail as B's
+        other = self.write(self.root / "B" / long / "x silent.mkv", SRC_BYTES + b"o")
+        nxt = self.write(self.root / "z.mp4", SRC_BYTES + b"z")
+        ffmpeg = NameCapped()
+        code = self.main(self.root, "--no-estimate", "--min-free-gb", "0", "--encoder", "svt", "--delete-original",
+                         ffmpeg=ffmpeg, probe=av1_probe)
+        self.assertEqual(code, av1batch.SOURCE_ERRORS_EXIT)
+        self.assertEqual(sorted(ffmpeg.calls), sorted([(n, k) for n in ("x.mkv", "x silent.mkv", "x silent.mkv", "z.mp4")
+                                                       for k in ("encode", "check")]))
+        self.assertEqual(sound.read_bytes(), b"\0" * 100_000)  # replaced by its output
+        self.assertFalse(nxt.exists())  # the next file: converted, its original deleted
+        self.assertEqual(silent.read_bytes(), SRC_BYTES + b"s")  # kept: the check's line
+        self.assertEqual(other.read_bytes(), SRC_BYTES + b"o")
+        self.assertEqual(list(self.root.rglob("*" + av1batch.TMP_SUFFIX)), [])
+        rows = {r[0]: r for r in state_rows(self.root)}
+        self.assertEqual({rel: r[1] for rel, r in rows.items()},
+                         {f"{long}/x.mkv": "done", f"A/{long}/x silent.mkv": "done",
+                          f"B/{long}/x silent.mkv": "done", "z.mp4": "done"})
+        logs = sorted((self.root / ".av1batch" / "logs").iterdir())
+        self.assertTrue(all(utf8_len(p.name) <= 255 for p in logs), [utf8_len(p.name) for p in logs])
+        checks = [p for p in logs if p.name.endswith(".check.log")]
+        self.assertEqual(len(checks), 4)  # A's and B's apart, though their cut names are the same
+        self.assertIn(f"{long}__x.mkv.log", [p.name for p in logs])  # the .log as before
+        self.assertIn("Result: 4 converted, 0 skipped, 0 failed (2 converted from a source with errors reading "
+                      "it, originals kept); exit code 4", self.log())
 
 
 class FailingPipe:
