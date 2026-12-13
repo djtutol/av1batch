@@ -213,10 +213,14 @@ def vr_groups_first(files, root, state):
     return [p for k in order for p in sorted(groups[k], key=natural)]
 
 
-def collect_group(root, key, dirs, state, state_path):
+def collect_group(root, key, dirs, state, state_path, kept_here=None):
     """Move the video files of one VR group spread over several folders into one folder: a folder whose
     name has the base name, holding the most of its files (ties: the folder of the first part).
-    A name already taken in the target is left where it is. Emptied folders are removed."""
+    A name already taken in the target is left where it is, and so are the files of kept_here (rel -> output rel):
+    an original kept at its own path for errors reading the source, and its output, which state.tsv and
+    originals.tsv know at that path only. Emptied folders are removed."""
+    stay = {r: "original kept at its own path (errors reading the source)" for r in kept_here or {}}
+    stay.update({o: f"output of {r}, whose original is kept at its own path" for r, o in (kept_here or {}).items()})
     files = sorted((p for d in dirs if d.is_dir() for p in d.iterdir()
                     if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.endswith(TMP_SUFFIX)
                     and vr_group(p, root) == key), key=natural)
@@ -229,6 +233,9 @@ def collect_group(root, key, dirs, state, state_path):
     for p in files:
         dst = target / p.name
         if p.parent == target:
+            continue
+        if p.relative_to(root).as_posix() in stay:
+            say(f"    collect: {p.relative_to(root)} left in place: {stay[p.relative_to(root).as_posix()]}")
             continue
         if dst.exists():
             say(f"    collect: {p.relative_to(root)} left in place, {p.name} already in target folder")
@@ -490,6 +497,11 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
 
     # a path met in several groups is listed for removal once at most, and a file listed for removal is
     # never another group's keeper (nor the other way round): no double delete, no copy left keepless
+    # an original kept at its own path for errors reading the source, and its output: never deleted as a duplicate
+    stay = {}
+    for r, (_, where, out) in source_error_rows(state_path).items():
+        if where == "source":
+            stay[r], stay[out] = "original kept for errors reading the source", f"output of {r}, original kept"
     deleted, dup_bytes, gone, kept = [], 0, set(), set()
     for kind, h, g, check in groups:
         keep = g[0]
@@ -497,6 +509,10 @@ def find_dups(root, files, state_path, backup, archive, work, delete):
             continue
         for p in g[1:]:
             if same_file(keep, p) or p in gone or p in kept:  # one file is never its own duplicate
+                continue
+            if rel(p) in stay:
+                rows.append((kind, h, f"{p.stat().st_size / 1e9:.2f}", rel(keep), rel(p), f"kept: {stay[rel(p)]}"))
+                say(f"    dup: kept {rel(p)} (same as {rel(keep)}): {stay[rel(p)]}")
                 continue
             gone.add(p)
             kept.add(keep)
@@ -655,49 +671,60 @@ def decode_errors(path, dur, hwdec):
 # settings, which it prints as Svt[info] lines whatever ffmpeg's log level
 NOT_SOURCE = ("frame=", "Svt[", "[libsvtav1 @", "[av1_nvenc @", "[out#", "[vost#", "[enc:", "Last message repeated",
               "av1batch:")
+# what ffmpeg (n9.1, RTX 4060) writes when the GPU cannot decode a sound 10-bit H.264 source, which it then decodes on
+# the CPU, all of it: these exact lines only, so any other line of the h264 decoder still counts
+HWDEC_FALLBACK = re.compile(r"\[h264 @ (0x)?[0-9a-fA-F]+\] (Hardware is lacking required capabilities"
+                            r"|Failed setup for format (cuda|cuarray): hwaccel initialisation returned error\.)")
+# str(log) -> [error lines, the first, True once ffmpeg's stderr was read to its end]: what run_ffmpeg read from
+# ffmpeg for the last encode written to that log, so the check does not depend on opening the log again
+SOURCE_ERRORS = {}
+
+
+def count_source_error(seen, line):
+    """Count line (one line of ffmpeg's stderr, stripped) in seen (see SOURCE_ERRORS) if it is about reading the
+    source: a demuxer or decoder error, such as a damaged packet or a file that ends early."""
+    if line and not line.startswith(NOT_SOURCE) and not HWDEC_FALLBACK.fullmatch(line):
+        seen[0] += 1
+        seen[1] = seen[1] or line[:200]
 
 
 def source_errors(log):
-    """(count, first) of the lines ffmpeg wrote to log (an encode at -loglevel error) while reading or decoding the
-    source: demuxer and decoder errors, such as a damaged packet or a file that ends early. Such an encode leaves the
-    broken part out and still exits 0, and the output checks pass it when the source gives no frame count (MKV).
-    Streams copied as they are (audio, subtitles) are not decoded, so damage there gives no line. (0, '') when
-    there is none or the log cannot be read."""
-    n, first = 0, ""
-    try:
-        with open(log, "rb") as f:
-            next(f, None)  # the command line run_ffmpeg wrote
-            for chunk in f:
-                for line in chunk.decode("utf-8", errors="replace").split("\r"):
-                    line = line.strip()
-                    if line and not line.startswith(NOT_SOURCE):
-                        n += 1
-                        first = first or line[:200]
-    except OSError:
-        return 0, ""
-    return n, first
+    """(count, first, checked) for the last encode run_ffmpeg wrote to log (at -loglevel error): the lines ffmpeg wrote
+    while reading or decoding the source (count_source_error). Such an encode leaves the broken part out and still
+    exits 0, and the output checks pass it when the source gives no frame count (MKV). Streams copied as they are
+    (audio, subtitles) are not decoded, so damage there gives no line. checked is False when there is no record of
+    that encode or its stderr was not read to its end: whether the source gave errors is then not known (count holds
+    the lines read before)."""
+    seen = SOURCE_ERRORS.get(str(log))
+    return (seen[0], seen[1], seen[2]) if seen else (0, "", False)
 
 
-def source_errors_note(n, first, log):
-    """The note for an output made from a source that gave errors while it was read (source_errors)."""
-    return (f"note: errors reading the source: ffmpeg reported {n} line{'s' if n != 1 else ''} (first: {first}; "
-            f"log: {log}). The output may be missing parts of the source; play it before deleting the original")
+def source_errors_note(n, first, log, checked=True):
+    """The note for an output made from a source that gave errors while it was read, or whose encode could not be
+    checked for them (source_errors)."""
+    if not n:
+        return (f"note: errors reading the source could not be checked (ffmpeg's messages were not all read; log: "
+                f"{log}). The output may be missing parts of the source; play it before deleting the original")
+    return (f"note: errors reading the source: ffmpeg reported {'at least ' if not checked else ''}{n} "
+            f"line{'s' if n != 1 else ''} (first: {first}; log: {log}). The output may be missing parts of the source; "
+            "play it before deleting the original")
 
 
 # the state.tsv note of a conversion from a source that gave errors while it was read, after out_md5: where the
 # original is (left at its own path, or the backup as usual) and the output, last since a path may hold spaces
-SOURCE_ERRORS_ROW = re.compile(r"\bsource_errors=(\d+) original=(source|backup) output=(.+)$")
+SOURCE_ERRORS_ROW = re.compile(r"\bsource_errors=(\d+|unchecked) original=(source|backup) output=(.+)$")
 
 
 def source_error_rows(state_path):
     """rel -> (error lines, 'source' or 'backup', output rel) of each file whose last state.tsv row is a conversion
-    from a source that gave errors while it was read."""
+    from a source that gave errors while it was read (error lines None: they could not be checked)."""
     rows = {}
     for line in state_path.read_text(encoding="utf-8").splitlines() if state_path.exists() else []:
         f = line.split("\t")
         if len(f) >= 2:
             m = SOURCE_ERRORS_ROW.search(f[6]) if f[1] == "done" and len(f) > 6 else None
-            rows[f[0]] = (int(m.group(1)), m.group(2), m.group(3)) if m else None
+            n = None if m and m.group(1) == "unchecked" else int(m.group(1)) if m else None
+            rows[f[0]] = (n, m.group(2), m.group(3)) if m else None
     return {rel: r for rel, r in rows.items() if r}
 
 
@@ -844,16 +871,18 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
         say(f"    {chroma_note(vs)}")
     if out_size / size > args.max_ratio:
         say(f"    note: above --max-ratio {args.max_ratio}; a folder run would keep this original as it is")
-    n_err, first_err = source_errors(log)
-    if n_err:  # a folder run would keep this original, even with --delete-original
-        say(f"    {source_errors_note(n_err, first_err, log)}")
+    n_err, first_err, checked = source_errors(log)
+    flagged = n_err > 0 or not checked  # a folder run would keep this original, even with --delete-original
+    if flagged:
+        say(f"    {source_errors_note(n_err, first_err, log, checked)}")
     say("Play the output and compare. Nothing else was changed; delete the output when you are done with it.")
-    return SOURCE_ERRORS_EXIT if n_err else 0
+    return SOURCE_ERRORS_EXIT if flagged else 0
 
 
 def run_ffmpeg(cmd, logfile):
     """Run ffmpeg, mirror its stats line on the terminal, keep stderr in logfile.
     Kill it when its frame count has not moved for STALL_SECS."""
+    seen = SOURCE_ERRORS[str(logfile)] = [0, "", False]  # filled from the stderr read below
     with open(logfile, "wb") as log:
         log.write((" ".join(cmd) + "\n\n").encode())
         p = subprocess.Popen(cmd, stderr=subprocess.PIPE)
@@ -879,6 +908,7 @@ def run_ffmpeg(cmd, logfile):
                 if ch in b"\r\n":
                     log.flush()  # the progress pane reads this log while ffmpeg runs
                     line = buf.decode(errors="replace").strip()
+                    count_source_error(seen, line)
                     m = re.match(r"frame=\s*(\d+)", line)
                     if m and m.group(1) != progress["frame"]:
                         progress.update(frame=m.group(1), at=time.monotonic())
@@ -887,6 +917,8 @@ def run_ffmpeg(cmd, logfile):
                     buf = b""
                 else:
                     buf += ch
+            count_source_error(seen, buf.decode(errors="replace").strip())  # a last line with no line end
+            seen[2] = True
         except KeyboardInterrupt:
             # stop ffmpeg before the caller removes its partial output. Windows cannot send a child SIGINT
             # (ValueError: Unsupported signal), so end it there; it has usually had the console's Ctrl+C already
@@ -1760,9 +1792,13 @@ def main():
     if earlier_errors:  # said again on every run, so the note is not lost with an earlier run's output
         say(f"  {len(earlier_errors)} file{'s' if len(earlier_errors) != 1 else ''} converted in earlier runs from a "
             "source with errors reading it; play each output before deleting its original:")
-        for rel, (n_err, where, out) in earlier_errors.items():
-            say(f"    {out}: {n_err} error line{'s' if n_err != 1 else ''}; original "
-                + (f"kept at {rel}" if where == "source" else f"{rel} kept as a backup (see {ORIGINALS})"))
+        for rel, (n_err, where, out) in earlier_errors.items():  # where the files were left, as found now
+            found = lambda r: (root / r).is_file()
+            say(f"    {out}{'' if found(out) else ' (not found at this recorded path)'}: "
+                + ("errors reading the source not checked" if n_err is None
+                   else f"{n_err} error line{'s' if n_err != 1 else ''}") + "; original "
+                + ((f"kept at {rel}" if found(rel) else f"not found at its recorded path {rel}") if where == "source"
+                   else f"{rel} kept as a backup (see {ORIGINALS})"))
     if args.dry_run:
         say(f"  encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
         if not args.delete_original or not args.delete_vr_original:
@@ -1812,13 +1848,15 @@ def main():
         k = vr_group(p, root)
         left[k] -= 1
         if left[k] == 0 and k in name_dirs:
-            collect_group(root, k, name_dirs[k], state, state_path)
+            collect_group(root, k, name_dirs[k], state, state_path, kept_here)
 
+    # originals kept at their own path for errors reading the source (earlier runs and this one): not collected
+    kept_here = {r: out for r, (_, where, out) in earlier_errors.items() if where == "source"}
     if not args.collect_vr:  # opt-in: by default no file is moved to another folder
         name_dirs.clear()
     for k, dirs in name_dirs.items():  # groups finished in earlier runs
         if left[k] == 0 and len(dirs) > 1:
-            collect_group(root, k, dirs, state, state_path)
+            collect_group(root, k, dirs, state, state_path, kept_here)
 
     counts = collections.Counter()  # this run's files: done, skip, fail
 
@@ -1828,6 +1866,7 @@ def main():
 
     converted = 0
     source_errors_done = 0  # this run's files converted from a source that gave errors while it was read
+    unchecked_done = 0  # this run's files converted whose encode could not be checked for such errors
     prev = None
     for i, src in enumerate(todo, 1):
         if prev is not None:  # the file before has been handled, whatever its outcome
@@ -1956,13 +1995,16 @@ def main():
         # the output's bytes, so --delete-dups can later tell it from another file of its name and size
         out_hash = md5_file(tmp)
         # errors reading the source: the output may lack part of it, so its original is neither deleted nor replaced
-        n_err, first_err = source_errors(used_log)
-        keep = delete and n_err > 0  # the original stays at its own path despite --delete-original
+        # (or the encode could not be checked for them): it stays at its own path despite --delete-original
+        n_err, first_err, checked = source_errors(used_log)
+        flagged = n_err > 0 or not checked
+        why_kept = "errors reading the source" + ("" if n_err else " could not be checked")
+        keep = delete and flagged
         if keep and final == src:  # an MKV source: the output must not take its name
             final = kept_output_path(src)
             if final is None:  # the temp output is a leftover that the next run removes
-                say(f"    FAIL: no free output name beside {src} (its original is kept: errors reading the source)")
-                outcome(rel, "fail", size, out_size, secs, "no free output name; errors reading the source")
+                say(f"    FAIL: no free output name beside {src} (its original is kept: {why_kept})")
+                outcome(rel, "fail", size, out_size, secs, f"no free output name; {why_kept}")
                 continue
         if delete:
             # commit the output first, so a crash here never loses both files
@@ -2008,7 +2050,8 @@ def main():
                 continue
         say(f"    output: {final}")
         if keep:
-            say(f"    original: kept at {src} (not deleted despite --delete-original: errors reading the source)")
+            say(f"    original: kept at {src} (not deleted despite --delete-original: {why_kept})")
+            kept_here[rel] = final.relative_to(root).as_posix()
         else:
             say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
         space.converted(rel, final, size, out_size, None if delete else backup / rel, in_place=keep)
@@ -2032,10 +2075,11 @@ def main():
         if file_args.encoder == "svt" and chroma_note(vs):  # only now: a skip or a failure keeps the original as it was
             say(f"    {chroma_note(vs)}")
         note = f"out_md5={out_hash}"
-        if n_err:
-            say(f"    {source_errors_note(n_err, first_err, used_log)}")
-            source_errors_done += 1
-            note += (f" source_errors={n_err} original={'source' if keep else 'backup'} "
+        if flagged:
+            say(f"    {source_errors_note(n_err, first_err, used_log, checked)}")
+            source_errors_done += n_err > 0
+            unchecked_done += not n_err
+            note += (f" source_errors={n_err or 'unchecked'} original={'source' if keep else 'backup'} "
                      f"output={final.relative_to(root).as_posix()}")
         outcome(rel, "done", size, out_size, secs, note)
 
@@ -2049,11 +2093,13 @@ def main():
         say(line)
     say(f"Finished. Video size -{(space.src - space.out) / 1e9:.1f} GB this run (not the same as free space: "
         f"see above). State: {state_path}")
-    code = FAILED_EXIT if counts["fail"] else SOURCE_ERRORS_EXIT if source_errors_done else 0
+    code = FAILED_EXIT if counts["fail"] else SOURCE_ERRORS_EXIT if source_errors_done or unchecked_done else 0
     left = len(todo) - sum(counts.values())
-    n, m = source_errors_done, len(earlier_errors)
+    n, k, m = source_errors_done, unchecked_done, len(earlier_errors)
     notes = ([f"{earlier_fail} failed in earlier runs, not retried: add --retry-failed"] if earlier_fail else []) \
         + ([f"{n} converted from a source with errors reading it, original{'s' if n != 1 else ''} kept"] if n else []) \
+        + ([f"{k} converted without a check for errors reading the source, original{'s' if k != 1 else ''} kept"]
+           if k else []) \
         + ([f"{m} converted in earlier runs from a source with errors reading it, listed at the start"] if m else []) \
         + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"

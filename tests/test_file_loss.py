@@ -3,7 +3,7 @@
 ffmpeg/ffprobe are replaced by stubs, so no real video, encoder or batch folder is needed.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import hashlib, json, os, shutil, subprocess, sys, tempfile, unittest
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -31,6 +31,25 @@ def fake_ffmpeg(cmd, logfile):
     return 0
 
 
+def as_ffmpeg(stand_in):
+    """run_ffmpeg for a stand-in that plays ffmpeg: what it leaves in the log after the command line is taken as the
+    stderr run_ffmpeg would have read, and counted the same way (av1batch.SOURCE_ERRORS), unless the stand-in records
+    the encode itself."""
+    def run(cmd, logfile):
+        av1batch.SOURCE_ERRORS.pop(str(logfile), None)
+        rc = stand_in(cmd, logfile)
+        if str(logfile) not in av1batch.SOURCE_ERRORS:
+            seen = av1batch.SOURCE_ERRORS[str(logfile)] = [0, "", True]
+            try:
+                text = Path(logfile).read_bytes().decode(errors="replace").partition("\n")[2]
+            except OSError:
+                text = ""
+            for line in re.split(r"[\r\n]", text):
+                av1batch.count_source_error(seen, line.strip())
+        return rc
+    return run
+
+
 def fake_run(cmd, *a, **kw):  # only the encoder check reaches subprocess.run in these runs
     return subprocess.CompletedProcess(cmd, 0, stdout=" V....D libsvtav1  SVT-AV1\n", stderr="")
 
@@ -51,7 +70,7 @@ class Tmp(unittest.TestCase):
         with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]), \
                 mock.patch.object(av1batch.subprocess, "run", fake_run), \
                 mock.patch.object(av1batch, "probe", fake_probe), \
-                mock.patch.object(av1batch, "run_ffmpeg", ffmpeg), \
+                mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(ffmpeg)), \
                 mock.patch.object(av1batch, "extract_covers", lambda *a: []), \
                 mock.patch.object(av1batch, "decode_errors", lambda *a: None):
             try:
