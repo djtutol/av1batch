@@ -14,6 +14,7 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   Under `--delete-original` it stays at its own path (`original=source`): `--collect-vr` does not move that original or its output, and `--delete-dups` does not delete them.
   Only those are protected: an original that went to the backup (default runs, or a VR original without `--delete-vr-original`) is backed up as usual, and `--collect-vr` can move its output.
   If reading ffmpeg's messages fails during an encode (`reading ffmpeg's messages failed`), that attempt is stopped and fails like an ffmpeg error: its output is never committed, the original is not touched, and with no retry left the file is `fail`.
+  If a retry succeeds, that retry is what counts: its output is checked and the original deleted or backed up as for any other file.
   With no failed file, the run ends with exit code 4 (a failure gives 3 instead).
   Copied streams (audio, subtitles) are not decoded during the encode, so damage there gives no such error; the output check's test decode can still catch it where it reads.
   The GPU decoder passes over some damage the CPU decoder reports, so an original `--delete-original` deletes or replaces is decoded on the CPU, also on NVENC.
@@ -74,7 +75,7 @@ These hold for every request, whether or not a reference file was read.
 - To end a run at once, use Ctrl+C or kill it by its PID only. Never use `pkill -f` or `killall`: they can match other processes, including the shell that runs them.
 - Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …". `--dry-run` and `--find-dups` do not hold the lock, so they can run alongside a run in progress.
   Exception, checked once when the search starts: when its report lists deleted copies, a search takes the lock for an instant to see whether a run holds it.
-  It stops (exit 1) instead of rewriting that report while another run is going on, or when the report or the lock cannot be read (`references/duplicates.md`).
+  It stops (exit 1) instead of rewriting that report while another run is going on, or when the report cannot be read or the lock cannot be checked, each said in its own words (`references/duplicates.md`).
   A conversion started in that instant ends with "Another av1batch run …": run it again. `--try` takes no lock, so this never stops it.
   A `--find-dups` report made during a conversion is provisional; before deleting, search again after the conversion ends.
 - After `Could not confirm that the background run started`, check `run.out` and the log before starting again: the first run may still be starting.

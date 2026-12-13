@@ -9,7 +9,7 @@ Read this when `--detach` prints anything other than `Started in the background`
 - Then it prints `Started in the background: PID <pid>` with the log path and the run's raw output file (`<root>/.av1batch/run.out`, UTF-8) and returns 0. That 0 means only that the conversion is under way, not that it will succeed.
 - On macOS, when `caffeinate` is there, the run also keeps the Mac awake until it ends.
 - Other runs on the same root write to the same `run.out`. Each line a background run writes there starts with its token in brackets (`[<token>] `), the token in its header line `=== <time> --detach <token>: <command>`.
-- A background run writes each line whole, once it ends, so ffmpeg's progress line reaches `run.out` only when that file's encode ends. For the progress, read the log (`progress.md` in this folder).
+- A background run writes each line whole, once it ends, so ffmpeg's progress line usually reaches `run.out` when that file's encode ends: a message of the same run that ends its line first (an archive message) takes the progress line out with it. For the progress, read the log (`progress.md` in this folder).
 
 ## Other outcomes
 

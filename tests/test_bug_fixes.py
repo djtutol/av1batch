@@ -352,6 +352,21 @@ class Detach(Run):
                           "[0123456789ab] onetwo", "[0123456789ab] \r    frame=   12 fps=3", ""])
         self.assertEqual(av1batch.detach_output(out, header, "0123456789ab"), ["onetwo"])
 
+    def test_progress_updates_do_not_pile_up(self):
+        """#42 6: every progress update of an encode stayed in the line until it ended (17,280 a day at one per 5 s). A
+        progress update written right after another now replaces it; other text in the line stays."""
+        stream = io.StringIO()
+        t = av1batch.Tagged(stream, "0123456789ab")
+        for i in range(17_280):
+            print("\r    " + f"frame={i:6d} fps=30".ljust(110), end="", file=t, flush=True)
+            if i == 5:
+                t.write("note")  # not a progress update: kept, and the next update does not replace it
+            self.assertLess(len(t.buf), 300)
+        print(file=t)
+        line = stream.getvalue()
+        self.assertEqual(line.split("\r"), ["[0123456789ab] ", "    frame=     5 fps=30".ljust(114) + "note",
+                                            "    frame= 17279 fps=30".ljust(114) + "\n"])
+
     def test_background_run_tags_its_own_lines(self):
         token = "0123456789ab"
         with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
@@ -661,6 +676,53 @@ class DupReportDuringRun(Run):
         os.chmod(lock, 0o644)
         self.assertIsNone(self.search(report, held=False)[0])  # nothing deleted to lose, no other run: goes on
         self.assertNotIn("deleted", self.report.read_text(encoding="utf-8"))
+
+    def test_lock_check_errors_end_in_one_line_apart_from_a_held_lock(self):
+        """#42 3: with a deleted row, an OSError seeking in the lock file or letting go of the lock ended the search
+        with a traceback, and any error taking the lock was said as another run working on the root. These now keep
+        the report and say that it cannot be checked; a lock another run holds is said as before."""
+        report = b"# 2026 kind\nsame\t0123\t0.00\ta.mkv\tsub/b.mkv\tdeleted\n"
+        mod, name = (av1batch.fcntl, "flock") if av1batch.fcntl else (av1batch.msvcrt, "locking")
+        real_lock, real_open = getattr(mod, name), open
+        let_go = mod.LOCK_UN if av1batch.fcntl else mod.LK_UNLCK
+        lock_file = str(av1batch.lock_path(self.root.resolve()))
+
+        class SeekFails:
+            def __init__(self, f):
+                self.f = f
+
+            def seek(self, *a):
+                raise OSError(5, "Input/output error")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+            def __getattr__(self, attr):
+                return getattr(self.f, attr)
+
+        def lock_fails(at):
+            def lock(f, mode, *a):
+                if (mode == let_go) == (at == "let go"):
+                    raise OSError(5, "Input/output error")
+                return real_lock(f, mode, *a)
+            return mock.patch.object(mod, name, lock)
+        seek_fails = mock.patch.object(av1batch, "open", create=True, new=lambda p, *a, **kw: (
+            SeekFails(real_open(p, *a, **kw)) if str(p) == lock_file else real_open(p, *a, **kw)))
+        for case, patch in (("seek", seek_fails), ("take", lock_fails("take")), ("let go", lock_fails("let go"))):
+            with self.subTest(case):
+                with patch:
+                    code, same = self.search(report, held=False)
+                self.assertRegex(str(code), r"lists deleted duplicate copies \(--delete-dups\), and whether another "
+                                            r"av1batch run is working on .+ cannot be checked \(.*Input/output error\): "
+                                            r"it is not written over\.")
+                self.assertNotIn("Another av1batch run is working", str(code))
+                self.assertTrue(same)
+        code, same = self.search(report, held=True)  # held by another run: said as that
+        self.assertRegex(str(code), r"^Another av1batch run is working on .+ it is not written over\.")
+        self.assertTrue(same)
 
 
 class VrName(Run):
@@ -1583,6 +1645,145 @@ class StderrReadFails(Run):
                 self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
                 self.assertIn("reading ffmpeg's messages failed", self.out)
                 self.assertIn("FAIL: ffmpeg rc=", self.out)
+
+
+class FailingWrites:
+    """A file or terminal whose write (method 'write') or flush ('flush') raises OSError once armed(data, n) has held
+    for a write, n counting the writes."""
+
+    def __init__(self, f, method, armed):
+        self.f, self.method, self.armed, self.n, self.on = f, method, armed, 0, False
+
+    def write(self, data):
+        self.n += 1
+        self.on = self.on or self.armed(data, self.n)
+        if self.on and self.method == "write":
+            raise OSError(28, "No space left on device")
+        return self.f.write(data)
+
+    def flush(self):
+        if self.on and self.method == "flush":
+            raise OSError(28, "No space left on device")
+        return self.f.flush()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+    def __getattr__(self, name):
+        return getattr(self.f, name)
+
+
+class ChildEndedFirst(Run):
+    """#42: 1, writing the log or the terminal failing (OSError) was reported as reading ffmpeg's messages failing
+    and counted as a failed encode (exit code 3); before #35 it ended the run with the error, as it does again, and
+    ffmpeg is now ended before the error goes on. 2, reading failed and ending ffmpeg then failed (kill raised
+    PermissionError) or was interrupted (Ctrl+C at the kill or the wait): the caller went on, and removed the temp
+    output, while the child still ran (WinError 32 on Windows, exit code 1, the temp output left). Now run_ffmpeg
+    returns, or passes the error on, only once the child has ended."""
+
+    popen = StderrReadFails.popen
+
+    def setUp(self):
+        super().setUp()
+        self.children = []
+
+    @staticmethod
+    def child(out, mode):
+        """A child playing ffmpeg for 10 s ('slow') or 2 s ('short')."""
+        return [sys.executable, "-c", PLAYS_FFMPEG.replace("200", "40") if mode == "short" else PLAYS_FFMPEG, str(out),
+                "slow"]
+
+    def run_child(self, mode, log):
+        """The real run_ffmpeg on a child: what it returned or raised, and whether each child had ended by then."""
+        try:
+            result = REAL_RUN_FFMPEG(self.child(self.tmp / "out.mkv", mode), log)
+        except (OSError, KeyboardInterrupt) as e:
+            result = e
+        return result, [p.poll() is not None for p in self.children]
+
+    def test_write_errors_are_not_called_read_errors_and_end_the_child(self):
+        log = self.tmp / "ffmpeg.log"
+        real_open = open
+        for target, method, armed in (("log", "write", lambda d, n: n > 30), ("log", "flush", lambda d, n: n > 1),
+                                      ("terminal", "write", lambda d, n: "frame=" in d)):
+            with self.subTest(target=target, method=method):
+                self.children.clear()
+                out = io.StringIO()
+                term = FailingWrites(out, method, armed) if target == "terminal" else out
+                opener = (lambda *a, **kw: FailingWrites(real_open(*a, **kw), method, armed)) if target == "log" \
+                    else real_open
+                with mock.patch.object(av1batch.subprocess, "Popen", self.popen(10 ** 9)), \
+                        mock.patch.object(av1batch, "open", opener, create=True), redirect_stdout(term):
+                    result, ended = self.run_child("slow", log)
+                self.assertIsInstance(result, OSError)
+                self.assertEqual(result.errno, 28)
+                self.assertEqual(ended, [True])
+                self.assertNotIn("reading ffmpeg's messages failed", out.getvalue() + log.read_text(errors="replace"))
+
+    def popen_ending_fails(self, how):
+        """Children whose stderr fails after 20 bytes, and whose ending fails once: how is 'kill' (PermissionError,
+        the child goes on), 'ctrl+c at kill' or 'ctrl+c at wait' (KeyboardInterrupt before it acts)."""
+        failing = self.popen(20)
+
+        def popen(*a, **kw):
+            p = failing(*a, **kw)
+            real_kill, real_wait, once = p.kill, p.wait, []
+
+            def kill():
+                if not once and how in ("kill", "ctrl+c at kill"):
+                    once.append(1)
+                    if how == "kill":
+                        raise PermissionError(13, "Access is denied")
+                    raise KeyboardInterrupt
+                return real_kill()
+
+            def wait(*wa, **wkw):
+                if not once and how == "ctrl+c at wait":
+                    once.append(1)
+                    raise KeyboardInterrupt
+                return real_wait(*wa, **wkw)
+            p.kill, p.wait = kill, wait
+            return p
+        return popen
+
+    def test_ending_the_child_fails_or_is_interrupted_after_a_read_error(self):
+        log = self.tmp / "ffmpeg.log"
+        for how in ("kill", "ctrl+c at kill", "ctrl+c at wait"):
+            with self.subTest(how=how), redirect_stdout(io.StringIO()):
+                self.children.clear()
+                with mock.patch.object(av1batch.subprocess, "Popen", self.popen_ending_fails(how)):
+                    result, ended = self.run_child("short" if how == "kill" else "slow", log)
+                self.assertEqual(ended, [True])
+                if how == "kill":  # waited for the child to end by itself, and failed the attempt
+                    self.assertIsInstance(result, int)
+                    self.assertNotEqual(result, 0)
+                else:
+                    self.assertIsInstance(result, KeyboardInterrupt)
+
+    def test_folder_run_keeps_the_original_and_removes_the_temp_output_after_the_child(self):
+        for how in ("kill", "ctrl+c at kill"):
+            with self.subTest(how=how):
+                self.children.clear()
+                self.root = self.tmp / how / "Videos"
+                a = self.write(self.root / "a.mkv", SRC_BYTES + b"a")
+                running = []  # whether a child still ran when run_ffmpeg gave the caller back control
+
+                def ffmpeg(cmd, logfile):
+                    with mock.patch.object(av1batch.subprocess, "Popen", self.popen_ending_fails(how)):
+                        try:
+                            return REAL_RUN_FFMPEG(self.child(cmd[-1], "short" if how == "kill" else "slow"), logfile)
+                        finally:
+                            running.append(any(p.poll() is None for p in self.children))
+                code = self.main(self.root, "--encoder", "svt", "--delete-original", "--no-estimate",
+                                 "--min-free-gb", "0", ffmpeg=ffmpeg, probe=av1_probe)
+                self.assertEqual(running, [False])
+                self.assertEqual(code, av1batch.FAILED_EXIT if how == "kill" else 130, self.out)
+                self.assertNotIn("Traceback", self.out)
+                self.assertEqual(a.read_bytes(), SRC_BYTES + b"a")
+                self.assertEqual(sorted(p.name for p in self.root.iterdir() if p.is_file()), ["a.mkv"])
 
 
 def nvenc_works():

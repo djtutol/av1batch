@@ -896,10 +896,31 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
     return SOURCE_ERRORS_EXIT if flagged else 0
 
 
+def end_child(p, end):
+    """End child p with end() and wait until it has ended, so the caller removes its output only then. A Ctrl+C
+    meanwhile ends it with kill instead and the wait goes on; the Ctrl+C is passed on once it has ended. An end() that
+    fails (the child had ended, or refuses) leaves it to the wait, which has no time limit (#42)."""
+    interrupted = None
+    while True:
+        try:
+            try:
+                end()
+            except OSError:
+                pass
+            rc = p.wait()
+            break
+        except KeyboardInterrupt as e:
+            interrupted, end = e, p.kill
+    if interrupted:
+        raise interrupted
+    return rc
+
+
 def run_ffmpeg(cmd, logfile):
     """Run ffmpeg, mirror its stats line on the terminal, keep stderr in logfile.
     Kill it when its frame count has not moved for STALL_SECS. When reading its stderr fails, it is ended too and the
-    encode counts as failed: the exit code returned is never 0 then (#35)."""
+    encode counts as failed: the exit code returned is never 0 then (#35). Writing the log or the terminal failing is
+    not that: ffmpeg is ended and the error goes on, as before #35 (#42)."""
     seen = SOURCE_ERRORS[str(logfile)] = [0, "", False]  # filled from the stderr read below
     with open(logfile, "wb") as log:
         log.write((" ".join(cmd) + "\n\n").encode())
@@ -919,7 +940,21 @@ def run_ffmpeg(cmd, logfile):
         buf = b""
         try:
             while True:
-                ch = p.stderr.read(1)
+                try:
+                    ch = p.stderr.read(1)
+                except OSError as e:
+                    # the encode cannot be checked, nor its progress watched: end ffmpeg, and fail this attempt
+                    # whatever ffmpeg gave. The caller then removes the temp output and keeps the original, as for
+                    # any failed encode
+                    rc = end_child(p, p.kill)
+                    msg = f"reading ffmpeg's messages failed ({e}); ffmpeg ended, the encode counts as failed"
+                    try:
+                        log.write(f"\nav1batch: {msg}\n".encode())
+                    except OSError:
+                        pass
+                    print()
+                    say(f"    {msg}")
+                    return rc or 1
                 if not ch:
                     break
                 log.write(ch)
@@ -937,27 +972,13 @@ def run_ffmpeg(cmd, logfile):
                     buf += ch
             count_source_error(seen, buf.decode(errors="replace").strip())  # a last line with no line end
             seen[2] = True
-        except OSError as e:
-            # the encode cannot be checked, nor its progress watched: end ffmpeg, and fail this attempt whatever ffmpeg
-            # gave. The caller then removes the temp output and keeps the original, as for any failed encode
-            p.kill()
-            rc = p.wait()
-            msg = f"reading ffmpeg's messages failed ({e}); ffmpeg ended, the encode counts as failed"
-            try:
-                log.write(f"\nav1batch: {msg}\n".encode())
-            except OSError:
-                pass
-            print()
-            say(f"    {msg}")
-            return rc or 1
         except KeyboardInterrupt:
             # stop ffmpeg before the caller removes its partial output. Windows cannot send a child SIGINT
             # (ValueError: Unsupported signal), so end it there; it has usually had the console's Ctrl+C already
-            if os.name == "nt":
-                p.terminate()
-            else:
-                p.send_signal(signal.SIGINT)
-            p.wait()
+            end_child(p, p.terminate if os.name == "nt" else lambda: p.send_signal(signal.SIGINT))
+            raise
+        except OSError:  # writing the log or the terminal: not ffmpeg's fault, the error goes on once it has ended
+            end_child(p, p.kill)
             raise
         print()
         rc = p.wait()
@@ -1492,10 +1513,11 @@ def deleted_dups_in_use(root, work):
     """Why a report-only search must not write over <work>/duplicates.tsv now, or None. It must not when the report
     lists copies deleted (a row of six fields or more whose last one is 'deleted', a --delete-dups report) and another
     run holds the root's lock: that run goes on (#29). Nor when the report is there but cannot be read, or the lock
-    cannot be tested: the report is kept rather than lost (#40). Rows are the report's lines as they are in the file,
-    split at LF only, as bytes: a name with another line separator (U+2028) or bytes that are not UTF-8 stay in their
-    row. The lock is taken and let go at once to test it (a run starting in that instant would find it taken), and
-    only when the report lists a deleted copy. Checked once, when the search starts."""
+    cannot be tested: the report is kept rather than lost (#40), and said apart from the lock being held (#42). Rows
+    are the report's lines as they are in the file, split at LF only, as bytes: a name with another line separator
+    (U+2028) or bytes that are not UTF-8 stay in their row. The lock is taken and let go at once to test it (a run
+    starting in that instant would find it taken), and only when the report lists a deleted copy. Checked once, when
+    the search starts."""
     report = work / "duplicates.tsv"
     try:
         data = report.read_bytes()
@@ -1507,26 +1529,30 @@ def deleted_dups_in_use(root, work):
     rows = (line.rstrip(b"\r").split(b"\t") for line in data.split(b"\n") if not line.startswith(b"#"))
     if not any(len(f) >= 6 and f[-1].strip() == b"deleted" for f in rows):
         return None
+    unchecked = lambda e: (f"{report} lists deleted duplicate copies (--delete-dups), and whether another av1batch run "
+                           f"is working on {root} cannot be checked ({e}): it is not written over. Search again when "
+                           f"no run is working on it, or move the report aside.")
     try:
         lock = open(lock_path(root), "a")  # "a": the run's lock file is never emptied or written
     except OSError as e:
-        return (f"{report} lists deleted duplicate copies (--delete-dups), and whether another av1batch run is working "
-                f"on {root} cannot be checked ({e}): it is not written over. Search again when no run is working on "
-                f"it, or move the report aside.")
+        return unchecked(e)
     with lock:
-        lock.seek(0)  # the byte a run locks (msvcrt locks from the current position)
-        try:
+        try:  # an error other than the lock being held (#42): opening, seeking, letting go, all end in one line
+            lock.seek(0)  # the byte a run locks (msvcrt locks from the current position)
+            try:
+                if fcntl:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except (BlockingIOError, PermissionError):  # held: flock says EWOULDBLOCK, msvcrt EACCES
+                return (f"Another av1batch run is working on {root}, and {report} lists deleted duplicate copies "
+                        "(--delete-dups): it is not written over. Search again when that run has ended.")
             if fcntl:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_UN)
             else:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return (f"Another av1batch run is working on {root}, and {report} lists deleted duplicate copies "
-                    "(--delete-dups): it is not written over. Search again when that run has ended.")
-        if fcntl:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-        else:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError as e:
+            return unchecked(e)
     return None
 
 
@@ -1667,7 +1693,8 @@ class Tagged:
     same root append to as well (#22). Each of its lines starts with '[<token>] ' and goes out whole, in one write,
     so --detach can tell this run's lines from theirs (detach_output). A line not yet ended waits for its end (#40: a
     piece of it written at a flush could be cut by another run's line), so ffmpeg's progress line, which ends when
-    the encode does, reaches run.out then; one still not ended when the run exits goes out ended with a line end."""
+    the encode does, usually reaches run.out then (a line of this run ended first takes it out with it); one still
+    not ended when the run exits goes out ended with a line end."""
 
     def __init__(self, stream, token):
         self.stream, self.tag, self.buf, self.lock = stream, f"[{token}] ", "", threading.RLock()
@@ -1675,6 +1702,8 @@ class Tagged:
 
     def write(self, s):
         with self.lock:
+            if s.startswith("\r"):  # ffmpeg's progress (run_ffmpeg): it replaces the one just before it, if any (#42)
+                self.buf = re.sub(r"\r    [^\r\n]{110}\Z", "", self.buf)
             self.buf += s
             if "\n" in s:
                 self.flush()
