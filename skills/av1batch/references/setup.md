@@ -13,6 +13,7 @@ Read this when `--check-encoder` fails, a program is missing, or the user asks a
    `powershell -ExecutionPolicy Bypass -File <skill folder>\scripts\setup-windows.ps1`
 2. It ends with `Missing: ...` (exit 1) or `Everything av1batch needs is here` (exit 0).
    - The next command it prints (install, or the encoder check) names the files by full path in single quotes, for PowerShell. The line below it, `(in cmd.exe: ...)`, is the same command for cmd.exe, in double quotes. Run the one for the shell in use.
+   - cmd.exe expands `%name%` inside double quotes too: a path holding `%name%` of a variable that is set (such as `%USERNAME%` typed as part of a folder name) becomes another path there. For such a path, use the PowerShell line.
 3. Install only after the user says yes, by adding `-Install`. It installs through winget only what is missing (Python 3.12, Gyan.FFmpeg).
 4. Then the user opens a new terminal.
 

@@ -2,8 +2,10 @@
 
 Read this when the user asks to find or remove duplicate videos, or to run with `--delete-dups`.
 
-1. Run `python3 <script> "<root>" --find-dups` first. It changes no video. It writes only in `<root>/.av1batch/`: the report `duplicates.tsv` and a hash cache (`hash_cache.json`). It takes no lock, so it can run alongside a run in progress.
-   - Exception: when the report lists deleted copies (`deleted` in the result column) and another run is working on the root, the search stops with exit code 1 and leaves the report as it is. Search again after that run ends.
+1. Run `python3 <script> "<root>" --find-dups` first. It changes no video. In `<root>/.av1batch/` it writes the report `duplicates.tsv` and a hash cache (`hash_cache.json`). It does not hold the root's lock, so it can run alongside a run in progress.
+   - Exception, checked once when the search starts: when the report lists deleted copies (`deleted` in the result column), the search takes the root's lock for an instant (the lock file is in the system's temp folder) to see whether another run is working on the root. If one is, or the report or the lock file cannot be read, it stops with exit code 1 and leaves the report as it is. Search again after that run ends.
+   - A conversion started in that instant ends with "Another av1batch run is already working on …"; run it again. `--try` takes no lock, so this never stops it.
+   - The check is made only at the start. A `--delete-dups` run that starts deleting after the search has started can still have its report rewritten when the search ends; what it deleted stays recorded in `state.tsv` and `av1batch.log` (step 3).
    - A report made during a conversion is provisional. To decide on deleting, use a report from a new search after the conversion ends (a new search rewrites `duplicates.tsv`).
    - Report columns: kind, md5, size_gb, keep, duplicate, result.
 2. Show the user the report: which copy is kept and which one would go. Ask the user which copy to keep.

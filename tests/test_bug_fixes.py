@@ -301,7 +301,7 @@ class Detach(Run):
             other = "ba9876543210"
             return (f"\n=== 2026-12-13 10:00:00 --detach {other}: python av1batch.py x --encoder svt --detach\n"
                     f"[{other}] === run start (pid 7777): x --encoder svt --detach\n"
-                    f"[{other}]     \r    frame=   12 fps=3"  # its progress line, cut by this run's line
+                    f"[{other}]     \r    frame=   12 fps=3\n"  # its progress line, written whole (#40)
                     f"[{token}] Cannot run ffmpeg. Fix: install it.\n"
                     f"[{other}] Result: 0 converted, 0 skipped, 0 failed; exit code 0\n").encode()
         code, _ = self.detach(self.root, "--detach", child=FakeChild([1], overlapping))
@@ -313,6 +313,44 @@ class Detach(Run):
         text = (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8")  # both runs' lines stay
         self.assertIn("Cannot run ffmpeg", text)
         self.assertIn("Result: 0 converted, 0 skipped, 0 failed; exit code 0", text)
+
+    def test_tag_inside_another_runs_line_is_not_this_runs(self):
+        """#40: another run's line held this run's tag in its text (a --backup-dir path with it); it was shown on this
+        run's failure screen. Only a line that starts with the tag is this run's."""
+        def overlapping(token):
+            other = "ba9876543210"
+            return (f"\n=== 2026-12-13 10:00:00 --detach {other}: python av1batch.py x --detach\n"
+                    f"[{other}]     backup_dir=D:\\B [{token}] Result fake\n"
+                    f"[{token}] Cannot run ffmpeg. Fix: install it.\n"
+                    f"[{other}] Result: 0 converted, 0 skipped, 0 failed; exit code 0\n").encode()
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([1], overlapping))
+        self.assertEqual(code, 1)
+        shown = self.out.split("Its output")[1]
+        self.assertIn("    Cannot run ffmpeg. Fix: install it.\n", shown)
+        for other in ("Result fake", "Result:", "backup_dir"):
+            self.assertNotIn(other, shown)
+
+    def test_a_line_flushed_in_pieces_goes_out_whole(self):
+        """#40: a run flushed part of a line ('one'), another run then wrote a whole line, and the first run ended its
+        line ('two'): run.out had 'one[other] Result: 0' as this run's line, and 'two' was lost. A line now goes out
+        whole once it ends; one not ended when the run exits goes out with a line end."""
+        out = self.root / ".av1batch" / "run.out"
+        out.parent.mkdir()
+        header = "=== 2026-12-13 10:00:00 --detach 0123456789ab: "
+        out.write_text(header + "python av1batch.py x --detach\n", encoding="utf-8")
+        with open(out, "a", encoding="utf-8", newline="") as stream:
+            a, b = av1batch.Tagged(stream, "0123456789ab"), av1batch.Tagged(stream, "ba9876543210")
+            a.write("one")
+            a.flush()
+            b.write("Result: 0 converted, 0 skipped, 0 failed; exit code 0\n")
+            a.write("two\n")
+            a.write("\r    frame=   12 fps=3")  # a progress line the run never ended
+            a.end_line()
+            b.end_line()  # nothing left: writes nothing
+        self.assertEqual(out.read_bytes().decode("utf-8").split("\n")[1:],  # LF only: "\r" stays in its line
+                         ["[ba9876543210] Result: 0 converted, 0 skipped, 0 failed; exit code 0",
+                          "[0123456789ab] onetwo", "[0123456789ab] \r    frame=   12 fps=3", ""])
+        self.assertEqual(av1batch.detach_output(out, header, "0123456789ab"), ["onetwo"])
 
     def test_background_run_tags_its_own_lines(self):
         token = "0123456789ab"
@@ -552,6 +590,77 @@ class DupReportDuringRun(Run):
         self.report.write_text("# old\tkind\n", encoding="utf-8")
         self.assertIsNone(self.main(self.root, "--find-dups"))  # provisional, as before; nothing deleted to lose
         self.assertIn("\ta.mkv\tsub/b.mkv\tkept (report only)\n", self.report.read_text(encoding="utf-8"))
+
+    def search(self, report, held):
+        """--find-dups over a report of these bytes, with or without another run holding the root. Returns the exit
+        code (None: 0), and whether the report was left as it was."""
+        self.report.parent.mkdir(parents=True, exist_ok=True)
+        self.report.write_bytes(report)
+        if held:
+            self.hold_root()
+        code = self.main(self.root, "--find-dups")
+        return code, self.report.read_bytes() == report
+
+    def test_unusual_reports_end_without_a_traceback(self):
+        """#40: bytes that are not UTF-8 ended the search with UnicodeDecodeError, whether or not a run held the root;
+        a name with U+2028 in a kept row was taken for a deleted row; a report that cannot be read was written over.
+        A report is read as bytes, split at LF only, and a deleted row is six fields or more, the last 'deleted'."""
+        deleted = b"same\t0123\t0.00\ta.mkv\tsub/b.mkv\tdeleted\r\n"
+        cases = [  # name, report, another run holds the root, search goes on (writes the report anew)
+            ("not UTF-8, nothing deleted", b"# 2026 kind\n\xff\xfe\tkept (report only)\n", False, True),
+            ("not UTF-8, nothing deleted, held", b"# 2026 kind\n\xff\xfe\tkept (report only)\n", True, True),
+            ("not UTF-8 and a deleted row, held", b"# 2026 kind\xff\n" + deleted, True, False),
+            ("not UTF-8 and a deleted row", b"# 2026 kind\xff\n" + deleted, False, True),
+            ("U+2028 in a kept name, held",
+             "# 2026 kind\nsame\t0123\t0.00\ta.mkv\tdeleted\u2028abc.mp4\tkept (report only)\n".encode(), True, True),
+            ("deleted row without a header line, held", deleted, True, False),
+            ("deleted with a space after it, held", deleted.replace(b"deleted", b"deleted "), True, False),
+        ]
+        for name, report, held, goes_on in cases:
+            with self.subTest(name):
+                self.root = self.tmp / name / "Videos"
+                self.setUp_files()
+                code, same = self.search(report, held)
+                if goes_on:
+                    self.assertIsNone(code, self.out)
+                    self.assertIn("\ta.mkv\tsub/b.mkv\tkept (report only)\n", self.report.read_text(encoding="utf-8"))
+                else:
+                    self.assertIn("lists deleted duplicate copies (--delete-dups): it is not written over", str(code))
+                    self.assertTrue(same)
+
+    def setUp_files(self):
+        self.write(self.root / "a.mkv", SRC_BYTES)
+        self.write(self.root / "sub" / "b.mkv", SRC_BYTES)
+        self.report = self.root / ".av1batch" / "duplicates.tsv"
+
+    def test_report_that_cannot_be_read_is_not_written_over(self):
+        # a folder where the report should be: reading it fails (not 'no report'), and writing it would fail too.
+        # Before: the check let the search go on, and it ended with a traceback
+        self.report.mkdir(parents=True)
+        code = self.main(self.root, "--find-dups")
+        self.assertRegex(str(code), r"duplicates\.tsv cannot be read \(.+\): it is not written over\. ")
+        self.assertTrue(self.report.is_dir())
+
+    def test_lock_file_that_cannot_be_opened_stops_the_search(self):
+        """#40: with a deleted row, a lock file that cannot be opened for appending (read-only) ended the search with
+        PermissionError. Whether another run holds the root is then not known: the report is kept, in one line."""
+        report = b"# 2026 kind\nsame\t0123\t0.00\ta.mkv\tsub/b.mkv\tdeleted\n"
+        lock = Path(av1batch.lock_path(self.root.resolve()))
+        open(lock, "w").close()
+        os.chmod(lock, 0o444)
+        self.addCleanup(lambda: (os.chmod(lock, 0o644), lock.unlink()))
+        try:
+            open(lock, "a").close()
+            self.skipTest("a read-only file opens for appending here (run as root?)")
+        except PermissionError:
+            pass
+        code, same = self.search(report, held=False)
+        self.assertRegex(str(code), r"lists deleted duplicate copies \(--delete-dups\), and whether another av1batch "
+                                    r"run is working on .+ cannot be checked \(.+\): it is not written over\.")
+        self.assertTrue(same)
+        os.chmod(lock, 0o644)
+        self.assertIsNone(self.search(report, held=False)[0])  # nothing deleted to lose, no other run: goes on
+        self.assertNotIn("deleted", self.report.read_text(encoding="utf-8"))
 
 
 class VrName(Run):

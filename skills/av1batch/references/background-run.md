@@ -9,10 +9,11 @@ Read this when `--detach` prints anything other than `Started in the background`
 - Then it prints `Started in the background: PID <pid>` with the log path and the run's raw output file (`<root>/.av1batch/run.out`, UTF-8) and returns 0. That 0 means only that the conversion is under way, not that it will succeed.
 - On macOS, when `caffeinate` is there, the run also keeps the Mac awake until it ends.
 - Other runs on the same root write to the same `run.out`. Each line a background run writes there starts with its token in brackets (`[<token>] `), the token in its header line `=== <time> --detach <token>: <command>`.
+- A background run writes each line whole, once it ends, so ffmpeg's progress line reaches `run.out` only when that file's encode ends. For the progress, read the log (`progress.md` in this folder).
 
 ## Other outcomes
 
-- The run ended before it confirmed its start (another run on the root, no encoder): `--detach` prints the end of that run's output and its exit code instead. It shows only the lines with that run's token, without the tag, so another run's lines (its PID, its `Result:` line) are not shown as this run's. A run that already finished gives its own exit code.
+- The run ended before it confirmed its start (another run on the root, no encoder): `--detach` prints the end of that run's output and its exit code instead. It shows only the lines that start with that run's token, without the tag (the token inside another run's line, as in its path, does not count), so another run's lines (its PID, its `Result:` line) are not shown as this run's. A run that already finished gives its own exit code.
 - The run has not confirmed its start within 5 minutes: it says `Could not confirm that the background run started` and returns 1. Check `run.out` and the log before starting again.
 
 ## Is it still going?

@@ -6,7 +6,7 @@ duration, audio count, size ratio) -> move original to backup dir (or delete
 with --delete-original) -> rename result to <name>.mkv (mtime preserved).
 Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
 """
-import argparse, base64, collections, hashlib, json, ntpath, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, atexit, base64, collections, hashlib, json, ntpath, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
 try:
     import fcntl
 except ImportError:  # Windows
@@ -1464,17 +1464,31 @@ def lock_path(root):
 
 
 def deleted_dups_in_use(root, work):
-    """True when <work>/duplicates.tsv lists copies deleted (result 'deleted', a --delete-dups report) and another
-    run holds the root's lock: a --find-dups now would write over that report while the run goes on (#29). The lock
-    is taken and let go at once to test it (a run starting in that instant would find it taken), and only when the
-    report lists a deleted copy."""
+    """Why a report-only search must not write over <work>/duplicates.tsv now, or None. It must not when the report
+    lists copies deleted (a row of six fields or more whose last one is 'deleted', a --delete-dups report) and another
+    run holds the root's lock: that run goes on (#29). Nor when the report is there but cannot be read, or the lock
+    cannot be tested: the report is kept rather than lost (#40). Rows are the report's lines as they are in the file,
+    split at LF only, as bytes: a name with another line separator (U+2028) or bytes that are not UTF-8 stay in their
+    row. The lock is taken and let go at once to test it (a run starting in that instant would find it taken), and
+    only when the report lists a deleted copy. Checked once, when the search starts."""
+    report = work / "duplicates.tsv"
     try:
-        rows = (work / "duplicates.tsv").read_text(encoding="utf-8").splitlines()[1:]
-    except OSError:
-        return False
-    if not any(r.split("\t")[-1] == "deleted" for r in rows):
-        return False
-    with open(lock_path(root), "a") as lock:  # "a": the run's lock file is never emptied or written
+        data = report.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"{report} cannot be read ({e}): it is not written over. Make it readable, or move it aside, then " \
+               "search again."
+    rows = (line.rstrip(b"\r").split(b"\t") for line in data.split(b"\n") if not line.startswith(b"#"))
+    if not any(len(f) >= 6 and f[-1].strip() == b"deleted" for f in rows):
+        return None
+    try:
+        lock = open(lock_path(root), "a")  # "a": the run's lock file is never emptied or written
+    except OSError as e:
+        return (f"{report} lists deleted duplicate copies (--delete-dups), and whether another av1batch run is working "
+                f"on {root} cannot be checked ({e}): it is not written over. Search again when no run is working on "
+                f"it, or move the report aside.")
+    with lock:
         lock.seek(0)  # the byte a run locks (msvcrt locks from the current position)
         try:
             if fcntl:
@@ -1482,12 +1496,13 @@ def deleted_dups_in_use(root, work):
             else:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            return True
+            return (f"Another av1batch run is working on {root}, and {report} lists deleted duplicate copies "
+                    "(--delete-dups): it is not written over. Search again when that run has ended.")
         if fcntl:
             fcntl.flock(lock, fcntl.LOCK_UN)
         else:
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-    return False
+    return None
 
 
 def append_fd(path):
@@ -1611,24 +1626,27 @@ def read_ready(ready):
 def detach_output(out_path, header, token):
     """The lines this --detach's run wrote to run.out after its header (found by its token, never an earlier run's),
     without ffmpeg progress lines. Other runs on this root append to the same file, also after this header (#22): a
-    line of this run is one that has its token's tag (Tagged), and only what follows the tag is its own."""
+    line of this run is one that starts with its token's tag (Tagged writes whole lines only), and only what follows
+    the tag is its own. The tag elsewhere in a line, as in another run's path, does not count (#40)."""
     text = out_path.read_bytes().decode("utf-8", errors="replace")
     at, tag = text.rfind(header), f"[{token}] "
     lines = []
     for line in text[at:].split("\n")[1:] if at >= 0 else []:
-        i = line.find(tag)
-        if i >= 0:
-            lines += [l for l in line[i + len(tag):].split("\r") if l.strip() and not l.strip().startswith("frame=")]
+        if line.startswith(tag):
+            lines += [l for l in line[len(tag):].split("\r") if l.strip() and not l.strip().startswith("frame=")]
     return lines
 
 
 class Tagged:
     """sys.stdout or sys.stderr of a run --detach started, whose output goes to the run.out that other runs on the
-    same root append to as well (#22). Each of its lines starts with '[<token>] ' and goes out in one write (at a
-    line end or a flush), so --detach can tell this run's lines from theirs (detach_output)."""
+    same root append to as well (#22). Each of its lines starts with '[<token>] ' and goes out whole, in one write,
+    so --detach can tell this run's lines from theirs (detach_output). A line not yet ended waits for its end (#40: a
+    piece of it written at a flush could be cut by another run's line), so ffmpeg's progress line, which ends when
+    the encode does, reaches run.out then; one still not ended when the run exits goes out ended with a line end."""
 
     def __init__(self, stream, token):
-        self.stream, self.tag, self.buf, self.at_start, self.lock = stream, f"[{token}] ", "", True, threading.RLock()
+        self.stream, self.tag, self.buf, self.lock = stream, f"[{token}] ", "", threading.RLock()
+        atexit.register(self.end_line)
 
     def write(self, s):
         with self.lock:
@@ -1639,14 +1657,15 @@ class Tagged:
 
     def flush(self):
         with self.lock:
-            out = ""
-            for piece in re.findall(r"[^\n]*\n|[^\n]+", self.buf):
-                out += (self.tag if self.at_start else "") + piece
-                self.at_start = piece.endswith("\n")
-            self.buf = ""
-            if out:
-                self.stream.write(out)
+            lines, end, self.buf = self.buf.rpartition("\n")
+            if end:
+                self.stream.write("".join(self.tag + line + "\n" for line in lines.split("\n")))
             self.stream.flush()
+
+    def end_line(self):
+        with self.lock:
+            if self.buf:
+                self.write("\n")
 
     def __getattr__(self, name):  # encoding, reconfigure, fileno, ... of the stream itself
         return getattr(self.stream, name)
@@ -1840,10 +1859,9 @@ def main():
     if args.find_dups or args.delete_dups:
         archive = win_path(args.archive_dir) if args.archive_dir else None
         # a report-only search (--find-dups, or --dry-run with --delete-dups) rewrites the report
-        if report_only and deleted_dups_in_use(root, work):
-            sys.exit(f"Another av1batch run is working on {root}, and {work / 'duplicates.tsv'} lists deleted duplicate "
-                     "copies (--delete-dups): it is not written over. Search again when that run has ended. "
-                     f"Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
+        why = deleted_dups_in_use(root, work) if report_only else None
+        if why:
+            sys.exit(f"{why} Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
         gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only)
         if args.find_dups:
             return
