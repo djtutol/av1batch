@@ -176,7 +176,7 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 
 A file taken for VR keeps its original in `<root>_orig` even with `--delete-original`; add `--delete-vr-original` to delete those too. A file is VR by either rule:
 
-- Name: a file or folder name below the folder has `VR` standing apart, with no letter or digit before it and no letter after it (`[VR] title.mp4`, `title_VR_.mp4`, `VR\title.mp4`, `title VR180.mp4`), or a release code with VR at the end or start of its letters followed by `-` and digits (`ABCVR-123`, `VRKM-123`; two letters or more before VR). Case does not matter. `DVR\clip.mp4`, `driver.mp4`, `survival.mp4` and `DVR-001.mp4` are not VR by name.
+- Name: a file or folder name below the folder has `VR` standing apart, with no Latin letter or digit before it and no Latin letter after it (`[VR] title.mp4`, `title_VR_.mp4`, `VR\title.mp4`, `title VR180.mp4`; only Latin letters count, so Korean names such as `한글VR영상.mp4`, `VR한글.mp4` and `한글VR.mp4` are VR), or a release code with VR at the end or start of its letters followed by `-` and digits (`ABCVR-123`, `VRKM-123`; two letters or more before VR). Case does not matter. `DVR\clip.mp4`, `driver.mp4`, `survival.mp4` and `DVR-001.mp4` are not VR by name.
 - Resolution: 2:1 and 3840 wide or more, or square and 2160 or more.
 
 The log line `VR by name (<name>)` or `VR by resolution (<w>x<h>)` says which rule matched. The VR groups that are run back to back use the name rule only.

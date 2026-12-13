@@ -89,8 +89,8 @@ def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
         f.write(f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
 
 
-# VR in a file or folder name: VR on its own ([VR] ..., _VR_, VR/, VR180) with no letter or digit before it and
-# no letter after it, or a release code with VR at the start or end of its letters (ABCVR-123, VRKM-123).
+# VR in a file or folder name: VR on its own ([VR] ..., _VR_, VR/, VR180) with no Latin letter or digit before it
+# and no Latin letter after it (so 한글VR영상 is VR: Korean names often run VR into the word), or a release code with VR at the start or end of its letters (ABCVR-123, VRKM-123).
 # DVR, driver or survival are not VR; a code needs two letters before VR, so a DVR-001 recording is not either.
 VR_NAME = re.compile(r"(?<![a-z0-9])(?:vr(?![a-z])|[a-z]{2,}vr-\d|vr[a-z]+-\d)", re.IGNORECASE)
 

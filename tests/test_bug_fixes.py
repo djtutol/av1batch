@@ -184,6 +184,12 @@ class VrName(Run):
                           ("title VR180.mp4", "title VR180.mp4"), ("VRKM-123.mp4", "VRKM-123.mp4")):
             self.assertEqual(av1batch.is_vr(rel, {"width": 1920, "height": 1080}), f"name ({part})", rel)
 
+    def test_korean_letters_next_to_vr_count_as_a_boundary(self):
+        """Only Latin letters and digits join VR into a word: Korean names that run VR into the word keep their
+        original (#20 review finding 4)."""
+        for rel in ("한글VR영상.mp4", "VR한글.mp4", "한글VR.mp4", "영상/VR영상/clip.mp4"):
+            self.assertIsNotNone(av1batch.is_vr(rel, {"width": 1920, "height": 1080}), rel)
+
     def test_resolution_rule_is_unchanged(self):
         self.assertEqual(av1batch.is_vr("driver.mp4", {"width": 4096, "height": 2048}), "resolution (4096x2048)")
         self.assertEqual(av1batch.is_vr("clip.mp4", {"width": 2160, "height": 2160}), "resolution (2160x2160)")
