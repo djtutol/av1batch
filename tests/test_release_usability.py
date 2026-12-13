@@ -749,7 +749,7 @@ class RestoreDocsPowerShell(RestoreDocs, Tmp):
         script.write_text("\ufeff" + block, encoding="utf-8")
         exe = shutil.which("powershell.exe") or shutil.which("pwsh")
         return subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True, encoding="oem", timeout=120)
 
 
 @unittest.skipUnless(os.name != "nt" and shutil.which("awk"), "the shell restore runs on Linux, WSL and macOS")
