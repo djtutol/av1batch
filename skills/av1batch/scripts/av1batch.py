@@ -88,20 +88,48 @@ def fps(vs):
         return 30.0
 
 
+def state_lines(path):
+    """The lines of state.tsv, split at LF, CRLF and a lone CR, as a text-mode read splits them: a file name may hold
+    another line break, such as U+2028, and str.splitlines() would cut its row there (#47). [] when there is no file."""
+    if not path.exists():
+        return []
+    return path.read_text(encoding="utf-8").split("\n")
+
+
 def load_state(path):
     st = {}
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 2:
-                st[parts[0]] = parts[1]
+    for line in state_lines(path):
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            st[parts[0]] = parts[1]
     return st
 
 
 def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
     ratio = f"{out_size / src_size:.3f}" if src_size and out_size else ""
+    lead = "\n" * state_unended(path)
     with path.open("a", encoding="utf-8") as f:
-        f.write(f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
+        f.write(lead + f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
+
+
+def state_unended(path):
+    """True when state.tsv ends in a row cut short (no LF or CR last): a new row then starts on a new line (#47), as
+    in originals.tsv. Also True when its end cannot be read (another program holds it without read sharing or locks
+    its last byte, or even its size cannot be read): the row may follow a name cut short, and an empty line after a
+    whole row is skipped by every reader. False when there is no file or it is empty: the row is written as before."""
+    try:
+        if not path.stat().st_size:
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        with path.open("rb") as f:
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) not in (b"\n", b"\r")
+    except OSError:
+        return True
 
 
 # VR in a file or folder name, either
@@ -146,7 +174,8 @@ class Originals:
         self.path = work / ORIGINALS
         self.lock = threading.RLock()
         self.held = {}  # normalised backup path -> (rel, size, mtime_ns) of originals recorded there
-        self.kept = set()  # normalised path of every 'backup' row, any row, whatever its size and mtime (#44)
+        # normalised path of every 'backup' row (#44) and 'archive' row (#47), any row, whatever its size and mtime
+        self.kept = set()
         last = {}
         try:  # rows end at LF (CRLF) only: a file name may hold other line breaks, such as U+2028 (#44)
             with self.path.open(encoding="utf-8", newline="") as f:
@@ -156,10 +185,11 @@ class Originals:
         self.unended = bool(text) and not text.endswith("\n")  # a row cut short: the next row starts on a new line
         for line in text.split("\n"):
             f = (line[:-1] if line.endswith("\r") else line).split("\t")
-            if len(f) >= 3 and f[1] == "backup" and f[2]:
-                self.kept.add(self.norm(f[2]))
+            if len(f) >= 3 and f[1] in ("backup", "archive") and f[2]:
+                path = self.local(f[1], f[2])
+                self.kept.add(self.norm(path))
                 for tag in QUARANTINE:  # a set-aside name: the name it gets back is kept out too
-                    head, sep, token = f[2].rpartition(tag)
+                    head, sep, token = path.rpartition(tag)
                     if sep and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and not head.endswith(("\\", "/")):
                         self.kept.add(self.norm(head))
             if len(f) >= 4:
@@ -187,7 +217,13 @@ class Originals:
             self.unended = False
             if where == "backup":
                 self.held[self.norm(path)] = (rel, size, mtime_ns)
-                self.kept.add(self.norm(path))
+            if where in ("backup", "archive"):
+                self.kept.add(self.norm(self.local(where, path)))
+
+    @staticmethod
+    def local(where, path):
+        """The path of a row: an 'archive' row's, a Windows path, as this system sees it (WSL: /mnt/<drive>/...)."""
+        return str(local_path(path) if where == "archive" else path)
 
     def moved(self, src, where, dst, size, mtime_ns):
         """The backup file src (size, mtime_ns as read before it moved) is now at dst: 'archive' or a 'backup'
@@ -206,8 +242,9 @@ class Originals:
         return self.norm(path) in self.held
 
     def named(self, path):
-        """True when any record has named path as where an original was kept in the backup (by path alone: a later
-        row, a size or a modification time that no longer match do not take it back). Such a file is never a source."""
+        """True when any record has named path as where an original was kept in the backup or archived to (by path
+        alone: a later row, a size or a modification time that no longer match do not take it back). Such a file is
+        never a source."""
         return self.norm(path) in self.kept
 
     def named_real(self, real):
@@ -491,7 +528,7 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
     # converted sources: state.tsv keeps their size; the output may have been moved by collect
     # (rows written before out_md5 was recorded have none: their outputs are only found in place)
     done, out_size, out_md5, status = {}, {}, {}, {}
-    for line in state_path.read_text(encoding="utf-8").splitlines() if state_path.exists() else []:
+    for line in state_lines(state_path):
         f = line.split("\t")
         if len(f) >= 3:
             status[f[0]] = f[1]
@@ -781,7 +818,7 @@ def source_error_rows(state_path):
     """rel -> (error lines, 'source' or 'backup', output rel) of each file whose last state.tsv row is a conversion
     from a source that gave errors while it was read (error lines None: they could not be checked)."""
     rows = {}
-    for line in state_path.read_text(encoding="utf-8").splitlines() if state_path.exists() else []:
+    for line in state_lines(state_path):
         f = line.split("\t")
         if len(f) >= 2:
             m = SOURCE_ERRORS_ROW.search(f[6]) if f[1] == "done" and len(f) > 6 else None
@@ -1885,6 +1922,11 @@ def main():
         sys.exit(trial(args, src, out_dir, dry=args.dry_run, fallback=fallback, no_svt=no_svt))
     if args.root is None:
         ap.error("the following arguments are required: root (or --try FILE)")
+    if args.trial_dir:  # a folder run would not leave it out of its input (#47)
+        ap.error("--trial-dir goes with --try FILE only; a folder run does not leave that folder out, so videos in it "
+                 f"under the folder converted are converted (only folders named {TRIAL_DIR} are left out). "
+                 "Leave out --trial-dir, and before a run with --delete-original or --delete-dups move the other videos "
+                 "in that folder out of the folder converted")
     token = os.environ.pop(DETACHED_ENV, "")  # (not passed on to ffmpeg)
     # a run --detach started: it has --detach and a token of the form detach() makes. Anything else is ignored: a
     # run with --detach then starts its own background run, and one without it writes no ready file at all
@@ -1968,8 +2010,9 @@ def main():
     videos = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
               and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
               and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]]
-    # originals kept under root: in this run's backup folder, or where originals.tsv names one (an earlier run's
-    # backup folder). Not sources, so --delete-original never converts and deletes one, and not duplicates (#44)
+    # originals kept under root: in this run's backup folder or --archive-dir, or where originals.tsv names one (an
+    # earlier run's backup folder, or where the archive step moved one: #47). Not sources, so --delete-original never
+    # converts and deletes one, and not duplicates (#44)
     # Also by real path: a junction or link to the backup folder or to a recorded original is the same file, and a
     # path that cannot be resolved is left out too (each folder resolved once)
     # compared by Originals.norm: a path given as \\?\C:\... and one given as C:\... are the same place
@@ -1980,11 +2023,23 @@ def main():
         parts: a file any of them finds is left out (#44)."""
         return (os.path.join(Originals.norm(d), ""),
                 os.path.join(os.path.dirname(Originals.norm(os.path.join(d, "x"))), ""))
-    in_backup = root in backup.parents
-    inside_keys = tuple(kb for kr, kb in zip(folder_keys(root), folder_keys(backup))
+    # this run's backup folder, and this run's --archive-dir (#47): the same tests for each
+    held = [backup]
+    arch_win = win_path(args.archive_dir) if args.archive_dir else None
+    if arch_win and re.fullmatch(r"(\\\\[?.]\\)?[A-Za-z]:", arch_win):
+        arch_win += "\\"  # a drive root, which win_path gives as C: (the archive step writes C:\<rel>)
+    if arch_win:
+        arch = Path(local_path(arch_win))
+        try:
+            arch = arch.resolve()
+        except (OSError, RuntimeError):  # (Python 3.8 raises for a folder it may not read): compared as given
+            pass
+        held.append(arch)
+    in_held = [h for h in held if root in h.parents]
+    inside_keys = tuple(kb for h in held for kr, kb in zip(folder_keys(root), folder_keys(h))
                         if len(kb) > len(kr) and kb.startswith(kr))
     # (real root, real backup) each way; --backup-dir root or above it: what root holds is input
-    real_keys = list(zip(folder_keys(os.path.realpath(root)), folder_keys(os.path.realpath(backup))))
+    real_keys = [k for h in held for k in zip(folder_keys(os.path.realpath(root)), folder_keys(os.path.realpath(h)))]
     real_dirs = {}
 
     def real(p):
@@ -1998,7 +2053,7 @@ def main():
             return None
 
     def kept(p):
-        if ((in_backup and backup in p.parents) or (inside_keys and Originals.norm(p).startswith(inside_keys))
+        if (any(h in p.parents for h in in_held) or (inside_keys and Originals.norm(p).startswith(inside_keys))
                 or originals.named(p)):
             return True
         r = real(p)
@@ -2009,7 +2064,8 @@ def main():
         videos = [p for p in videos if p not in kept_out]
         shown = sorted(p.relative_to(root).as_posix() for p in kept_out)
         say(f"  {len(kept_out)} video file{'s' if len(kept_out) != 1 else ''} left out as kept originals, in {backup} "
-            f"or where {work / ORIGINALS} names one: not converted, not checked for duplicates: "
+            + (f"or {arch_win} " if arch_win else "")
+            + f"or where {work / ORIGINALS} names one: not converted, not checked for duplicates: "
             + ", ".join(shown[:3]) + (", ..." if len(shown) > 3 else ""))
     files = [p for p in videos if p.stat().st_size > MIN_BYTES]
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as

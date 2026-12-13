@@ -54,6 +54,14 @@ def fake_run(cmd, *a, **kw):  # only the encoder check reaches subprocess.run in
     return subprocess.CompletedProcess(cmd, 0, stdout=" V....D libsvtav1  SVT-AV1\n", stderr="")
 
 
+REAL_RUN = subprocess.run
+
+
+def run_powershell(cmd, *a, **kw):
+    """fake_run, but the archive step's PowerShell runs for real (#47: a real archive in a run of main())."""
+    return (REAL_RUN if "powershell" in str(cmd[0]).lower() else fake_run)(cmd, *a, **kw)
+
+
 class Tmp(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="av1batch-test-")).resolve()
@@ -65,10 +73,10 @@ class Tmp(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def run_main(self, *argv, ffmpeg=fake_ffmpeg):
+    def run_main(self, *argv, ffmpeg=fake_ffmpeg, run=fake_run):
         """Run main() as the command line would; returns its exit code (None when main() returns)."""
         with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]), \
-                mock.patch.object(av1batch.subprocess, "run", fake_run), \
+                mock.patch.object(av1batch.subprocess, "run", run), \
                 mock.patch.object(av1batch, "probe", fake_probe), \
                 mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(ffmpeg)), \
                 mock.patch.object(av1batch, "extract_covers", lambda *a: []), \
@@ -818,10 +826,11 @@ class BackupUnderRoot(Tmp):
         backup = {"outside": base / "OUT", "parent": base}.get(name, root / name)
         return root, backup
 
-    def convert(self, root, *extra, ffmpeg=fake_ffmpeg):
+    def convert(self, root, *extra, ffmpeg=fake_ffmpeg, run=fake_run):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = self.run_main(root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=ffmpeg)
+            code = self.run_main(root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=ffmpeg,
+                                 run=run)
         return code, out.getvalue()
 
     @staticmethod
@@ -830,10 +839,10 @@ class BackupUnderRoot(Tmp):
         text = (root / ".av1batch" / av1batch.ORIGINALS).read_bytes().decode("utf-8")
         return {f[0]: f for f in (l.rstrip("\r").split("\t") for l in text.split("\n") if l)}
 
-    def assert_original_kept(self, root, rel="a.mp4", data=SRC_BYTES):
+    def assert_original_kept(self, root, rel="a.mp4", data=SRC_BYTES, kept_as="backup"):
         """The file originals.tsv records as rel's original still has the original's SHA-256."""
         where, path = self.ledger(root)[rel][1:3]
-        self.assertEqual(where, "backup")
+        self.assertEqual(where, kept_as)
         self.assertEqual(hashlib.sha256(Path(path).read_bytes()).hexdigest(), hashlib.sha256(data).hexdigest())
 
     def sources(self, root):
@@ -1223,6 +1232,394 @@ class BackupUnderRoot(Tmp):
                 # the other one: left out too when "BK " is given (read as the last name, "BK " is "BK"), input when
                 # "BK" is given
                 self.assertEqual("BK/a.mp4" in left and "BK /a.mp4" in left, both, out)
+
+    def archived_under_root(self, base):
+        """<base>\\Videos\\a.mp4 converted with --archive-dir <base>\\Videos\\AR, the archive step run for real (PowerShell):
+        (root, archive folder)."""
+        root, archive = base / "Videos", base / "Videos" / "AR"
+        self.write(root / "a.mp4", SRC_BYTES)
+        code, out = self.convert(root, "--archive-dir", archive, run=run_powershell)
+        self.assertEqual(code, None, out)
+        self.assertEqual(self.ledger(root)["a.mp4"][1:3], ["archive", str(archive / "a.mp4")], out)
+        return root, archive
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "a real archive step: Windows PowerShell")
+    def test_original_archived_under_root_is_left_out(self):
+        # #47-1: the original archived to an --archive-dir under the folder converted (the record says 'archive') is not
+        # a source and not a duplicate of the next run, which names the folder as before or in the \\?\ form, gives the
+        # same --archive-dir or none, or reaches the archived original through a junction <root>\J to <root>\AR
+        long = lambda p: Path("\\\\?\\" + str(p))
+        cases = {  # (the later run's folder in the \\?\ form, its --archive-dir, the junction)
+            "record only": (False, None, False), "same --archive-dir": (False, "plain", False),
+            "root long": (True, None, False), "--archive-dir long": (False, "long", False),
+            "junction to AR": (False, None, True)}
+        for case, (root_long, again, link) in cases.items():
+            for flag in ("--delete-original", "--delete-dups"):
+                with self.subTest(case=case, flag=flag):
+                    root, archive = self.archived_under_root(self.tmp / ("ar_" + re.sub(r"\W+", "_", case) + flag))
+                    if link:
+                        junction(root / "J", archive)
+                    arg = {"plain": archive, "long": long(archive)}.get(again)
+                    code, out = self.convert(long(root) if root_long else root, *(("--archive-dir", arg) if arg else ()),
+                                             flag, run=run_powershell)
+                    self.assertEqual(code, None, out)
+                    n = 2 if link else 1
+                    self.assertIn(f"{n} video file{'s' if n > 1 else ''} left out as kept originals", out)
+                    self.assertIn("0 files to process", out)
+                    self.assert_original_kept(root, kept_as="archive")
+                    self.assertEqual(self.sources(root), {"a.mp4"}, out)
+                    if flag == "--delete-dups":
+                        dups = (root / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
+                        self.assertNotIn("AR/", dups)
+                        self.assertNotIn("J/", dups)
+
+    def test_this_runs_archive_folder_under_root_is_left_out(self):
+        # #47-1: a video in this run's --archive-dir under root that no row names (an earlier archive, a record lost),
+        # or reached through a junction to that folder: left out by the place alone, as this run's --backup-dir is.
+        # x.mp4, the same bytes outside it, is a source (and no copy of a converted original)
+        cases = ["plain", "junction to AR"] + (["long"] if os.name == "nt" else [])
+        for case in cases:
+            for flag in ("--delete-original", "--delete-dups", "--find-dups"):
+                with self.subTest(case=case, flag=flag):
+                    base = self.tmp / ("this_" + case.replace(" ", "_") + flag)
+                    root, archive = base / "Videos", base / "Videos" / "AR"
+                    kept = self.write(archive / "b.mp4", SRC_BYTES)
+                    if case == "junction to AR":
+                        junction(root / "J", archive)
+                    if flag != "--delete-original":
+                        self.write(root / "x.mp4", SRC_BYTES)
+                    arg = Path("\\\\?\\" + str(archive)) if case == "long" else archive
+                    seen = {p.relative_to(root).as_posix() for p in root.rglob("b.mp4")}  # rglob enters a junction only
+                    with mock.patch.object(av1batch.shutil, "which", lambda n, **k: "powershell.exe"):
+                        code, out = self.convert(root, "--archive-dir", arg, flag, run=run_powershell)
+                    self.assertEqual(code, None, out)
+                    n = len(seen)
+                    self.assertIn(f"{n} video file{'s' if n > 1 else ''} left out as kept originals, in "
+                                  f"{base / 'Videos_orig'} or {av1batch.win_path(arg)} or where", out)
+                    self.assertEqual(kept.read_bytes(), SRC_BYTES)
+                    self.assertFalse(seen & self.sources(root), out)
+                    self.assertFalse([r for r in state_rows(root) if r[1] == "dup_deleted"], out)
+                    if flag == "--delete-original":
+                        self.assertIn("0 files to process", out)
+                    else:
+                        dups = (root / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
+                        self.assertNotIn("b.mp4", dups)
+
+    def test_trial_dir_in_a_folder_run_stops_before_anything(self):
+        # #47: --trial-dir is --try's; a folder run does not leave it out, so a folder run given it stops at the start
+        root = self.tmp / "trial" / "Videos"
+        h264 = self.write(root / "custom" / "c.mp4", SRC_BYTES)
+        for flag in ("--delete-original", "--dry-run"):
+            with self.subTest(flag=flag):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code, out = self.convert(root, "--trial-dir", root / "custom", flag)
+                self.assertEqual(code, 2, out)
+                self.assertIn("--trial-dir goes with --try FILE only", err.getvalue())
+                said = " ".join(err.getvalue().split())
+                self.assertIn("move the other videos in that folder out of the folder converted", said)
+                self.assertEqual(h264.read_bytes(), SRC_BYTES)
+                self.assertEqual(sorted(p.relative_to(root).as_posix() for p in root.rglob("*")), ["custom", "custom/c.mp4"])
+
+    def restore(self, root, rel):
+        """README's steps, done here: the output set aside as <stem>.av1.mkv, the original moved back from where the last
+        originals.tsv row of rel says it is (renames only: nothing is written over)."""
+        where, path = self.ledger(root)[rel][1:3]
+        self.assertEqual(where, "backup")
+        out = (root / rel).with_suffix(".mkv")
+        os.rename(out, out.with_name(Path(rel).stem + ".av1.mkv"))
+        os.rename(path, root / rel)
+
+    LINE_BREAKS = {"U+2028": "\u2028", "U+2029": "\u2029", "U+0085": "\u0085", "control": "-"}
+
+    def test_restored_original_with_a_line_break_in_its_name_stays_done(self):
+        # #47-2: state.tsv rows split at LF (CRLF) only, as main() reads them (load_state). A name holding U+2028, U+2029
+        # or U+0085, converted with --backup-dir <root>\BK and restored as README says: --delete-original converts
+        # nothing, and the original stays
+        for case, ch in self.LINE_BREAKS.items():
+            with self.subTest(name=case):
+                root = self.tmp / ("lb_" + case.replace("+", "")) / "Videos"
+                rel = f"a{ch}b.mp4"
+                self.write(root / rel, SRC_BYTES)
+                self.assertEqual(self.convert(root, "--backup-dir", root / "BK")[0], None)
+                self.assertIn(f"{rel}\tdone\t".encode(), (root / ".av1batch" / "state.tsv").read_bytes())
+                self.restore(root, rel)
+                code, out = self.convert(root, "--delete-original")
+                self.assertEqual(code, None, out)
+                self.assertIn("0 files to process", out)
+                self.assertIn("0 converted", out)
+                self.assertEqual((root / rel).read_bytes(), SRC_BYTES)
+                self.assertEqual(av1batch.load_state(root / ".av1batch" / "state.tsv"), {rel: "done"})
+
+    def test_name_after_a_line_break_is_not_another_files_state(self):
+        # #47-2: after U+2028 the name goes on as b.mp4. An unrelated new b.mp4 is a source (it is not 'done'), and a
+        # copy of the converted original under its name elsewhere is found as its copy (kind 'converted')
+        root = self.tmp / "after" / "Videos"
+        rel = "a\u2028b.mp4"
+        self.write(root / rel, SRC_BYTES)
+        self.assertEqual(self.convert(root, "--backup-dir", root.with_name("OUT"))[0], None)
+        new = self.write(root / "b.mp4", self.OTHER)
+        self.write(root / "copies" / rel, SRC_BYTES)
+        code, out = self.convert(root, "--backup-dir", root.with_name("OUT"), "--find-dups")
+        self.assertEqual(code, None, out)
+        dups = (root / ".av1batch" / "duplicates.tsv").read_bytes().decode()
+        rows = [l.rstrip("\r").split("\t") for l in dups.split("\n")[1:] if l]
+        self.assertIn(["converted", hashlib.md5(SRC_BYTES).hexdigest(), "0.00", "a\u2028b.mkv", f"copies/{rel}",
+                       "kept (report only)"], rows)
+        code, out = self.convert(root, "--backup-dir", root.with_name("OUT"), "--dry-run")
+        self.assertEqual(code, None, out)
+        self.assertIn("2 files to process", out)  # b.mp4 and copies/<name>
+        self.assertIn("b.mp4", re.sub(r"copies/a\u2028b\.mp4", "", out))
+        self.assertEqual(new.read_bytes(), self.OTHER)
+
+    def test_state_rows_as_before_without_other_line_breaks(self):
+        # #47-2: state.tsv with LF, CRLF or a lone CR, without a last line break, with empty lines or a BOM reads as main()
+        # read it before (a text-mode read, then str.splitlines()), when no name holds U+2028 and the like. All three
+        # readers (load_state, find_dups, source_error_rows) take their lines from state_lines
+        rows = ["a.mp4\tdone\t1100000\t100000\t0.091\t1\tout_md5=0123456789abcdef0123456789abcdef",
+                "sub/b c.mkv\tfail\t5\t0\t\t0\tffmpeg rc=1", "x.ts\tskip\t9\t0\t\t0\talready AV1", "a.mp4\tkept\t1\t2\t\t0\t",
+                "e.mp4\tdone\t9\t1\t0.111\t1\tout_md5=0123456789abcdef0123456789abcdef source_errors=2 original=source "
+                "output=e.av1.mkv"]
+        texts = {"LF": "\n".join(rows) + "\n", "CRLF": "\r\n".join(rows) + "\r\n", "no last line break": "\n".join(rows),
+                 "CRLF, no last line break": "\r\n".join(rows), "empty lines": "\n\n" + "\n\n".join(rows) + "\n\n",
+                 "empty lines, CRLF": "\r\n" + "\r\n\r\n".join(rows) + "\r\n\r\n", "empty": "", "one cut row": "a.mp4\td",
+                 "BOM": "\ufeff" + "\r\n".join(rows) + "\r\n", "CR only": "\r".join(rows) + "\r",
+                 "lone CR then CRLF": rows[0] + "\r" + "\r\n".join(rows[1:]) + "\r\n", "CR CR LF": "\r\r\n".join(rows)}
+
+        def old_errors(lines):
+            out = {}
+            for line in lines:
+                f = line.split("\t")
+                if len(f) >= 2:
+                    m = av1batch.SOURCE_ERRORS_ROW.search(f[6]) if f[1] == "done" and len(f) > 6 else None
+                    out[f[0]] = (int(m.group(1)), m.group(2), m.group(3)) if m else None
+            return {r: v for r, v in out.items() if v}
+        for case, text in texts.items():
+            with self.subTest(case=case):
+                p = self.tmp / (case.replace(" ", "_").replace(",", "") + ".tsv")
+                p.write_bytes(text.encode("utf-8"))
+                old = p.read_text(encoding="utf-8").splitlines()  # what main() read
+                self.assertEqual([l for l in av1batch.state_lines(p) if l], [l for l in old if l])
+                self.assertEqual(av1batch.load_state(p), {f[0]: f[1] for f in (l.split("\t") for l in old) if len(f) >= 2})
+                self.assertEqual(av1batch.source_error_rows(p), old_errors(old))
+
+    def test_row_after_a_row_cut_short_is_read_on_its_own(self):
+        # review 1 of PR #50, findings 1 and 3: state.tsv ends in a row with no LF (a complete row and a CR, a name cut after
+        # U+2028, a row cut inside its status). b.mp4 is converted, restored as README says, then --delete-original: its
+        # 'done' row is read, so it is not converted and deleted
+        endings = {"complete row, CR": "z.mp4\tdone\t6640614\t1800000\t0.271\t1\tout_md5=0123456789abcdef0123456789abcdef\r",
+                   "U+2028": "z\u2028", "cut status": "z.mp4\tdo"}
+        for case, end in endings.items():
+            with self.subTest(case=case):
+                root = self.tmp / ("cut_" + re.sub(r"\W+", "_", case)) / "Videos"
+                (root / ".av1batch").mkdir(parents=True)
+                state = root / ".av1batch" / "state.tsv"
+                state.write_bytes(end.encode("utf-8"))
+                self.write(root / "b.mp4", SRC_BYTES)
+                self.assertEqual(self.convert(root, "--backup-dir", root / "BK")[0], None)
+                self.assertTrue(state.read_bytes().startswith(end.encode("utf-8")))  # what was there is not changed
+                self.assertEqual(av1batch.load_state(state).get("b.mp4"), "done")
+                self.restore(root, "b.mp4")
+                code, out = self.convert(root, "--delete-original")
+                self.assertEqual(code, None, out)
+                self.assertIn("0 converted", out)
+                self.assertEqual(hashlib.sha256((root / "b.mp4").read_bytes()).digest(), hashlib.sha256(SRC_BYTES).digest())
+
+    def test_row_main_wrote_after_a_lone_cr_is_read_as_main_read_it(self):
+        # finding 1: a state.tsv an earlier version wrote, b.mp4's row right after a row ending in a lone CR. Read as main()
+        # read it (b.mp4 'done'): the restored b.mp4 is not converted
+        root = self.tmp / "glued" / "Videos"
+        (root / ".av1batch").mkdir(parents=True)
+        z = "z.mp4\tdone\t6640614\t1800000\t0.271\t1\tout_md5=0123456789abcdef0123456789abcdef\r"
+        b = f"b.mp4\tdone\t{len(SRC_BYTES)}\t100000\t0.091\t1\t\r\n"
+        (root / ".av1batch" / "state.tsv").write_bytes((z + b).encode("utf-8"))
+        self.write(root / "b.mp4", SRC_BYTES)
+        self.assertEqual(av1batch.load_state(root / ".av1batch" / "state.tsv"), {"z.mp4": "done", "b.mp4": "done"})
+        code, out = self.convert(root, "--delete-original")
+        self.assertEqual(code, None, out)
+        self.assertIn("0 files to process", out)
+        self.assertEqual((root / "b.mp4").read_bytes(), SRC_BYTES)
+
+    def test_append_state_writes_what_it_wrote_before_after_a_line_break(self):
+        # finding 1: after a file ending in a line break (or no file) append_state writes the bytes it always wrote (CRLF on
+        # Windows, LF elsewhere); after a row cut short, one line break more first
+        def before(path, *row):  # append_state as it was
+            with path.open("a", encoding="utf-8") as f:
+                f.write("\t".join(map(str, row)) + "\n")
+        row = ("b.mp4", "done", 5, 1, "0.200", 1, "")
+        for case, start in {"no file": None, "empty": b"", "LF": b"z.mp4\tdone\n", "CRLF": b"z.mp4\tdone\r\n",
+                            "CR": b"z.mp4\tdone\r", "cut": b"z.mp4\tdo", "U+2028": "z\u2028".encode()}.items():
+            with self.subTest(case=case):
+                new, old = self.tmp / f"new_{len(case)}_{case.replace('+', '')}", self.tmp / f"old_{case.replace('+', '')}"
+                for p in (new, old):
+                    if start is not None:
+                        p.write_bytes(start)
+                av1batch.append_state(new, "b.mp4", "done", 5, 1, 1.0)
+                before(old, *row)
+                cut = case in ("cut", "U+2028")
+                nl = os.linesep.encode()
+                self.assertEqual(new.read_bytes(), (start or b"") + nl * cut + old.read_bytes()[len(start or b""):])
+
+    def test_append_state_starts_a_new_line_when_the_end_cannot_be_read(self):
+        # review 2 of PR #50: when the last byte of state.tsv cannot be read (or not even its size), the new row starts on
+        # a new line, as it does after a row cut short; with no file or an empty one it is written as before. A stand-in
+        # for the Windows locks below, on every OS
+        target = {}
+        open_, stat_ = Path.open, Path.stat
+
+        def no_read(self, mode="r", *a, **k):
+            if mode == "rb" and self == target.get("path"):
+                raise PermissionError(13, "locked")
+            return open_(self, mode, *a, **k)
+
+        def no_stat(self, *a, **k):
+            if self == target.get("path"):
+                raise PermissionError(13, "locked")
+            return stat_(self, *a, **k)
+        nl = os.linesep.encode()
+        row = b"b.mp4\tdone\t5\t1\t0.200\t1\t" + nl
+        cases = {"end not readable, cut name": ("rb", "z ".encode(), "z ".encode() + nl + row),
+                 "end not readable, whole row": ("rb", b"z.mp4\tdone" + nl, b"z.mp4\tdone" + nl + nl + row),
+                 "size not readable": ("stat", "z\u0085".encode(), "z\u0085".encode() + nl + row),
+                 "end not readable, empty file": ("rb", b"", row), "no file": (None, None, row)}
+        for case, (what, start, want) in cases.items():
+            with self.subTest(case=case):
+                p = self.tmp / ("unread_" + re.sub(r"\W+", "_", case) + ".tsv")
+                if start is not None:
+                    p.write_bytes(start)
+                target["path"] = p
+                patch = {"rb": lambda: mock.patch.object(Path, "open", no_read), None: contextlib.nullcontext,
+                         "stat": lambda: mock.patch.object(Path, "stat", no_stat)}[what]
+                with patch():
+                    av1batch.append_state(p, "b.mp4", "done", 5, 1, 1.0)
+                del target["path"]
+                self.assertEqual(p.read_bytes(), want)
+                self.assertEqual(av1batch.load_state(p).get("b.mp4"), "done")
+
+    @unittest.skipUnless(os.name == "nt", "Windows file locks")
+    def test_row_after_a_name_cut_short_stands_alone_while_state_tsv_is_locked(self):
+        # review 2 of PR #50, finding 1: state.tsv ends in a name cut short (z<U+2028>, z<U+0085>). While b.mp4 is
+        # converted, after the run has read state.tsv, another handle holds it without read sharing, or locks its last
+        # byte: the end cannot be read, the append still works. b.mp4's row stands alone, so once b.mp4 is restored as
+        # README says, --delete-original leaves it out and the original stays
+        for lock in ("no read sharing", "last byte locked"):
+            for end in ("z ", "z\u0085"):
+                with self.subTest(lock=lock, end=f"U+{ord(end[1]):04X}"):
+                    root = self.tmp / f"locked_{lock.split()[0]}_{ord(end[1]):04X}" / "Videos"
+                    state = self.locked_state(root, end)
+                    code, out, seen = self.convert_locked(root, lock, state)
+                    self.assertEqual(code, None, out)
+                    self.assertTrue(seen["blocked"])  # the lock kept a reader out of the end
+                    data = state.read_bytes()
+                    self.assertTrue(data.startswith(end.encode("utf-8") + os.linesep.encode() + b"b.mp4\tdone\t"), data)
+                    self.assertEqual(av1batch.load_state(state).get("b.mp4"), "done")
+                    self.restore(root, "b.mp4")
+                    code, out = self.convert(root, "--delete-original")
+                    self.assertEqual(code, None, out)
+                    self.assertIn("0 converted", out)
+                    self.assertEqual((root / "b.mp4").read_bytes(), SRC_BYTES)
+
+    @unittest.skipUnless(os.name == "nt", "Windows file locks")
+    def test_locked_state_tsv_after_a_whole_row_reads_as_unlocked(self):
+        # review 2 of PR #50: state.tsv ends in a whole CRLF row and is locked as above while b.mp4 is converted. The row
+        # follows one empty line, and load_state, source_error_rows and the lines find_dups reads are those of the same
+        # run without a lock
+        whole = "z.mp4\tdone\t9\t1\t0.111\t1\tout_md5=0123456789abcdef0123456789abcdef source_errors=2 original=source " \
+                "output=z.av1.mkv\r\n"
+        got = {}
+        for lock in (None, "no read sharing", "last byte locked"):
+            with self.subTest(lock=lock):
+                root = self.tmp / f"whole_{lock.split()[0] if lock else 'none'}" / "Videos"
+                state = self.locked_state(root, whole)
+                if lock:
+                    code, out, seen = self.convert_locked(root, lock, state)
+                    self.assertTrue(seen["blocked"])
+                else:
+                    code, out = self.convert(root, "--backup-dir", root / "BK")
+                self.assertEqual(code, None, out)
+                data = state.read_bytes()
+                self.assertTrue(data.startswith(whole.encode() + b"\r\n" * bool(lock) + b"b.mp4\tdone\t"), data)
+                got[lock] = (av1batch.load_state(state), av1batch.source_error_rows(state),
+                             [l.split("\t")[:4] for l in av1batch.state_lines(state) if l])
+        self.assertEqual(got["no read sharing"], got[None])
+        self.assertEqual(got["last byte locked"], got[None])
+        self.assertEqual(got[None][0], {"z.mp4": "done", "b.mp4": "done"})
+        self.assertEqual(list(got[None][1]), ["z.mp4"])
+
+    def locked_state(self, root, end):
+        (root / ".av1batch").mkdir(parents=True)
+        state = root / ".av1batch" / "state.tsv"
+        state.write_bytes(end.encode("utf-8"))
+        self.write(root / "b.mp4", SRC_BYTES)
+        return state
+
+    def convert_locked(self, root, lock, state):
+        """Convert root (--backup-dir root\\BK) with state.tsv locked from the first append_state on, as another program
+        would hold it after the run's first reads; the lock is taken off when the run ends, also when it fails."""
+        import ctypes, msvcrt
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                    wintypes.DWORD, wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        held, seen, real = [], {"blocked": False}, av1batch.append_state
+
+        def take():
+            if lock == "no read sharing":  # GENERIC_READ, FILE_SHARE_WRITE, OPEN_EXISTING
+                h = k32.CreateFileW(str(state), 0x80000000, 0x2, None, 3, 0x80, None)
+                self.assertNotEqual(h, wintypes.HANDLE(-1).value, ctypes.get_last_error())
+                held.append(lambda: k32.CloseHandle(h))
+            else:
+                fd = os.open(str(state), os.O_RDONLY | os.O_BINARY)
+                at = os.fstat(fd).st_size - 1
+                os.lseek(fd, at, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+                def free():
+                    os.lseek(fd, at, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    os.close(fd)
+                held.append(free)
+            try:
+                with state.open("rb") as f:
+                    f.seek(-1, os.SEEK_END)
+                    f.read(1)
+            except OSError:
+                seen["blocked"] = True
+
+        def locked_append(path, *a, **k):
+            if path == state and not held:
+                take()
+            return real(path, *a, **k)
+        try:
+            with mock.patch.object(av1batch, "append_state", locked_append):
+                code, out = self.convert(root, "--backup-dir", root / "BK")
+        finally:
+            for free in held:
+                free()
+        return code, out, seen
+
+    @unittest.skipUnless(os.name == "nt", "a drive root: Windows")
+    def test_drive_root_as_archive_folder_leaves_input_in(self):
+        # review 1 of PR #50, finding 2: --archive-dir C:\ (C:/, C:, c:\, \\?\C:\), the drive of the temp folder, from a
+        # working folder under the folder converted, the folder itself and its parent. The archive step would write C:\<rel>
+        # (win_path gives C:), so nothing under the folder converted is left out, as main() did. A dry run: nothing is written
+        root = self.tmp / "droot" / "Videos"
+        for rel in ("top.mp4", "sub/only.mp4", "sub/deep/d.mp4"):
+            self.write(root / rel, SRC_BYTES)
+        drive = root.drive
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        for cwd in (root / "sub", root, root.parent):
+            for form in (drive + "\\", drive + "/", drive, drive.lower() + "\\", "\\\\?\\" + drive + "\\"):
+                with self.subTest(cwd=cwd.name, archive=form):
+                    os.chdir(cwd)
+                    code, out = self.convert(root, "--archive-dir", form, "--dry-run")
+                    self.assertEqual(code, None, out)
+                    self.assertNotIn("left out as kept originals", out)
+                    self.assertIn("3 files to process", out)
+                    os.chdir(here)
 
 if __name__ == "__main__":
     unittest.main()
