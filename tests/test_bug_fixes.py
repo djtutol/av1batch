@@ -1,5 +1,6 @@
 """Regression tests for bug issues #9 (exit code when a file fails), #10 (detached runs with spaces in the
-path) and #17 (VR taken from a 'vr' anywhere in the path), on synthetic files in a temp folder.
+path), #17 (VR taken from a 'vr' anywhere in the path), #27 (small files left out without a word) and #28 (4:2:2
+and 4:4:4 sources failing on NVENC), on synthetic files in a temp folder.
 
 ffmpeg/ffprobe are replaced by stubs, except in the one detached run that starts a real background process.
 Run from the repository root:  python -m unittest discover -s tests -v
@@ -55,7 +56,9 @@ class ExitCode(Run):
     def test_skips_are_counted_and_do_not_fail(self):
         self.write(self.root / "good.mkv", b"taken")  # good.mp4's output name is taken: skip_conflict
         self.assertIsNone(self.main(self.root, *CONV))
-        self.assertIn("Result: 1 converted, 1 skipped, 0 failed; exit code 0", self.last_line())
+        # good.mkv itself is a video file of 1,000,000 bytes or less: left out, and said so (#27)
+        self.assertIn("Result: 1 converted, 1 skipped, 0 failed (1 file of 1,000,000 bytes or less left out); "
+                      "exit code 0", self.last_line())
 
     def test_earlier_failure_is_reported_but_not_retried(self):
         self.assertEqual(self.main(self.root, *CONV, ffmpeg=fail_on("bad.mp4")), av1batch.FAILED_EXIT)
@@ -546,6 +549,54 @@ class NvencPixelFormat(Run):
         self.assertIsNone(self.run_folder("--encoder", "svt"))
         self.assertEqual(self.ffmpeg.encoders("a422.mp4"), ["libsvtav1"])
         self.assertEqual(self.log().count("is not 4:2:0"), 1)
+
+
+class SmallFiles(Run):
+    """#27: files of 1,000,000 bytes or less are still left out, but a dry run and a real run say how many and why."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.root / "tiny.mp4", SRC_BYTES[:217_503])
+        self.write(self.root / "exact.mp4", SRC_BYTES[:1_000_000])  # the boundary: left out
+        self.write(self.root / "over.mp4", SRC_BYTES[:1_000_001])  # one byte more: converted
+
+    def test_dry_run_says_how_many_are_left_out_and_why(self):
+        self.assertIsNone(self.main(self.root, "--dry-run"))
+        self.assertIn("1 files to process", self.out)
+        self.assertIn("2 video files of 1,000,000 bytes or less left out", self.out)
+        self.assertIn("over.mp4", self.out)
+        self.assertNotIn("exact.mp4", self.out)
+        self.assertNotIn("tiny.mp4", self.out)
+
+    def test_run_says_it_in_the_log_and_the_result_line(self):
+        self.assertIsNone(self.main(self.root, *CONV))
+        log = self.log()
+        self.assertIn("2 video files of 1,000,000 bytes or less left out", log)
+        self.assertIn("Result: 1 converted, 0 skipped, 0 failed (2 files of 1,000,000 bytes or less left out); "
+                      "exit code 0", log.strip().splitlines()[-1])
+        self.assertEqual([r[0] for r in state_rows(self.root)], ["over.mp4"])
+        self.assertEqual((self.root / "exact.mp4").read_bytes(), SRC_BYTES[:1_000_000])
+
+    def test_one_file_and_an_earlier_failure_share_the_brackets(self):
+        (self.root / "tiny.mp4").unlink()
+        self.assertEqual(self.main(self.root, *CONV, ffmpeg=fail_on("over.mp4")), av1batch.FAILED_EXIT)
+        self.write(self.root / "new.mp4", SRC_BYTES + b"n")
+        self.assertIsNone(self.main(self.root, *CONV))
+        self.assertIn("1 video file of 1,000,000 bytes or less left out", self.log())
+        self.assertIn("Result: 1 converted, 0 skipped, 0 failed (1 failed in earlier runs, not retried: add "
+                      "--retry-failed; 1 file of 1,000,000 bytes or less left out); exit code 0", self.log())
+
+    def test_small_outputs_of_earlier_conversions_are_not_counted(self):
+        (self.root / "tiny.mp4").unlink()
+        (self.root / "exact.mp4").unlink()
+        self.assertIsNone(self.main(self.root, *CONV))  # over.mkv: a 100,000-byte output
+        self.assertIsNone(self.main(self.root, *CONV))
+        self.assertTrue((self.root / "over.mkv").is_file())
+        self.assertNotIn("left out", self.log())
+
+    def test_try_still_converts_a_small_file(self):
+        self.assertEqual(self.main("--try", self.root / "tiny.mp4"), 0)
+        self.assertTrue((self.root / av1batch.TRIAL_DIR / "tiny.av1.mkv").is_file())
 
 
 if __name__ == "__main__":

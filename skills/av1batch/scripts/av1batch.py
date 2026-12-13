@@ -29,6 +29,8 @@ HDR_TAGS = {"smpte2084", "arib-std-b67", "bt2020"}
 # ffmpeg and ffprobe write UTF-8 (JSON, file names in messages) whatever the console code page, e.g. CP949
 TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe"}
+# a folder run leaves out video files of this many bytes or less, and says how many (--try takes any size)
+MIN_BYTES = 1_000_000
 # exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
 # 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; 130 interrupted (Ctrl+C)
 FAILED_EXIT = 3
@@ -1626,10 +1628,16 @@ def main():
         restore_quarantined(root, restored)
         restore_quarantined(backup, restored)
 
-    files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
-             and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
-             and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]
-             and p.stat().st_size > 1_000_000]
+    videos = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
+              and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
+              and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]]
+    files = [p for p in videos if p.stat().st_size > MIN_BYTES]
+    # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
+    # handled, and the output of a conversion it records as done (a small source makes a small output)
+    outputs = {Path(rel).with_suffix(".mkv").as_posix() for rel, s in state.items() if s == "done"}
+    small = sum(1 for p in videos if p.stat().st_size <= MIN_BYTES
+                and state.get(p.relative_to(root).as_posix()) not in FINAL_STATES
+                and p.relative_to(root).as_posix() not in outputs)
     files.sort(key=lambda p: p.stat().st_size, reverse=True)  # biggest savings first
     if args.find_dups or args.delete_dups:
         archive = win_path(args.archive_dir) if args.archive_dir else None
@@ -1655,6 +1663,9 @@ def main():
     say(f"{len(todo)} files to process ({total_gb:.0f} GB), encoder={args.encoder}, "
           f"originals -> {'DELETE' if args.delete_original else backup}"
           + (f" -> {archive}" if archive else ""))
+    if small:
+        say(f"  {small} video file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out: "
+            "not converted or listed (--try FILE converts one)")
     if args.dry_run:
         say(f"  encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
         if not args.delete_original or not args.delete_vr_original:
@@ -1922,9 +1933,11 @@ def main():
         f"see above). State: {state_path}")
     code = FAILED_EXIT if counts["fail"] else 0
     left = len(todo) - sum(counts.values())
+    notes = ([f"{earlier_fail} failed in earlier runs, not retried: add --retry-failed"] if earlier_fail else []) \
+        + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
         + (f", {left} not started" if left else "")
-        + (f" ({earlier_fail} failed in earlier runs, not retried: add --retry-failed)" if earlier_fail else "")
+        + (f" ({'; '.join(notes)})" if notes else "")
         + f"; exit code {code}" + (" (see the FAIL lines above)" if code else ""))
     if code:
         sys.exit(code)

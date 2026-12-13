@@ -76,6 +76,7 @@ Once the one-file trial looks good. `D:\Videos` stands for your folder. Nothing 
    ```powershell
    python av1batch.py D:\Videos --dry-run
    ```
+   Video files of 1,000,000 bytes or less are left out of folder runs. When there are any, a line below the summary says `N video files of 1,000,000 bytes or less left out`; they are not listed. `--try` converts one of them.
 3. Convert the first file of the queue in place. The original is moved, not deleted, to the same relative path under `D:\Videos_orig`.
    ```powershell
    python av1batch.py D:\Videos --limit 1
@@ -163,7 +164,7 @@ A folder run ends with one line on this run's files (on screen and as the last l
 Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
 ```
 
-`, N not started` is added when `--limit`, `STOP` or low free space left files undone, and `(N failed in earlier runs, not retried: add --retry-failed)` when files that failed before were left out.
+`, N not started` is added when `--limit`, `STOP` or low free space left files undone, `(N failed in earlier runs, not retried: add --retry-failed)` when files that failed before were left out, and `(N files of 1,000,000 bytes or less left out)` when small video files were left out; both together share one pair of brackets, separated by `;`.
 
 | Exit code | Meaning |
 |---|---|

@@ -304,6 +304,7 @@ python3 av1batch.py /mnt/d/Videos --delete-original
   - `<폴더>/.av1batch/` 상태 폴더가 없으면 만들지 않습니다. 있으면 `state.tsv` 를 읽기만 합니다.
   - `--delete-dups` 를 함께 주면 지우지는 않고 중복 리포트(`duplicates.tsv`, `hash_cache.json`)만 그 폴더에 씁니다.
   - 인코더는 시험 인코딩 없이 목록으로만 판단해 `encoder choice:` 줄에 보여 줍니다.
+  - 1,000,000 바이트 이하라서 빠지는 영상 파일이 있으면 그 수를 `left out` 줄로 보여 줍니다. 목록에는 나오지 않습니다.
 - 진행 기록은 `<폴더>/.av1batch/` 에 남습니다.
   - `av1batch.log`: 처리 기록
   - `state.tsv`: 파일별 결과
@@ -429,6 +430,8 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 ### 파일별 처리 순서
 
+1,000,000 바이트 이하인 영상 파일은 처리하지 않습니다. 그 수를 `--dry-run` 과 실제 실행의 `N files to process` 줄 아래 `N video files of 1,000,000 bytes or less left out` 줄과 `Result:` 줄에 알립니다. 이전 실행에서 변환한 결과물(`state.tsv` 에 `done` 으로 기록된 원본의 `.mkv`)과 `state.tsv` 의 마지막 상태가 `done` 이나 `skip_` 으로 시작하는 파일은 세지 않습니다. 이런 파일 하나는 `--try` 로 변환할 수 있습니다.
+
 1. 큰 파일부터 처리합니다. 이미 AV1이거나 `--skip-codec` 코덱(기본 `hevc`)이면 건너뜁니다. VR 은 파일명이 같은 계열끼리 묶습니다(확인·정리하기 쉽게):
    - 파일명의 기본 이름(영문자+숫자 부분, 예: `ABC-123A`·`ABC-123_B` → `ABC-123`)이 같으면 폴더가 달라도(`part 1 of 2` / `part 2 of 2` 등) 한 묶음, 기본 이름이 없으면 폴더 단위
    - 일부가 이미 변환된 묶음을 먼저, 나머지 묶음은 가장 큰 파일 차례에 파일명 순으로 이어서 처리
@@ -522,7 +525,7 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
 ```
 
-`--limit`·`STOP`·여유 공간 부족으로 멈춰 남은 파일이 있으면 `, N not started` 가, 이전 실행에서 실패해 이번에 다시 시도하지 않은 파일이 있으면 `(N failed in earlier runs, not retried: add --retry-failed)` 가 붙습니다.
+`--limit`·`STOP`·여유 공간 부족으로 멈춰 남은 파일이 있으면 `, N not started` 가, 이전 실행에서 실패해 이번에 다시 시도하지 않은 파일이 있으면 `(N failed in earlier runs, not retried: add --retry-failed)` 가, 1,000,000 바이트 이하라서 빠진 영상 파일이 있으면 `(N files of 1,000,000 bytes or less left out)` 이 붙습니다. 둘 다 있으면 한 괄호 안에 `;` 로 이어 적습니다.
 
 | 종료 코드 | 뜻 |
 |---|---|
