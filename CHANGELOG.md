@@ -9,6 +9,20 @@ av1batch 의 버전별 변경 내용입니다. 버전은 `.claude-plugin/plugin.
 - GitHub Actions 로 PR 과 main push 마다 `tests/` 를 실행합니다. Windows(Python 3.8, 3.12)와 Ubuntu(Python 3.8)에서 돌고, 실제 ffmpeg 로 하는 시험 변환 테스트도 포함합니다. (#8)
 - 이 변경 기록(`CHANGELOG.md`)을 추가했습니다. (#8)
 - MIT 라이선스(`LICENSE`)를 추가하고, Claude Code 플러그인 매니페스트(`av1batch`, `av1-progress`)에 `license` 를 적었습니다. (#8)
+- `--detach`: 폴더 변환을 터미널·세션과 떨어진 백그라운드로 다시 띄웁니다. 그 실행이 폴더의 잠금을 잡고 로그를 열면 PID, 로그, 출력 파일(`.av1batch/run.out`) 위치를 보여 주고 0 으로 돌아옵니다. 그 전에 끝나면 그 실행의 출력과 종료 코드를 돌려줍니다. macOS 에서는 끝날 때까지 잠자기를 막습니다. SKILL.md 와 README 의 운영체제별 분리 실행 명령(`nohup`, `setsid`, `caffeinate`, `Start-Process`)을 이 옵션 하나로 바꿨고, Windows 에서 공백이 있는 경로가 둘로 갈리던 문제도 함께 없어졌습니다. (PR #20, #10)
+- 폴더 변환 끝에 이번 실행의 결과를 한 줄로 남깁니다: `Result: N converted, M skipped, K failed; exit code C`. (PR #20, #9)
+- VR 로 판별하면 그 이유를 로그에 `VR by name (...)` 또는 `VR by resolution (...)` 로 남깁니다. (PR #20, #17)
+
+### 변경
+
+- 이번 실행에서 실패한 파일이 하나라도 있으면 종료 코드 3 으로 끝납니다. 전에는 실패가 있어도 0 이었습니다. 종료 코드의 뜻(0, 1, 2, 3, 130)을 README 와 SKILL.md 에 적었습니다. (PR #20, #9)
+- `--try` 가 파일을 변환하지 못하면 1 대신 3 으로 끝납니다. 1 은 시작하지 못한 경우로만 씁니다. (PR #20, #9)
+- VR 이름 판별을 경로의 `vr` 부분 문자열에서, 따로 떨어진 `VR`(`[VR] …`, `_VR_`, `VR180`, 한글이 붙은 `한글VR영상` 포함)과 품번(`ABCVR-123`, `ABCVR123`, `sivr00123`, `VRKM-123`)으로 바꿨습니다. `DVR`, `driver`, `survival`, `DVR-123` 은 더 이상 VR 이 아닙니다. 해상도 조건은 그대로입니다. 그만큼 자동으로 원본을 보존하는 범위가 좁아져, 단어 안에 VR 이 묻힌 이름은 해상도 조건에도 맞지 않으면 `--delete-original` 에서 원본이 지워집니다. (PR #20, #17)
+
+### 수정
+
+- Windows 에서 Ctrl+C 로 중단하면 1 로 끝나고 임시 출력(`.av1tmp.mkv`)과 `--try` 의 0바이트 결과 파일이 남던 문제. 이제 130 으로 끝나고 둘 다 지웁니다. 남은 경우(`--try` 의 표지 추출 중 중단)는 따로 다룹니다. (PR #20)
+- 백업 위치에 같은 이름의 파일이 있어 실패로 기록한 파일의 로그 줄이 `skip:` 으로 남던 문제. 이제 `FAIL:` 입니다. (PR #20)
 
 ## 0.3.0 - 2026-12-11
 
