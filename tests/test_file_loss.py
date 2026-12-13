@@ -116,7 +116,9 @@ class BackupCollision(Tmp):
         row = state_rows(self.root)[-1]
         self.assertEqual(row[:2], ["sample.mp4", "fail"])
         self.assertIn(av1batch.BACKUP_TAKEN, row[-1])
-        self.assertIn(av1batch.BACKUP_TAKEN, (self.root / ".av1batch" / "av1batch.log").read_text(encoding="utf-8"))
+        # the log line says FAIL, as state.tsv, the result line and exit code 3 do (#20 review finding 3)
+        self.assertIn("FAIL: " + av1batch.BACKUP_TAKEN,
+                      (self.root / ".av1batch" / "av1batch.log").read_text(encoding="utf-8"))
 
     def test_backup_appearing_during_encode_is_not_overwritten(self):
         def ffmpeg_then_backup(cmd, logfile):  # passes the early check, collides at the move

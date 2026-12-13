@@ -1618,7 +1618,7 @@ def main():
             say(f"    VR by {vr}" + ("; its original is kept despite --delete-original"
                                        if args.delete_original and not delete else ""))
         if not delete and os.path.lexists(backup / rel):  # checked again at the move; this saves the encode
-            say(f"    skip: {BACKUP_TAKEN} ({backup / rel}); move or rename it, then re-run with --retry-failed")
+            say(f"    FAIL: {BACKUP_TAKEN} ({backup / rel}); move or rename it, then re-run with --retry-failed")
             outcome(rel, "fail", size, 0, 0, BACKUP_TAKEN)
             continue
         free = shutil.disk_usage(src.parent).free
