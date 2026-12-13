@@ -1147,5 +1147,80 @@ class BackupUnderRoot(Tmp):
                 dups = (root / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
                 self.assertNotIn("BK/", dups)
 
+    def long_tmp(self):
+        """self.tmp in the \\?\ form, the only one that reaches a folder named 'BK ' or 'BK..'; removed in that form too
+        (the plain form cannot remove such a folder)."""
+        ext = Path("\\\\?\\" + str(self.tmp))
+        self.addCleanup(shutil.rmtree, ext, ignore_errors=True)
+        return ext
+
+    TRAILING = ("BK ", "BK..", "BK.", "BK")  # the last two are the controls
+
+    @unittest.skipUnless(os.name == "nt", "a folder name ending in a space or dots: Windows")
+    def test_backup_folder_named_with_a_trailing_space_or_dots_is_left_out(self):
+        # review 3 of PR #46, finding 1: this run's --backup-dir <root>\"BK " (or "BK..") given in the \\?\ form. Read as
+        # the last name of a path it is ...\bk, while the files in it are read as ...\bk \a.mp4
+        ext = self.long_tmp()
+        sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        for name in self.TRAILING:
+            for notation in ("both long", "backup long"):
+                for case in ("no record", "record and a new file", "--find-dups", "--delete-dups"):
+                    with self.subTest(name=name, notation=notation, case=case):
+                        base = ext / f"{self.TRAILING.index(name)}_{notation.replace(' ', '_')}_{case.replace(' ', '_')}"
+                        root = base / "V" if notation == "both long" else Path(str(base / "V")[4:])
+                        backup, kb = base / "V" / name, base / "V" / name  # backup given, and the path the test reads
+                        rel = f"{name}/a.mp4"
+                        if case == "record and a new file":
+                            self.write(base / "V" / "a.mp4", SRC_BYTES)
+                            self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                            self.write(kb / "other.mp4", self.OTHER)
+                        else:
+                            self.write(kb / "a.mp4", SRC_BYTES)
+                            if case != "no record":  # the same bytes outside the backup folder
+                                self.write(base / "V" / "a.mp4", SRC_BYTES)
+                        flag = case if case.startswith("--") else "--delete-original"
+                        code, out = self.convert(root, "--backup-dir", backup, flag)
+                        if flag == "--delete-dups":  # V\a.mp4 is not a copy of a kept original: it is converted, and
+                            # its backup path is taken by the kept original, which is not written over (exit code 3)
+                            self.assertEqual(code, 3, out)
+                            self.assertIn("a file is already at the backup path", out)
+                        else:
+                            self.assertEqual(code, None, out)
+                        n = 2 if case == "record and a new file" else 1
+                        if notation == "backup long" and name == "BK.":
+                            # the plain form of root reaches <root>\BK.\a.mp4 as <root>\BK\a.mp4, which is not there:
+                            # the search does not see the file at all
+                            self.assertNotIn("left out as kept originals", out)
+                        else:
+                            self.assertIn(f"{n} video file{'s' if n > 1 else ''} left out as kept originals", out)
+                        self.assertEqual(sha(kb / "a.mp4"), hashlib.sha256(SRC_BYTES).hexdigest())
+                        if n == 2:
+                            self.assertEqual((kb / "other.mp4").read_bytes(), self.OTHER)
+                        self.assertNotIn(rel, self.sources(base / "V"), out)
+                        self.assertNotIn(f"{name}/other.mp4", self.sources(base / "V"), out)
+                        if flag == "--delete-original":
+                            self.assertIn("0 files to process", out)
+                        else:
+                            dups = (base / "V" / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
+                            self.assertNotIn(name + "/", dups)
+
+    @unittest.skipUnless(os.name == "nt", "a folder name ending in a space: Windows")
+    def test_folders_bk_and_bk_space_side_by_side(self):
+        # two folders, "BK" and "BK " (samefile false); each given as --backup-dir in turn, --dry-run: which are left out
+        ext = self.long_tmp()
+        for given, both in (("BK ", True), ("BK", False)):
+            with self.subTest(backup=given):
+                root = ext / given.replace(" ", "_space") / "V"
+                for name in ("BK", "BK "):
+                    self.write(root / name / "a.mp4", SRC_BYTES)
+                self.assertFalse(os.path.samefile(root / "BK", root / "BK "))
+                code, out = self.convert(root, "--backup-dir", root / given, "--dry-run")
+                self.assertEqual(code, None, out)
+                left = re.search(r"not checked for duplicates: (.*)", out).group(1).split(", ")
+                self.assertIn(f"{given}/a.mp4", left)  # the folder given is left out
+                # the other one: left out too when "BK " is given (read as the last name, "BK " is "BK"), input when
+                # "BK" is given
+                self.assertEqual("BK/a.mp4" in left and "BK /a.mp4" in left, both, out)
+
 if __name__ == "__main__":
     unittest.main()

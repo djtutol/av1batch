@@ -171,8 +171,11 @@ class Originals:
     @staticmethod
     def norm(path):
         """path as compared, never as opened. Windows: \\\\?\\C:\\x, \\\\.\\C:\\x and \\\\?\\UNC\\srv\\x are compared
-        as C:\\x and \\\\srv\\x (#44). The rest is read as a plain path, so a name only the long form keeps apart
-        (a trailing dot or space) is taken for the same place: a file is left out rather than deleted."""
+        as C:\\x and \\\\srv\\x (#44). The rest is read as a plain path (os.path.abspath): a trailing dot or space of
+        the last name is dropped, and of a folder name inside the path a single trailing dot ('BK.' is read as 'BK'),
+        while a trailing space or two dots there are kept ('BK ', 'BK..'). So a folder given as the last name must be
+        compared as main() does (folder_keys), not by this alone. Not the same place as a share of the same disk
+        (\\\\localhost\\C$\\x for C:\\x): that is not found."""
         p = os.path.normcase(os.path.abspath(str(path)))
         m = os.name == "nt" and p.startswith("\\\\") and re.match(r"\\\\\?\\unc\\|\\\\[?.]\\(?=[a-z]:)", p)
         return os.path.normcase(os.path.abspath("\\\\" * m.group().endswith("unc\\") + p[m.end():])) if m else p
@@ -209,7 +212,9 @@ class Originals:
 
     def named_real(self, real):
         """True when a recorded path, junctions and links in its folder resolved, is the normalised real path real.
-        Only the records of that file name are resolved, each folder once."""
+        Only the records of that file name are resolved, each folder once. The real paths of a name are those of its
+        first lookup: rows record() adds later in the same run are not seen (the CLI picks its sources once, before
+        converting)."""
         if not hasattr(self, "by_name"):
             self.by_name, self.real_dirs, self.real_named = collections.defaultdict(list), {}, {}
             for k in self.kept:
@@ -1968,11 +1973,18 @@ def main():
     # Also by real path: a junction or link to the backup folder or to a recorded original is the same file, and a
     # path that cannot be resolved is left out too (each folder resolved once)
     # compared by Originals.norm: a path given as \\?\C:\... and one given as C:\... are the same place
-    key_root, key_backup = (os.path.join(Originals.norm(x), "") for x in (root, backup))
-    inside = len(key_backup) > len(key_root) and key_backup.startswith(key_root)
-    real_backup = os.path.join(Originals.norm(os.path.realpath(backup)), "")
-    real_root = os.path.join(Originals.norm(os.path.realpath(root)), "")
-    root_in_backup = real_root.startswith(real_backup)  # --backup-dir root or above it: what root holds is input
+
+    def folder_keys(d):
+        """d's keys: d read as the last name of a path ('BK ' read as 'bk'), and d read as the folder of a file in it,
+        as the files under d are read ('bk '). Each test below is made with both, and with 059cf30's test by path
+        parts: a file any of them finds is left out (#44)."""
+        return (os.path.join(Originals.norm(d), ""),
+                os.path.join(os.path.dirname(Originals.norm(os.path.join(d, "x"))), ""))
+    in_backup = root in backup.parents
+    inside_keys = tuple(kb for kr, kb in zip(folder_keys(root), folder_keys(backup))
+                        if len(kb) > len(kr) and kb.startswith(kr))
+    # (real root, real backup) each way; --backup-dir root or above it: what root holds is input
+    real_keys = list(zip(folder_keys(os.path.realpath(root)), folder_keys(os.path.realpath(backup))))
     real_dirs = {}
 
     def real(p):
@@ -1986,11 +1998,12 @@ def main():
             return None
 
     def kept(p):
-        if (inside and Originals.norm(p).startswith(key_backup)) or originals.named(p):
+        if ((in_backup and backup in p.parents) or (inside_keys and Originals.norm(p).startswith(inside_keys))
+                or originals.named(p)):
             return True
         r = real(p)
-        return (r is None or (r.startswith(real_backup) and not (root_in_backup and r.startswith(real_root)))
-                or r in originals.kept or originals.named_real(r))
+        return (r is None or r in originals.kept or originals.named_real(r)
+                or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys))
     kept_out = {p for p in videos if kept(p)}
     if kept_out:
         videos = [p for p in videos if p not in kept_out]
