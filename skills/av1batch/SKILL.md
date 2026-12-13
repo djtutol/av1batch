@@ -24,13 +24,19 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   That retry uses ffmpeg `-xerror`: if ffmpeg ends on an error decoding the source, the file fails and its original stays.
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
 - By default originals are moved to `<root>_orig`, never deleted.
-- A folder run leaves out of its input the videos under this run's `--backup-dir` when that folder is inside the root,
-  and the videos at a path `originals.tsv` gives as where an original is kept (`backup`, any row, by path alone).
-  It says so at its start (`N video file(s) left out as kept originals`).
+- A folder run leaves out of its input the videos under this run's `--backup-dir`, and the videos at a path `originals.tsv`
+  gives as where an original is kept (`backup`, any row, by path alone; for a set-aside name, its name without the suffix too).
+  Junction and link paths are resolved: a video whose real location is one of those is left out, and so is one whose real location cannot be found.
+  It says so at its start (`N video file(s) left out as kept originals, ...: <first names>`).
   Such a file is not converted, not deleted by `--delete-original`, and not a duplicate for `--find-dups` or `--delete-dups`.
-  An earlier backup folder inside the root that the record does not point to (no `originals.tsv`, or a row cut short in its path)
-  is searched like any other folder unless it is this run's `--backup-dir`.
-  Before adding `--delete-original` in a root with such a folder, tell the user to move it outside the root or give it as `--backup-dir`.
+  A new video at a path an old record names, or a plain video in this run's backup folder, is left out too:
+  to convert it, the user gives it another name, or a place outside the backup folder that no record names. Never suggest editing `originals.tsv`.
+- An `originals.tsv` that exists but cannot be read stops the run with `Cannot read ...; nothing was changed.` and exit code 1.
+- Not protected, as in earlier versions: an earlier backup folder in the root that the record does not point to
+  (no `originals.tsv`, a row cut short in its path, or the root moved or renamed since: the record holds old absolute paths),
+  originals archived to an `--archive-dir` inside the root, and videos in a `--trial-dir` inside the root.
+  Before adding `--delete-original` or `--delete-dups`, ask the user whether the root holds an earlier backup, archive or trial folder;
+  if so, tell them to move it outside the root (an earlier backup folder is also left out when given as `--backup-dir`).
 
 ## Before the first command
 

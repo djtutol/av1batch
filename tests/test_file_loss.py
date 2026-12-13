@@ -827,8 +827,8 @@ class BackupUnderRoot(Tmp):
     @staticmethod
     def ledger(root):
         """Last originals.tsv row of each rel."""
-        rows = (root / ".av1batch" / av1batch.ORIGINALS).read_text(encoding="utf-8").splitlines()
-        return {f[0]: f for f in (l.split("\t") for l in rows)}
+        text = (root / ".av1batch" / av1batch.ORIGINALS).read_bytes().decode("utf-8")
+        return {f[0]: f for f in (l.rstrip("\r").split("\t") for l in text.split("\n") if l)}
 
     def assert_original_kept(self, root, rel="a.mp4", data=SRC_BYTES):
         """The file originals.tsv records as rel's original still has the original's SHA-256."""
@@ -838,7 +838,9 @@ class BackupUnderRoot(Tmp):
 
     def sources(self, root):
         """rels state.tsv has a conversion outcome or a dup delete for (rows a collect move wrote left out)."""
-        return {r[0] for r in state_rows(root) if not (len(r) > 6 and r[6].startswith(av1batch.MOVED))}
+        p = root / ".av1batch" / "state.tsv"  # rows at LF only, as a name may hold U+2028
+        rows = [l.rstrip("\r").split("\t") for l in p.read_bytes().decode("utf-8").split("\n") if l] if p.exists() else []
+        return {r[0] for r in rows if not (len(r) > 6 and r[6].startswith(av1batch.MOVED))}
 
     def test_backup_folder_is_not_converted_again(self):
         # the issue's plain case: convert with --backup-dir, then run again in the same folder with --delete-original
@@ -916,6 +918,12 @@ class BackupUnderRoot(Tmp):
         self.assertIn("0 files to process", out)
         self.assertEqual(kept.read_bytes(), SRC_BYTES)
         self.assertEqual(self.ledger(root)["a.mp4"][2], str(aside))  # not advanced: the size does not match
+        # review 1 of PR #46, finding 4: a second run too. The record still names only the set-aside name
+        code, out = self.convert(root, "--backup-dir", backup, "--delete-original")
+        self.assertEqual(code, None)
+        self.assertIn("0 files to process", out)
+        self.assertEqual(kept.read_bytes(), SRC_BYTES)
+        self.assertEqual(self.sources(root), set())
 
     def test_no_record_this_runs_backup_folder_still_left_out(self):
         # no originals.tsv (removed, or a run before it), or only a truncated row: this run's --backup-dir under root
@@ -934,6 +942,129 @@ class BackupUnderRoot(Tmp):
                 self.assertEqual(code, None)
                 self.assertIn("0 files to process", out)
                 self.assertEqual(kept.read_bytes(), SRC_BYTES)
+
+    def test_backup_reached_through_a_junction_is_left_out(self):
+        # review 1 of PR #46, finding 1: the same original by another path. A junction <root>\Z to <root>\BK; <root>\BK
+        # itself a junction to <root>\real, or to a folder outside root. Windows: junctions (rglob goes through them);
+        # elsewhere symlinks, which rglob does not enter
+        for name in ("Z to BK", "BK to real", "BK to outside"):
+            for flag in ("--delete-original", "--delete-dups"):
+                with self.subTest(layout=name, flag=flag):
+                    base = self.tmp / (name.replace(" ", "_") + flag)
+                    root, backup = base / "Videos", base / "Videos" / "BK"
+                    if name == "Z to BK":
+                        backup.mkdir(parents=True)
+                        junction(root / "Z", backup)
+                    else:
+                        target = root / "real" if name == "BK to real" else base / "outside"
+                        target.mkdir(parents=True)
+                        junction(backup, target)
+                    self.write(root / "a.mp4", SRC_BYTES)
+                    self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                    code, out = self.convert(root, "--backup-dir", backup, flag)
+                    self.assertEqual(code, None, out)
+                    self.assertIn("0 files to process", out)
+                    self.assert_original_kept(root)
+                    self.assertEqual(self.sources(root), {"a.mp4"}, out)
+
+    def test_junction_to_other_input_is_still_converted(self):
+        # the control: a junction under root to a folder of other videos outside it is input as before
+        base = self.tmp / "input_junction"
+        root, backup = base / "Videos", base / "OUT"
+        self.write(base / "src" / "c.mp4", SRC_BYTES)
+        junction(root / "in", base / "src")
+        seen = [p for p in root.rglob("*.mp4")]  # Windows enters the junction; rglob does not enter a symlink
+        code, out = self.convert(root, "--backup-dir", backup)
+        self.assertEqual(code, None)
+        self.assertNotIn("left out as kept originals", out)
+        self.assertEqual(self.sources(root), {"in/c.mp4"} if seen else set())
+        if seen:
+            self.assertEqual(self.ledger(root)["in/c.mp4"][2], str(backup / "in" / "c.mp4"))
+
+    def snapshot(self, root):
+        """Bytes of each file under root but the run log and the per-file logs."""
+        return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()
+                and p.name != "av1batch.log" and "logs" not in p.relative_to(root).parts}
+
+    def unreadable_ledger_case(self):
+        root, backup = self.layout("BK")
+        self.write(root / "a.mp4", SRC_BYTES)
+        self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+        self.write(root / "x.mp4", SRC_BYTES)  # a copy: --delete-dups would take the original as its duplicate
+        return root
+
+    def assert_stopped_unchanged(self, root, before, code):
+        self.assertIsInstance(code, str)  # sys.exit(message): exit code 1, no traceback
+        self.assertIn("Cannot read", code)
+        self.assertIn(str(root / ".av1batch" / av1batch.ORIGINALS), code)
+        self.assertEqual(self.snapshot(root), before)
+
+    def test_unreadable_record_stops_before_changing_anything(self):
+        # review 1 of PR #46, finding 2: an originals.tsv that exists but cannot be read is not an empty record
+        root = self.unreadable_ledger_case()
+        before = self.snapshot(root)
+        real_open = Path.open
+
+        def refuse(path, mode="r", *a, **kw):
+            if path.name == av1batch.ORIGINALS and "r" in mode:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_open(path, mode, *a, **kw)
+        for flag in ("--delete-original", "--delete-dups", "--find-dups"):
+            with self.subTest(flag=flag):
+                with mock.patch.object(Path, "open", refuse):
+                    code, out = self.convert(root, flag)
+                self.assert_stopped_unchanged(root, before, code)
+
+    @unittest.skipUnless(os.name == "nt", "a share lock that refuses reading: Windows")
+    def test_record_held_without_read_sharing_stops(self):
+        import ctypes
+        from ctypes import wintypes
+        root = self.unreadable_ledger_case()
+        before = self.snapshot(root)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        h = k32.CreateFileW(str(root / ".av1batch" / av1batch.ORIGINALS), 0x80000000, 0x2, None, 3, 0, None)
+        self.assertNotEqual(h, wintypes.HANDLE(-1).value)
+        try:
+            code, out = self.convert(root, "--delete-original")
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(h))
+        self.assert_stopped_unchanged(root, before, code)
+
+    def test_record_rows_split_at_line_feeds_only(self):
+        # review 1 of PR #46, finding 3: a file name with U+2028, recorded whole, read whole by the next run
+        root, backup = self.layout("BK")
+        name = "a\u2028b.mp4"
+        self.write(root / name, SRC_BYTES)
+        self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+        code, out = self.convert(root, "--delete-original")  # the default backup outside: the record alone keeps it
+        self.assertEqual(code, None)
+        self.assertIn("0 files to process", out)
+        self.assert_original_kept(root, name)
+        self.assertEqual(self.sources(root), {name})
+
+    def test_row_after_an_unended_row_starts_on_a_new_line(self):
+        # finding 3: the record ends in a row a run left unended; the next row a real run writes must be read whole by
+        # a later run (each main() reads originals.tsv again)
+        for case in ("path cut", "row whole"):
+            with self.subTest(case=case):
+                root, backup = self.layout("BK")
+                root = root.with_name(case.replace(" ", "_"))
+                backup = root / "BK"
+                (root / ".av1batch").mkdir(parents=True)
+                old = ("z.mp4\tbackup\tC:\\Trunca" if case == "path cut"
+                       else f"z.mp4\tbackup\t{self.tmp / 'old.mp4'}\t123\t")
+                (root / ".av1batch" / av1batch.ORIGINALS).write_bytes(old.encode())
+                self.write(root / "a.mp4", SRC_BYTES)
+                self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                text = (root / ".av1batch" / av1batch.ORIGINALS).read_bytes()
+                self.assertTrue(text.startswith(old.encode()), text)  # what was there is not changed
+                code, out = self.convert(root, "--delete-original")
+                self.assertEqual(code, None)
+                self.assertIn("0 files to process", out)
+                self.assert_original_kept(root)
 
     def test_delete_dups_keeps_originals_in_the_backup_folder(self):
         # --find-dups and --delete-dups search the same files: the original in the backup folder is neither "a copy

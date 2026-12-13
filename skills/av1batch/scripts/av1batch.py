@@ -148,15 +148,22 @@ class Originals:
         self.held = {}  # normalised backup path -> (rel, size, mtime_ns) of originals recorded there
         self.kept = set()  # normalised path of every 'backup' row, any row, whatever its size and mtime (#44)
         last = {}
-        try:
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                f = line.split("\t")
-                if len(f) >= 3 and f[1] == "backup" and f[2]:
-                    self.kept.add(self.norm(f[2]))
-                if len(f) >= 4:
-                    last[f[0]] = f
-        except OSError:
-            pass
+        try:  # rows end at LF (CRLF) only: a file name may hold other line breaks, such as U+2028 (#44)
+            with self.path.open(encoding="utf-8", newline="") as f:
+                text = f.read()
+        except FileNotFoundError:  # no record yet. Any other error stops the run (main), never an empty record
+            text = ""
+        self.unended = bool(text) and not text.endswith("\n")  # a row cut short: the next row starts on a new line
+        for line in text.split("\n"):
+            f = (line[:-1] if line.endswith("\r") else line).split("\t")
+            if len(f) >= 3 and f[1] == "backup" and f[2]:
+                self.kept.add(self.norm(f[2]))
+                for tag in QUARANTINE:  # a set-aside name: the name it gets back is kept out too
+                    head, sep, token = f[2].rpartition(tag)
+                    if sep and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and not head.endswith(("\\", "/")):
+                        self.kept.add(self.norm(head))
+            if len(f) >= 4:
+                last[f[0]] = f
         for rel, f in last.items():
             if f[1] == "backup" and len(f) >= 5 and f[3].isdigit() and f[4].isdigit():
                 self.held[self.norm(f[2])] = (rel, int(f[3]), int(f[4]))
@@ -168,7 +175,8 @@ class Originals:
     def record(self, rel, where, path, size, mtime_ns=""):
         with self.lock:
             with self.path.open("a", encoding="utf-8") as f:
-                f.write("\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n")
+                f.write("\n" * self.unended + "\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n")
+            self.unended = False
             if where == "backup":
                 self.held[self.norm(path)] = (rel, size, mtime_ns)
                 self.kept.add(self.norm(path))
@@ -193,6 +201,24 @@ class Originals:
         """True when any record has named path as where an original was kept in the backup (by path alone: a later
         row, a size or a modification time that no longer match do not take it back). Such a file is never a source."""
         return self.norm(path) in self.kept
+
+    def named_real(self, real):
+        """True when a recorded path, junctions and links in its folder resolved, is the normalised real path real.
+        Only the records of that file name are resolved, each folder once."""
+        if not hasattr(self, "by_name"):
+            self.by_name, self.real_dirs = collections.defaultdict(list), {}
+            for k in self.kept:
+                self.by_name[os.path.basename(k)].append(os.path.dirname(k))
+        name = os.path.basename(real)
+        for d in self.by_name.get(name, ()):
+            if d not in self.real_dirs:
+                try:
+                    self.real_dirs[d] = os.path.realpath(d)
+                except (OSError, ValueError):
+                    self.real_dirs[d] = d
+            if self.norm(os.path.join(self.real_dirs[d], name)) == real:
+                return True
+        return False
 
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
@@ -1912,17 +1938,18 @@ def main():
                 finally:
                     os.close(fd)
 
-    originals = Originals(work)  # only read here; written when an original moves
+    try:
+        originals = Originals(work)  # only read here; written when an original moves
+    except OSError as e:  # it may name originals kept under root: going on without it could delete them (#44)
+        sys.exit(f"Cannot read {work / ORIGINALS} ({e}); nothing was changed. "
+                 "Close what holds it or fix its permissions, then run again.")
     if not report_only:  # a dry run must not touch the temp output of a run in progress
         for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run (a --try run's are its own)
             if TRIAL_DIR not in t.relative_to(root).parts[:-1]:
                 t.unlink(missing_ok=True)
         # files an interrupted run had set aside to check before deleting, and originals an archive conflict
         # left under another name: the record of where an original is follows it to its name
-        def restored(old, new, size, mtime_ns):
-            if originals.named(old):  # by path alone, as named(): the name it gets back is left out of the search (#44)
-                originals.kept.add(originals.norm(new))
-            originals.moved(old, "backup", new, size, mtime_ns)
+        restored = lambda old, new, size, mtime_ns: originals.moved(old, "backup", new, size, mtime_ns)
         restore_quarantined(root, restored, originals.holds)  # a backup folder under root is restored here (#43)
         restore_quarantined(backup, restored, originals.holds)
 
@@ -1931,13 +1958,37 @@ def main():
               and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]]
     # originals kept under root: in this run's backup folder, or where originals.tsv names one (an earlier run's
     # backup folder). Not sources, so --delete-original never converts and deletes one, and not duplicates (#44)
+    # Also by real path: a junction or link to the backup folder or to a recorded original is the same file, and a
+    # path that cannot be resolved is left out too (each folder resolved once)
     inside = root in backup.parents
-    kept_out = {p for p in videos if (inside and backup in p.parents) or originals.named(p)}
+    real_backup = os.path.join(Originals.norm(os.path.realpath(backup)), "")
+    real_root = os.path.join(Originals.norm(os.path.realpath(root)), "")
+    root_in_backup = real_root.startswith(real_backup)  # --backup-dir root or above it: what root holds is input
+    real_dirs = {}
+
+    def real(p):
+        try:
+            if p.is_symlink():
+                return Originals.norm(os.path.realpath(p))
+            if p.parent not in real_dirs:
+                real_dirs[p.parent] = os.path.realpath(p.parent)
+            return Originals.norm(os.path.join(real_dirs[p.parent], p.name))
+        except (OSError, ValueError):
+            return None
+
+    def kept(p):
+        if (inside and backup in p.parents) or originals.named(p):
+            return True
+        r = real(p)
+        return (r is None or (r.startswith(real_backup) and not (root_in_backup and r.startswith(real_root)))
+                or r in originals.kept or originals.named_real(r))
+    kept_out = {p for p in videos if kept(p)}
     if kept_out:
         videos = [p for p in videos if p not in kept_out]
-        say(f"  {len(kept_out)} video file{'s' if len(kept_out) != 1 else ''} left out as kept originals, "
-            + (f"in {backup} or " if inside else "") + f"where {work / ORIGINALS} names one: "
-            "not converted, not checked for duplicates")
+        shown = sorted(p.relative_to(root).as_posix() for p in kept_out)
+        say(f"  {len(kept_out)} video file{'s' if len(kept_out) != 1 else ''} left out as kept originals, in {backup} "
+            f"or where {work / ORIGINALS} names one: not converted, not checked for duplicates: "
+            + ", ".join(shown[:3]) + (", ..." if len(shown) > 3 else ""))
     files = [p for p in videos if p.stat().st_size > MIN_BYTES]
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
     # handled, and the output of a conversion it records as done (a small source makes a small output)

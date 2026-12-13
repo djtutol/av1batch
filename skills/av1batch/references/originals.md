@@ -8,7 +8,9 @@ Read this when the user asks where an original is, wants one back, or wants to u
 - The last row for a path is current.
 - Use it, not a guessed `_orig` or archive path, when telling the user where an original is or how to restore it.
 - An archive conflict leaves the original in the backup folder, and the record says `backup`.
-- A path any `backup` row names is left out of a folder run's input, as is this run's `--backup-dir` inside the root: such an original is not converted or deleted as a source or a duplicate, even when it sits inside the root (an earlier run's `--backup-dir <root>\BK`).
+- A path any `backup` row names is left out of a folder run's input (by path alone, also through a junction or link to it; for a set-aside name `<name>.av1arch-<token>`, `<name>` too), as is everything under this run's `--backup-dir`. Such an original is not converted or deleted as a source or a duplicate, even when it sits inside the root (an earlier run's `--backup-dir <root>\BK`). If `originals.tsv` exists but cannot be read, the run stops with exit code 1 before changing anything.
+- The record does not protect: an original in an earlier backup folder after the root was moved or renamed (the record holds old absolute paths), or when the row is cut short; an original archived to an `--archive-dir` inside the root (row `archive`). Before `--delete-original` or `--delete-dups`, have the user move such folders outside the root.
+- A new video at a path a record names is left out as well. To convert it, the user gives it a name or place no record names; do not suggest editing `originals.tsv`.
 - `source`: the source gave errors while read (or could not be checked for them), so under `--delete-original` the original was left at its own path. Nothing needs restoring; the output is beside it (`output=` in its `state.tsv` note). Do not give the restore steps for it.
 - Files converted before this record existed: read the log's `original:` and `archive:` lines.
 
