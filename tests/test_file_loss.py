@@ -1104,7 +1104,8 @@ class BackupUnderRoot(Tmp):
                     backup = long(base / "Videos" / "BK") if backup_long else base / "Videos" / "BK"
                     self.write(base / "Videos" / "a.mp4", SRC_BYTES)
                     self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
-                    self.assertEqual(self.ledger(root)["a.mp4"][2], str(backup / "a.mp4"))
+                    # the record names that file (Python 3.8's resolve() drops the \\?\ prefix, later ones keep it)
+                    self.assertTrue(os.path.samefile(self.ledger(root)["a.mp4"][2], base / "Videos" / "BK" / "a.mp4"))
                     code, out = self.convert(root, *(("--backup-dir", backup) if again else ()), flag)
                     self.assertEqual(code, None, out)
                     self.assertIn("1 video file left out as kept originals", out)
