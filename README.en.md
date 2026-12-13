@@ -154,6 +154,24 @@ At the end of a run, `Space this run` counts only this run's files and keeps thr
 
 Example: 10 GB shrinks to 4 GB. The video is 6 GB smaller, but with the original kept on the same drive the drive has 4 GB *less* free (`expected -4.00 GB`). Deleting the original gives `+6.00 GB`; a backup on another drive gives `+6.00 GB` on the folder's drive and `-10.00 GB` on the backup drive. `observed` also includes anything else written to that drive meanwhile. A drive that cannot be seen from here (an archive drive not mounted in WSL) is shown as `not available`, not guessed.
 
+## Exit codes and the last line
+
+A folder run ends with one line on this run's files (on screen and as the last line of `av1batch.log`):
+
+```
+Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
+```
+
+`, N not started` is added when `--limit`, `STOP` or low free space left files undone, and `(N failed in earlier runs, not retried: add --retry-failed)` when files that failed before were left out.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | ran to the end and no file failed in this run. Skipped files, files left by a stop and earlier failures that were not retried still give 0 |
+| 1 | could not start: no usable encoder, another run on the same folder, an `--archive-dir` problem and the like. `--check-encoder` gives 1 when no encoder works |
+| 2 | wrong options or arguments |
+| 3 | ran to the end, but at least one file failed in this run (`fail` in `state.tsv`). `--try` gives 3 when it could not convert the file |
+| 130 | interrupted with Ctrl+C |
+
 ## VR originals
 
 A file taken for VR keeps its original in `<root>_orig` even with `--delete-original`; add `--delete-vr-original` to delete those too. A file is VR by either rule:

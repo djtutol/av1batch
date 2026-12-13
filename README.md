@@ -64,7 +64,7 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
 4. [설치 확인](#설치-확인)
 5. [처음 사용하기](#처음-사용하기)
 6. [AI CLI에서 쓰기 (Claude Code / Codex CLI)](#ai-cli에서-쓰기-claude-code--codex-cli)
-7. [동작 상세](#동작-상세) · [공간 변화 읽기](#공간-변화-읽기)
+7. [동작 상세](#동작-상세) · [공간 변화 읽기](#공간-변화-읽기) · [종료 코드](#종료-코드와-마지막-줄)
 8. [옵션](#옵션)
 9. [실측 예](#실측-예-rtx-40-시리즈-gpu-cq-38)
 10. [문제 해결](#문제-해결)
@@ -509,6 +509,24 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 - 같은 폴더에 대한 실행은 하나만 허용합니다. 두 번째 실행은 바로 종료됩니다. `--dry-run` 과 `--find-dups` 는 예외로, 변환 중에도 실행할 수 있습니다.
 - 실행 중인지는 Linux/WSL/macOS 에서 `pgrep -af 'av1batch.py'`, Windows 에서 `Get-Process python` 으로 확인합니다.
   - 강제로 끝낼 때는 PID 로 종료하세요. `pkill -f` 는 그 명령을 실행한 셸까지 매칭할 수 있습니다.
+
+### 종료 코드와 마지막 줄
+
+폴더 변환은 끝에 이번 실행의 결과를 한 줄로 남깁니다(화면과 `av1batch.log` 의 마지막 줄).
+
+```
+Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
+```
+
+`--limit`·`STOP`·여유 공간 부족으로 멈춰 남은 파일이 있으면 `, N not started` 가, 이전 실행에서 실패해 이번에 다시 시도하지 않은 파일이 있으면 `(N failed in earlier runs, not retried: add --retry-failed)` 가 붙습니다.
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 끝까지 실행했고 이번 실행에서 실패한 파일이 없음. 건너뛴 파일, 멈춰서 남은 파일, 다시 시도하지 않은 이전 실패가 있어도 0 |
+| 1 | 시작하지 못함: 쓸 수 있는 인코더 없음, 같은 폴더의 다른 실행, `--archive-dir` 조건 등. `--check-encoder` 는 쓸 수 있는 인코더가 없을 때 1 |
+| 2 | 옵션이나 인자가 잘못됨 |
+| 3 | 끝까지 실행했지만 이번 실행에서 실패한 파일(`state.tsv` 의 `fail`)이 하나 이상 있음. `--try` 는 그 파일을 변환하지 못했을 때 3 |
+| 130 | Ctrl+C 로 중단 |
 
 ## 옵션
 

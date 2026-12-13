@@ -42,13 +42,17 @@ class Tmp(unittest.TestCase):
         return path
 
     def run_main(self, *argv, ffmpeg=fake_ffmpeg):
+        """Run main() as the command line would; returns its exit code (None when main() returns)."""
         with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]), \
                 mock.patch.object(av1batch.subprocess, "run", fake_run), \
                 mock.patch.object(av1batch, "probe", fake_probe), \
                 mock.patch.object(av1batch, "run_ffmpeg", ffmpeg), \
                 mock.patch.object(av1batch, "extract_covers", lambda *a: []), \
                 mock.patch.object(av1batch, "decode_errors", lambda *a: None):
-            av1batch.main()
+            try:
+                av1batch.main()
+            except SystemExit as e:
+                return e.code
 
 
 def junction(link, target):
@@ -91,7 +95,7 @@ class BackupCollision(Tmp):
         self.backup = self.tmp / "Videos_orig" / "sample.mp4"
 
     def convert(self, *extra, ffmpeg=fake_ffmpeg):
-        self.run_main(self.root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=ffmpeg)
+        return self.run_main(self.root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=ffmpeg)
 
     def test_normal_backup_keeps_original_bytes(self):
         self.convert()
@@ -104,7 +108,7 @@ class BackupCollision(Tmp):
 
     def test_existing_backup_is_not_overwritten(self):
         self.write(self.backup, OLD_BACKUP)
-        self.convert()
+        self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
         self.assertEqual(self.backup.read_bytes(), OLD_BACKUP)
         self.assertEqual(self.src.read_bytes(), SRC_BYTES)
         self.assertFalse((self.root / "sample.mkv").exists())
@@ -118,7 +122,7 @@ class BackupCollision(Tmp):
         def ffmpeg_then_backup(cmd, logfile):  # passes the early check, collides at the move
             self.write(self.backup, OLD_BACKUP)
             return fake_ffmpeg(cmd, logfile)
-        self.convert(ffmpeg=ffmpeg_then_backup)
+        self.assertEqual(self.convert(ffmpeg=ffmpeg_then_backup), av1batch.FAILED_EXIT)
         self.assertEqual(self.backup.read_bytes(), OLD_BACKUP)
         self.assertEqual(self.src.read_bytes(), SRC_BYTES)
         self.assertFalse((self.root / "sample.mkv").exists())
@@ -137,7 +141,7 @@ class BackupCollision(Tmp):
                 return False
             return real(path)
         with mock.patch.object(av1batch.os.path, "lexists", free_then_taken):
-            self.convert()
+            self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
         self.assertEqual(self.backup.read_bytes(), OLD_BACKUP)
         self.assertEqual(self.src.read_bytes(), SRC_BYTES)
         self.assertFalse((self.root / "sample.mkv").exists())
@@ -146,7 +150,7 @@ class BackupCollision(Tmp):
 
         # the user moves the old backup aside; the retry converts and backs up
         self.backup.rename(self.backup.with_name("sample.old.mp4"))
-        self.convert("--retry-failed")
+        self.assertIsNone(self.convert("--retry-failed"))
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
         self.assertEqual(self.backup.with_name("sample.old.mp4").read_bytes(), OLD_BACKUP)
         self.assertTrue((self.root / "sample.mkv").is_file())
@@ -166,7 +170,7 @@ class BackupCollision(Tmp):
         # its place, the run carries on, and --retry-failed converts it
         mtime = self.src.stat().st_mtime
         with self.refuse_output_rename():
-            self.convert()
+            self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
         self.assertEqual(self.src.read_bytes(), SRC_BYTES)
         self.assertAlmostEqual(self.src.stat().st_mtime, mtime, delta=2)
         self.assertFalse(self.backup.exists())
@@ -176,7 +180,7 @@ class BackupCollision(Tmp):
         self.assertEqual(row[:2], ["sample.mp4", "fail"])
         self.assertIn("output rename failed", row[-1])
 
-        self.convert("--retry-failed")
+        self.assertIsNone(self.convert("--retry-failed"))
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
         self.assertTrue((self.root / "sample.mkv").is_file())
         self.assertEqual(state_rows(self.root)[-1][:2], ["sample.mp4", "done"])
@@ -190,7 +194,7 @@ class BackupCollision(Tmp):
                 raise PermissionError(13, "folder locked")
             return real(src, dst)
         with self.refuse_output_rename(), mock.patch.object(av1batch, "move_to_backup", no_restore):
-            self.convert()
+            self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
         self.assertEqual(list(self.root.glob("*" + av1batch.TMP_SUFFIX)), [])
         row = state_rows(self.root)[-1]
@@ -349,10 +353,9 @@ class ArchiveIsBackup(Tmp):
         root.mkdir()  # empty: nothing to convert, as in the report
         with mock.patch.object(av1batch.shutil, "which", return_value="powershell.exe"), \
                 mock.patch.object(av1batch, "archive_backups", side_effect=AssertionError("archive step ran")):
-            with self.assertRaises(SystemExit) as cm:
-                self.run_main(root, "--encoder", "svt", "--backup-dir", self.backup,
-                              "--archive-dir", av1batch.win_path(self.backup) + "\\")
-        self.assertIn("backup folder", str(cm.exception.code))
+            code = self.run_main(root, "--encoder", "svt", "--backup-dir", self.backup,
+                                 "--archive-dir", av1batch.win_path(self.backup) + "\\")
+        self.assertIn("backup folder", str(code))
         self.assertEqual(self.kept.read_bytes(), SRC_BYTES)
 
     @unittest.skipUnless(shutil.which("powershell.exe"), "needs Windows PowerShell")

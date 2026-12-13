@@ -76,7 +76,7 @@ Only one real run per root is allowed. A second one exits with "Another av1batch
 
 ## Report back
 
-Report back in the user's language. Give the outcome first: files converted, failures and why. Then space, keeping these apart, from the run's `Space this run` block in the log:
+Report back in the user's language. Give the outcome first: files converted, failures and why. A folder run's last line is `Result: N converted, M skipped, K failed; exit code C` (with `, N not started` after a stop, and a count of earlier failures not retried). Exit codes: 0 no file failed in this run; 3 at least one file failed (read its `FAIL` line; `--try` gives 3 when the file could not be converted); 1 the run could not start (no encoder, another run on the root); 2 wrong arguments; 130 interrupted. Then space, keeping these apart, from the run's `Space this run` block in the log:
 - video size reduction (`video size:`, from file sizes);
 - where the originals are (`originals:` deleted, kept in the backup folder, or moved to the archive);
 - each drive's free-space change: `expected` is computed from file sizes, `observed` is measured and includes any other writes; say "not available" where the log does, and do not add numbers from earlier runs.

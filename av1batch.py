@@ -29,6 +29,9 @@ HDR_TAGS = {"smpte2084", "arib-std-b67", "bt2020"}
 # ffmpeg and ffprobe write UTF-8 (JSON, file names in messages) whatever the console code page, e.g. CP949
 TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe"}
+# exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
+# 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; 130 interrupted (Ctrl+C)
+FAILED_EXIT = 3
 
 
 def probe(path):
@@ -699,7 +702,7 @@ def trial(args, src, out_dir, dry=False):
     vs = main_video(info) if info else None
     if not vs:
         say("    FAIL: cannot read a video stream (not a video, or ffprobe cannot open it)")
-        return 1
+        return FAILED_EXIT
     if vs.get("codec_name") == "av1":
         say("    already AV1: nothing to convert")
         return 0
@@ -730,7 +733,7 @@ def trial(args, src, out_dir, dry=False):
         tmp.unlink(missing_ok=True)
         final.unlink(missing_ok=True)
         say(f"    FAIL: {problem}. The original was not touched.")
-        return 1
+        return FAILED_EXIT
     os.replace(tmp, final)  # over the empty file reserved for it above
     size, out_size = src.stat().st_size, final.stat().st_size
     say(f"    output:   {final}")
@@ -1421,10 +1424,12 @@ def main():
         files = [p for p in files if p not in gone]
 
     todo = []
+    earlier_fail = 0  # left out below; counted in the result line, not in the exit code
     for p in files:
         rel = p.relative_to(root).as_posix()
         s = state.get(rel)
         if s in FINAL_STATES or (s == "fail" and not args.retry_failed):
+            earlier_fail += s == "fail"
             continue
         todo.append(p)
     todo = vr_groups_first(todo, root, state)
@@ -1492,6 +1497,12 @@ def main():
         if left[k] == 0 and len(dirs) > 1:
             collect_group(root, k, dirs, state, state_path)
 
+    counts = collections.Counter()  # this run's files: done, skip, fail
+
+    def outcome(rel, status, *a):
+        append_state(state_path, rel, status, *a)
+        counts["done" if status == "done" else "fail" if status == "fail" else "skip"] += 1
+
     converted = 0
     prev = None
     for i, src in enumerate(todo, 1):
@@ -1512,19 +1523,20 @@ def main():
         vs = main_video(info) if info else None
         if not vs:
             say("    skip: cannot read video stream")
-            append_state(state_path, rel, "skip_noprobe", size)
+            outcome(rel, "skip_noprobe", size)
             continue
         if vs.get("codec_name") == "av1":
             say("    skip: already AV1")
-            append_state(state_path, rel, "skip_av1", size)
+            outcome(rel, "skip_av1", size)
             continue
         if vs.get("codec_name") in skip_codecs:
             say(f"    skip: codec {vs.get('codec_name')} excluded by --skip-codec")
+            counts["skip"] += 1
             continue
         final = src.with_suffix(".mkv")
         if final != src and final.exists():
             say(f"    skip: {final.name} already exists")
-            append_state(state_path, rel, "skip_conflict", size)
+            outcome(rel, "skip_conflict", size)
             continue
         vr = is_vr(rel, vs)
         delete = args.delete_original and (args.delete_vr_original or not vr)
@@ -1533,7 +1545,7 @@ def main():
                                        if args.delete_original and not delete else ""))
         if not delete and os.path.lexists(backup / rel):  # checked again at the move; this saves the encode
             say(f"    skip: {BACKUP_TAKEN} ({backup / rel}); move or rename it, then re-run with --retry-failed")
-            append_state(state_path, rel, "fail", size, 0, 0, BACKUP_TAKEN)
+            outcome(rel, "fail", size, 0, 0, BACKUP_TAKEN)
             continue
         free = shutil.disk_usage(src.parent).free
         if free - size < args.min_free_gb * 1e9:
@@ -1546,7 +1558,7 @@ def main():
             est = estimate_ratio(args, src, info, vs, duration(info, vs))
             if est is not None and est > args.max_ratio + 0.05:
                 say(f"    keep original: sample estimate {est:.0%} of original")
-                append_state(state_path, rel, "skip_ratio", size, 0, 0, f"estimate {est:.3f}")
+                outcome(rel, "skip_ratio", size, 0, 0, f"estimate {est:.3f}")
                 continue
             if est is not None:
                 say(f"    sample estimate {est:.0%}")
@@ -1580,7 +1592,7 @@ def main():
         if rc != 0 or not tmp.exists():
             tmp.unlink(missing_ok=True)
             say(f"    FAIL (ffmpeg rc={rc}), see {log}")
-            append_state(state_path, rel, "fail", size, 0, secs, f"rc={rc} {tail(log)}")
+            outcome(rel, "fail", size, 0, secs, f"rc={rc} {tail(log)}")
             continue
 
         out_size = tmp.stat().st_size
@@ -1589,14 +1601,14 @@ def main():
         if problem:
             tmp.unlink(missing_ok=True)
             say(f"    FAIL verify: {problem}")
-            append_state(state_path, rel, "fail", size, out_size, secs, problem)
+            outcome(rel, "fail", size, out_size, secs, problem)
             continue
 
         ratio = out_size / size
         if ratio > args.max_ratio:
             tmp.unlink(missing_ok=True)
             say(f"    keep original: output would be {ratio:.0%} of original")
-            append_state(state_path, rel, "skip_ratio", size, out_size, secs)
+            outcome(rel, "skip_ratio", size, out_size, secs)
             continue
 
         st = src.stat()
@@ -1624,7 +1636,7 @@ def main():
                 originals.lock.release()
                 tmp.unlink(missing_ok=True)
                 say(f"    FAIL: {why} ({backup / rel}); original left in place")
-                append_state(state_path, rel, "fail", size, out_size, secs, why)
+                outcome(rel, "fail", size, out_size, secs, why)
                 continue
             try:
                 tmp.rename(final)
@@ -1640,10 +1652,10 @@ def main():
                 why = f"output rename failed: {e}"
                 if restored:
                     say(f"    FAIL: {why}; original moved back to {src}")
-                    append_state(state_path, rel, "fail", size, out_size, secs, why)
+                    outcome(rel, "fail", size, out_size, secs, why)
                 else:
                     say(f"    FAIL: {why}; original kept at {backup / rel}, move it back by hand")
-                    append_state(state_path, rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
+                    outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
                 continue
         say(f"    output: {final}")
         say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
@@ -1663,7 +1675,7 @@ def main():
         # video size only: a kept original still takes its space (see the space report at the end)
         say(f"    done: {size / 1e9:.2f} -> {out_size / 1e9:.2f} GB ({ratio:.0%}), "
               f"{secs / 60:.1f} min ({speed:.2f}x realtime), video size -{(space.src - space.out) / 1e9:.1f} GB so far")
-        append_state(state_path, rel, "done", size, out_size, secs, f"out_md5={out_hash}")
+        outcome(rel, "done", size, out_size, secs, f"out_md5={out_hash}")
 
     if prev is not None:
         settle(prev)
@@ -1675,6 +1687,14 @@ def main():
         say(line)
     say(f"Finished. Video size -{(space.src - space.out) / 1e9:.1f} GB this run (not the same as free space: "
         f"see above). State: {state_path}")
+    code = FAILED_EXIT if counts["fail"] else 0
+    left = len(todo) - sum(counts.values())
+    say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
+        + (f", {left} not started" if left else "")
+        + (f" ({earlier_fail} failed in earlier runs, not retried: add --retry-failed)" if earlier_fail else "")
+        + f"; exit code {code}" + (" (see the FAIL lines above)" if code else ""))
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":
