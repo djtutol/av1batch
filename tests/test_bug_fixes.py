@@ -471,7 +471,8 @@ SOUND_LOG = ("Svt[info]: -------------------------------------------\n"
 
 def write_log(cmd, logfile, text):
     """The log as run_ffmpeg writes it: the command line, an empty line, then what ffmpeg wrote."""
-    Path(logfile).write_text(" ".join(map(str, cmd)) + "\n\n" + text, encoding="utf-8", newline="")
+    with open(logfile, "w", encoding="utf-8", newline="") as f:  # Path.write_text has no newline before 3.10
+        f.write(" ".join(map(str, cmd)) + "\n\n" + text)
 
 
 class NvencRefuses:
