@@ -132,6 +132,55 @@ class Interrupt(Run):
         self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
         self.assertEqual(src.read_bytes(), SRC_BYTES)
 
+    def try_interrupted(self, src, covers):
+        try:
+            return self.main("--try", src, covers=covers)
+        except KeyboardInterrupt:  # (unittest would stop every test here)
+            self.fail("--try let Ctrl+C in the cover extraction through")
+
+    def test_try_interrupted_in_the_cover_extraction_leaves_no_file(self):
+        """#21: Ctrl+C while --try extracted a cover left the reserved output and temp output, both empty (and the
+        empty log), and a re-run wrote '<name>.av1 (2).mkv'."""
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        out_dir = self.root / av1batch.TRIAL_DIR
+        folders = []
+
+        def covers(src, info, work):
+            folders.append(work)
+            return interrupted_covers(src, info, work)
+        self.assertEqual(self.try_interrupted(src, covers), 130)
+        self.assertEqual(list(out_dir.iterdir()), [])
+        self.assertFalse(folders[0].exists())  # the cover begun went with its temp folder
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertEqual(self.main("--try", src), 0)  # the re-run gets the first name
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["clip.av1.mkv", "clip.av1.mkv.log"])
+
+    def test_try_interrupted_in_the_cover_extraction_leaves_files_of_those_names_alone(self):
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        out_dir = self.root / av1batch.TRIAL_DIR
+        names = ("clip.av1.mkv", "clip.av1.av1tmp.mkv", "clip.av1.mkv.log")  # the user's files, not this run's
+        for name in names:
+            self.write(out_dir / name, name.encode())
+        self.assertEqual(self.try_interrupted(src, interrupted_covers), 130)
+        self.assertEqual({p.name: p.read_bytes() for p in out_dir.iterdir()}, {n: n.encode() for n in names})
+
+    def test_folder_run_interrupted_in_the_cover_extraction_leaves_no_output(self):
+        """#21, the same moment in a folder run: no output name is reserved there and the temp output is not begun,
+        so the original stays alone in its folder (Ctrl+C ends the run as at the probe or the sample estimate)."""
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        with self.assertRaises(KeyboardInterrupt):
+            self.main(self.root, *CONV, covers=interrupted_covers)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".av1batch", "clip.mp4"])
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertIsNone(self.main(self.root, *CONV))  # a re-run converts it
+        self.assertTrue((self.root / "clip.mkv").is_file())
+
+
+def interrupted_covers(src, info, work):
+    """A stand-in extract_covers that has begun writing a cover, then gets Ctrl+C."""
+    (work / "cover0.jpg").write_bytes(b"partial")
+    raise KeyboardInterrupt
+
 
 def hold(lock):
     """Take a run's lock on this open lock file, as a run in progress holds it."""
@@ -146,7 +195,8 @@ def hold(lock):
 class FakeChild:
     """subprocess.Popen stand-in for the background run: keeps the command and runs nothing. polls gives what each
     poll() returns (the last one repeats; None: still running); at poll number ready_at it creates the ready file
-    that a real run creates once it holds the root's lock."""
+    that a real run creates once it holds the root's lock. Its output lines get the token's tag, as a real run's do
+    (#22); output may also be a function of the token that gives the bytes as they are."""
 
     def __init__(self, polls=(None,), output=b"", ready_at=None, ready_pid=5555):
         self.polls, self.output, self.ready_at, self.ready_pid, self.calls, self.n = list(polls), output, ready_at, \
@@ -154,12 +204,14 @@ class FakeChild:
 
     def __call__(self, cmd, **kw):
         self.calls.append((cmd, kw))
+        token = kw["env"][av1batch.DETACHED_ENV]  # the run builds its ready file from the token, in its root
+        output = self.output(token) if callable(self.output) else \
+            b"".join(f"[{token}] ".encode() + line for line in self.output.splitlines(keepends=True))
         out = kw.get("stdout")
         if isinstance(out, int):
-            os.write(out, self.output)
+            os.write(out, output)
         elif out not in (None, subprocess.DEVNULL):
-            out.write(self.output)
-        token = kw["env"][av1batch.DETACHED_ENV]  # the run builds its ready file from the token, in its root
+            out.write(output)
         self.pid, self.ready = 4321, av1batch.ready_path(Path(cmd[2]).resolve() / ".av1batch", token)
         return self
 
@@ -241,6 +293,36 @@ class Detach(Run):
         self.assertEqual(code, 1)
         self.assertIn("No usable AV1 encoder", self.out)
         self.assertNotIn("Another av1batch run", self.out)
+
+    def test_lines_of_another_run_after_this_header_are_not_shown(self):
+        """#22: a second run on the root appended its header and lines (its PID, its Result line with exit code 0)
+        between this run's header and this run's own failure, and the failure screen showed them as this run's."""
+        def overlapping(token):
+            other = "ba9876543210"
+            return (f"\n=== 2026-12-13 10:00:00 --detach {other}: python av1batch.py x --encoder svt --detach\n"
+                    f"[{other}] === run start (pid 7777): x --encoder svt --detach\n"
+                    f"[{other}]     \r    frame=   12 fps=3"  # its progress line, cut by this run's line
+                    f"[{token}] Cannot run ffmpeg. Fix: install it.\n"
+                    f"[{other}] Result: 0 converted, 0 skipped, 0 failed; exit code 0\n").encode()
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([1], overlapping))
+        self.assertEqual(code, 1)
+        shown = self.out.split("Its output")[1]
+        self.assertIn("    Cannot run ffmpeg. Fix: install it.\n", shown)
+        for other in ("7777", "Result:", "exit code 0", "frame="):
+            self.assertNotIn(other, shown)
+        text = (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8")  # both runs' lines stay
+        self.assertIn("Cannot run ffmpeg", text)
+        self.assertIn("Result: 0 converted, 0 skipped, 0 failed; exit code 0", text)
+
+    def test_background_run_tags_its_own_lines(self):
+        token = "0123456789ab"
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
+            self.assertIsNone(self.main(self.root, *CONV, "--detach"))
+        lines = self.out.splitlines()
+        self.assertTrue(lines)
+        self.assertEqual([l for l in lines if not l.startswith(f"[{token}] ")], [])
+        self.assertIn(f"=== run start (pid {os.getpid()})", self.log())  # the log is as before, untagged
+        self.assertNotIn(f"[{token}]", self.log())
 
     def test_no_confirmation_within_the_limit_is_not_success(self):
         code, _ = self.detach(self.root, "--detach", child=FakeChild([None]), start_secs=0)
@@ -356,6 +438,38 @@ class Detach(Run):
         self.assertNotIn("Started", r.stdout)
         self.assertIn("Another av1batch run is already working", r.stdout)
 
+    def test_real_failure_screen_leaves_out_another_runs_lines(self):
+        """#22, the review's reproduction with a real background run: it is slowed after its header is written (a
+        sitecustomize that sleeps only in it) and finds no ffmpeg; meanwhile another run on the root appends its
+        header, its PID and its Result line to run.out. The failure screen shows only this run's lines."""
+        site = self.tmp / "slow start"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            f"import os, time\nif os.environ.get({av1batch.DETACHED_ENV!r}):\n    time.sleep(4)\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in (av1batch.DETACHED_ENV, "AV1BATCH_FFDIR")}
+        system = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")] if os.name == "nt" else []
+        env.update(PYTHONPATH=str(site), AV1BATCH_FFDIR=str(self.tmp / "no ffmpeg here"),
+                   PATH=os.pathsep.join([os.path.dirname(sys.executable), *system]))  # no ffmpeg on it either
+        out = self.root / ".av1batch" / "run.out"
+        p = subprocess.Popen([sys.executable, str(SCRIPTS / "av1batch.py"), str(self.root), "--detach"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        deadline = time.monotonic() + 60
+        while not (out.exists() and "--detach " in out.read_text(encoding="utf-8")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        fd = av1batch.append_fd(out)  # the other run, after this run's header
+        os.write(fd, b"\n=== 2026-12-13 10:00:00 --detach ba9876543210: python av1batch.py x --encoder svt --detach\n"
+                     b"[ba9876543210] Started in the background: PID 7777.\n"
+                     b"[ba9876543210] Result: 0 converted, 0 skipped, 0 failed; exit code 0\n")
+        os.close(fd)
+        shown = p.communicate(timeout=120)[0].decode("utf-8", errors="replace")
+        self.assertEqual(p.returncode, 1, shown)
+        self.assertIn("Cannot run", shown)
+        for other in ("7777", "Result:", "exit code 0"):
+            self.assertNotIn(other, shown)
+        text = out.read_text(encoding="utf-8")  # both runs' lines stay
+        self.assertIn("Cannot run", text)
+        self.assertIn("Result: 0 converted, 0 skipped, 0 failed; exit code 0", text)
+
     @unittest.skipUnless(FFMPEG, "needs ffmpeg (PATH or AV1BATCH_FFDIR)")
     def test_real_background_run_gets_the_folder_with_spaces(self):
         """The script started as a user would, in a folder with spaces: the background run gets that folder."""
@@ -388,6 +502,56 @@ class Detach(Run):
         self.assertIn("0 files to process", text)
         self.assertIn("exit code 0", text)
         self.assertNotIn("unrecognized arguments", (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8"))
+
+
+class DupReportDuringRun(Run):
+    """#29: a search for duplicates while a run that deleted copies was going on wrote over that run's report. The
+    deleted copies stay recorded in state.tsv and av1batch.log, which are only appended to; and a search does not
+    write over a report that lists deleted copies while another run holds the root."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.root / "a.mkv", SRC_BYTES)
+        self.write(self.root / "sub" / "b.mkv", SRC_BYTES)  # the same bytes, deeper: the copy deleted
+        self.report = self.root / ".av1batch" / "duplicates.tsv"
+
+    def delete_dups(self):
+        # h264 left as it is: the run only deletes the copy (stub ffprobe says h264)
+        self.assertIsNone(self.main(self.root, *CONV, "--delete-dups", "--skip-codec", "h264"))
+        report = self.report.read_text(encoding="utf-8")
+        self.assertIn("\ta.mkv\tsub/b.mkv\tdeleted\n", report)
+        return report
+
+    def hold_root(self):
+        lock = open(av1batch.lock_path(self.root.resolve()), "w")  # the run still going on this root
+        self.addCleanup(lock.close)
+        hold(lock)
+
+    def test_search_during_the_run_leaves_its_report(self):
+        report = self.delete_dups()
+        self.hold_root()
+        for extra in (("--find-dups",), ("--dry-run", "--delete-dups")):
+            with self.subTest(extra=extra):
+                code = self.main(self.root, *extra)
+                self.assertIn("lists deleted duplicate copies (--delete-dups): it is not written over", str(code))
+                self.assertEqual(self.report.read_text(encoding="utf-8"), report)
+
+    def test_deleted_copies_stay_recorded_when_the_report_is_rewritten(self):
+        self.delete_dups()
+        self.assertIsNone(self.main(self.root, "--find-dups"))  # no run going on: the report is written anew
+        self.assertNotIn("deleted", self.report.read_text(encoding="utf-8"))
+        self.assertEqual([(r[0], r[1], r[6]) for r in state_rows(self.root)],
+                         [("sub/b.mkv", "dup_deleted", "same as a.mkv")])
+        self.assertIn("dup: deleted sub/b.mkv (same as a.mkv)", self.log())
+        # the search let go of the lock it tested: a run starts as before
+        self.assertIsNone(self.main(self.root, *CONV, "--skip-codec", "h264"))
+
+    def test_search_during_a_run_without_deleted_copies_goes_on(self):
+        self.assertIsNone(self.main(self.root, "--find-dups"))
+        self.hold_root()
+        self.report.write_text("# old\tkind\n", encoding="utf-8")
+        self.assertIsNone(self.main(self.root, "--find-dups"))  # provisional, as before; nothing deleted to lose
+        self.assertIn("\ta.mkv\tsub/b.mkv\tkept (report only)\n", self.report.read_text(encoding="utf-8"))
 
 
 class VrName(Run):

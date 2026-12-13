@@ -5,7 +5,7 @@ for Claude Code and Codex CLI.
 ffmpeg/ffprobe are replaced by stubs; nothing is installed and no client configuration is touched.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
+import base64, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -274,9 +274,76 @@ class SetupWindows(Tmp):
         return r.returncode, r.stdout
 
     def printed_paths(self, out):
-        """The quoted file paths in the commands the check printed (install, then encoder check)."""
-        return [Path(p) for p in re.findall(r'-File "([^"]+)" -Install| "([^"]+)" --check-encoder', out)
+        """The quoted file paths in the PowerShell commands the check printed (install, then encoder check)."""
+        return [Path(p.replace("''", "'")) for p in re.findall(r"-File '((?:[^']|'')+)' -Install"
+                                                               r"| '((?:[^']|'')+)' --check-encoder", out)
                 for p in p if p]
+
+    def run_setup_utf8(self, script):
+        """run_setup, with the output in UTF-8 whatever the console code page, so a path in any language comes back
+        as printed. The script path goes in through -EncodedCommand: no shell quoting on the way."""
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("PATH", "AV1BATCH_FFDIR")}
+        system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        env.update(PATH=f"{self.bin};{system}", AV1BATCH_WINGET=str(self.winget))
+        literal = "'" + str(script).replace("'", "''").replace("\u2019", "\u2019\u2019") + "'"
+        command = f"[Console]::OutputEncoding = [Text.Encoding]::UTF8; & {literal}; exit $LASTEXITCODE"
+        r = subprocess.run([shutil.which("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-EncodedCommand", base64.b64encode(command.encode("utf-16-le")).decode()],
+                           env=env, capture_output=True, timeout=120)
+        return r.returncode, r.stdout.decode("utf-8", errors="replace")
+
+    def pasted_into_powershell(self, line):
+        """The file path that the command line printed for PowerShell gives the program it starts, pasted as it is
+        into PowerShell: functions stand in for powershell and python and write down the path they get."""
+        got = self.tmp / "pasted.txt"
+        got.unlink(missing_ok=True)
+        command = ("function Save-Arg($a) { [IO.File]::WriteAllText($env:AV1_PASTED, [string]$a) }\n"
+                   "function powershell { Save-Arg $args[[array]::IndexOf($args, '-File') + 1] }\n"
+                   "function python { Save-Arg $args[0] }\n" + line + "\n")
+        subprocess.run([shutil.which("powershell.exe"), "-NoProfile", "-EncodedCommand",
+                        base64.b64encode(command.encode("utf-16-le")).decode()],
+                       env=dict(os.environ, AV1_PASTED=str(got)), capture_output=True, timeout=120)
+        return got.read_text(encoding="utf-8-sig") if got.exists() else None
+
+    def pasted_into_cmd(self, line):
+        """The same for the line printed for cmd.exe, run by cmd.exe with stand-in powershell.cmd and python.cmd."""
+        stand_ins, got = self.tmp / "cmd stand-ins", self.tmp / "pasted-cmd.txt"
+        stand_ins.mkdir(exist_ok=True)
+        got.unlink(missing_ok=True)
+        (stand_ins / "powershell.cmd").write_text('@>"%AV1_PASTED%" echo(%~4\r\n', encoding="ascii")
+        (stand_ins / "python.cmd").write_text('@>"%AV1_PASTED%" echo(%~1\r\n', encoding="ascii")
+        system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        env = dict(os.environ, AV1_PASTED=str(got), PATH=f"{stand_ins};{system}")
+        subprocess.run(f'cmd /d /s /c "{line}"', env=env, capture_output=True, timeout=120)
+        return got.read_text(encoding="mbcs").strip() if got.exists() else None
+
+    def test_printed_commands_work_pasted_into_powershell(self):
+        """#25: in double quotes, PowerShell took $Av1AuditVar in a path for a variable and a backtick for an escape,
+        so the printed commands named another file. In single quotes they name the file, and a path with spaces,
+        Korean or quotes (straight or curly) keeps working; the cmd.exe line keeps the double quotes."""
+        for name in ("dollar$Av1AuditVar xyz", "tick`q sample", "quote's and it\u2019s \ud55c\uae00 \ud3f4\ub354"):
+            with self.subTest(name=name):
+                copy = self.tmp / name / "av1batch"
+                shutil.copytree(REPO / "skills" / "av1batch", copy, ignore=shutil.ignore_patterns("__pycache__"))
+                script = copy / "scripts" / "setup-windows.ps1"
+                for f in self.bin.iterdir():
+                    f.unlink()
+                code, out = self.run_setup_utf8(script)  # missing tools: the install command
+                self.assertEqual(code, 1, out)
+                ps = out.split("run:  ", 1)[1].splitlines()[0]
+                self.assertEqual(self.pasted_into_powershell(ps), str(script), out)
+                cmd = re.search(r"\(in cmd\.exe: (powershell .*-Install)\)", out).group(1)
+                self.tool("python", "3.12")
+                self.tool("ffmpeg", " V....D libsvtav1  SVT-AV1")
+                self.tool("ffprobe", "ffprobe version 7")
+                code, out = self.run_setup_utf8(script)  # all there: the encoder check
+                self.assertEqual(code, 0, out)
+                ps2 = out.split("Next: ", 1)[1].splitlines()[0]
+                self.assertEqual(self.pasted_into_powershell(ps2), str(script.parent / "av1batch.py"), out)
+                cmd2 = re.search(r"\(in cmd\.exe: (python .*--check-encoder)\)", out).group(1)
+                if name.isascii():  # (cmd.exe's echo writes the console code page: Korean is not kept)
+                    self.assertEqual(self.pasted_into_cmd(cmd), str(script), out)
+                    self.assertEqual(self.pasted_into_cmd(cmd2), str(script.parent / "av1batch.py"), out)
 
     def test_printed_commands_name_files_that_exist(self):
         """#11 review finding 1: the commands the check prints name both files by full path, from the repository

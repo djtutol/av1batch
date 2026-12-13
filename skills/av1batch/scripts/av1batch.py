@@ -826,9 +826,15 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
         say(f"    would write: {trial_reserve(out_dir, src, create=False)[0]}")
         return 0
     out_dir.mkdir(parents=True, exist_ok=True)
-    final, tmp, log = trial_reserve(out_dir, src)
     with tempfile.TemporaryDirectory(prefix="av1batch-covers-") as covers_dir:
-        covers = extract_covers(src, info, Path(covers_dir))
+        # before the output names are reserved: Ctrl+C here leaves none of them behind, and a re-run gets the
+        # first name (#21). The covers go with this temp folder
+        try:
+            covers = extract_covers(src, info, Path(covers_dir))
+        except KeyboardInterrupt:
+            say("\nInterrupted. No output was written; the original was not touched.")
+            return 130
+        final, tmp, log = trial_reserve(out_dir, src)
         t0 = time.time()
         try:
             rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
@@ -1457,6 +1463,33 @@ def lock_path(root):
     return os.path.join(tempfile.gettempdir(), f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock")
 
 
+def deleted_dups_in_use(root, work):
+    """True when <work>/duplicates.tsv lists copies deleted (result 'deleted', a --delete-dups report) and another
+    run holds the root's lock: a --find-dups now would write over that report while the run goes on (#29). The lock
+    is taken and let go at once to test it (a run starting in that instant would find it taken), and only when the
+    report lists a deleted copy."""
+    try:
+        rows = (work / "duplicates.tsv").read_text(encoding="utf-8").splitlines()[1:]
+    except OSError:
+        return False
+    if not any(r.split("\t")[-1] == "deleted" for r in rows):
+        return False
+    with open(lock_path(root), "a") as lock:  # "a": the run's lock file is never emptied or written
+        lock.seek(0)  # the byte a run locks (msvcrt locks from the current position)
+        try:
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return True
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        else:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    return False
+
+
 def append_fd(path):
     """A file descriptor that only appends to path, also when several processes write to it at once (two runs
     started with --detach on one root). On Windows the handle has append access only: a handle a child inherits
@@ -1553,8 +1586,11 @@ def detach(root):
             f"before starting it again, and end PID {p.pid} if it does not get going.")
         return 1
     say(f"The background run ended before it started converting, exit code {rc}. Its output ({out_path}):")
-    for line in detach_output(out_path, header)[-15:]:
+    lines = detach_output(out_path, header, token)
+    for line in lines[-15:]:
         say("    " + line)
+    if not lines:
+        say("    (no line of this run found in it; read the file itself)")
     return rc
 
 
@@ -1572,13 +1608,48 @@ def read_ready(ready):
     return int(text) if re.fullmatch(r"\d+\n", text) else None
 
 
-def detach_output(out_path, header):
-    """The lines run.out holds after this --detach's header (found by its token, never an earlier run's), without
-    ffmpeg progress lines: a run already going on this root appends to the same file."""
-    text = out_path.read_bytes().decode("utf-8", errors="replace").replace("\r", "\n")
-    at = text.rfind(header)
-    lines = text[at:].splitlines()[1:] if at >= 0 else []
-    return [l for l in lines if l.strip() and not l.strip().startswith("frame=")]
+def detach_output(out_path, header, token):
+    """The lines this --detach's run wrote to run.out after its header (found by its token, never an earlier run's),
+    without ffmpeg progress lines. Other runs on this root append to the same file, also after this header (#22): a
+    line of this run is one that has its token's tag (Tagged), and only what follows the tag is its own."""
+    text = out_path.read_bytes().decode("utf-8", errors="replace")
+    at, tag = text.rfind(header), f"[{token}] "
+    lines = []
+    for line in text[at:].split("\n")[1:] if at >= 0 else []:
+        i = line.find(tag)
+        if i >= 0:
+            lines += [l for l in line[i + len(tag):].split("\r") if l.strip() and not l.strip().startswith("frame=")]
+    return lines
+
+
+class Tagged:
+    """sys.stdout or sys.stderr of a run --detach started, whose output goes to the run.out that other runs on the
+    same root append to as well (#22). Each of its lines starts with '[<token>] ' and goes out in one write (at a
+    line end or a flush), so --detach can tell this run's lines from theirs (detach_output)."""
+
+    def __init__(self, stream, token):
+        self.stream, self.tag, self.buf, self.at_start, self.lock = stream, f"[{token}] ", "", True, threading.RLock()
+
+    def write(self, s):
+        with self.lock:
+            self.buf += s
+            if "\n" in s:
+                self.flush()
+        return len(s)
+
+    def flush(self):
+        with self.lock:
+            out = ""
+            for piece in re.findall(r"[^\n]*\n|[^\n]+", self.buf):
+                out += (self.tag if self.at_start else "") + piece
+                self.at_start = piece.endswith("\n")
+            self.buf = ""
+            if out:
+                self.stream.write(out)
+            self.stream.flush()
+
+    def __getattr__(self, name):  # encoding, reconfigure, fileno, ... of the stream itself
+        return getattr(self.stream, name)
 
 
 class Archiver:
@@ -1681,6 +1752,8 @@ def main():
     # a run --detach started: it has --detach and a token of the form detach() makes. Anything else is ignored: a
     # run with --detach then starts its own background run, and one without it writes no ready file at all
     detached = bool(args.detach and DETACH_TOKEN.fullmatch(token))
+    if detached:  # its lines in run.out, which other runs on this root append to as well, carry its token (#22)
+        sys.stdout, sys.stderr = Tagged(sys.stdout, token), Tagged(sys.stderr, token)
     if args.detach and not detached:
         if not args.root.is_dir():
             ap.error(f"--detach: not a folder: {args.root}")
@@ -1766,6 +1839,11 @@ def main():
     files.sort(key=lambda p: p.stat().st_size, reverse=True)  # biggest savings first
     if args.find_dups or args.delete_dups:
         archive = win_path(args.archive_dir) if args.archive_dir else None
+        # a report-only search (--find-dups, or --dry-run with --delete-dups) rewrites the report
+        if report_only and deleted_dups_in_use(root, work):
+            sys.exit(f"Another av1batch run is working on {root}, and {work / 'duplicates.tsv'} lists deleted duplicate "
+                     "copies (--delete-dups): it is not written over. Search again when that run has ended. "
+                     f"Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
         gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only)
         if args.find_dups:
             return

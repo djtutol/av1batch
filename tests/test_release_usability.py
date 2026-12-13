@@ -46,13 +46,14 @@ class Run(Tmp):
         self.root = self.tmp / "Videos"
         self.ff = FakeFFmpeg()
 
-    def main(self, *argv, volumes=None, ffmpeg=fake_ffmpeg, probe=fake_probe):
+    def main(self, *argv, volumes=None, ffmpeg=fake_ffmpeg, probe=fake_probe, covers=lambda *a: []):
         out = io.StringIO()
         patches = [mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]),
+                   mock.patch.object(sys, "stderr", sys.stderr),  # put back: a run --detach started tags its own
                    mock.patch.object(av1batch.subprocess, "run", self.ff),
                    mock.patch.object(av1batch, "probe", probe),
                    mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(ffmpeg)),
-                   mock.patch.object(av1batch, "extract_covers", lambda *a: []),
+                   mock.patch.object(av1batch, "extract_covers", covers),
                    mock.patch.object(av1batch, "decode_errors", lambda *a: None)]
         if volumes:
             patches.append(mock.patch.object(av1batch, "volume_of", volumes))

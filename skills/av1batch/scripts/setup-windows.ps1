@@ -15,9 +15,18 @@ param([switch]$Install)
 $ErrorActionPreference = 'Continue'
 $winget = if ($env:AV1BATCH_WINGET) { $env:AV1BATCH_WINGET } else { 'winget' }  # tests point this at a stand-in
 # the commands printed below name this file and av1batch.py beside it by full path, quoted, so they work
-# as printed from any folder (the repository's, or a copy of the skill folder alone)
-$selfPath = "`"$PSCommandPath`""
-$av1batchPath = "`"$(Join-Path $PSScriptRoot 'av1batch.py')`""
+# as printed from any folder (the repository's, or a copy of the skill folder alone). For PowerShell, in single
+# quotes: in double quotes PowerShell reads $name and a backtick in a path as a variable and an escape (#25); a
+# quote in the path is doubled (also the curly ones PowerShell takes for quotes). A second line gives each command
+# for cmd.exe, where single quotes do not quote: in double quotes, as before
+function ConvertTo-PsQuoted($path) {
+    "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($path) + "'"
+}
+$av1batchFile = Join-Path $PSScriptRoot 'av1batch.py'
+$selfPath = ConvertTo-PsQuoted $PSCommandPath
+$av1batchPath = ConvertTo-PsQuoted $av1batchFile
+$selfPathCmd = "`"$PSCommandPath`""
+$av1batchPathCmd = "`"$av1batchFile`""
 
 function Find-Python {
     # the Microsoft Store "python" stub only prints a hint, so each candidate must actually run; every
@@ -96,11 +105,13 @@ if (-not ($r.FFmpeg -and $r.FFmpeg.StartsWith('OK')) -or -not $r.FFprobe) { $nee
 
 if (-not $need) {
     Write-Output "Everything av1batch needs is here. Next: $script:Run $av1batchPath --check-encoder"
+    Write-Output "  (in cmd.exe: $script:Run $av1batchPathCmd --check-encoder)"
     exit 0
 }
 if (-not $Install) {
     Write-Output "Missing: $($need -join ', '). Nothing was changed."
     Write-Output "To install only these with winget, run:  powershell -ExecutionPolicy Bypass -File $selfPath -Install"
+    Write-Output "  (in cmd.exe: powershell -ExecutionPolicy Bypass -File $selfPathCmd -Install)"
     exit 1
 }
 if (-not (Get-Command $winget -ErrorAction SilentlyContinue)) {
@@ -119,6 +130,7 @@ $r = Test-Tools
 Show $r
 if (Test-Good $r) {
     Write-Output "Done. Open a new PowerShell window so other programs see the new PATH, then: $script:Run $av1batchPath --check-encoder"
+    Write-Output "  (in cmd.exe: $script:Run $av1batchPathCmd --check-encoder)"
     exit 0
 }
 if ($r.FFmpeg -and $r.FFmpeg.StartsWith('NOAV1')) {

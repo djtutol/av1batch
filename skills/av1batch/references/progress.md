@@ -20,7 +20,7 @@ Status values:
 - `skip_noprobe`: unreadable.
 - `skip_conflict`: the output name is taken.
 - `fail`: failed. A later run retries it only with `--retry-failed`.
-- `dup_deleted`: removed as a duplicate.
+- `dup_deleted`: removed as a duplicate by `--delete-dups`; the note `same as <path>` names the copy kept. This row stays when a later search rewrites `duplicates.tsv`.
 
 To summarize:
 
