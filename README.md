@@ -95,9 +95,9 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
    python av1batch.py D:\Videos --detach
    ```
    `--detach` 는 변환을 터미널과 떨어진 백그라운드 프로세스로 띄우고, 그 실행이 폴더의 잠금을 잡고 로그를 열 때까지 기다린 뒤(그 전의 인코더 시험에 1~2분 걸릴 수 있음) PID 와 로그(`<폴더>\.av1batch\av1batch.log`)·출력 파일(`<폴더>\.av1batch\run.out`) 위치를 보여 주고 0 으로 돌아옵니다. 이 0 은 변환이 시작됐다는 뜻이지 변환이 성공했다는 뜻이 아닙니다. 최종 결과는 로그에서 그 PID 의 `=== run start (pid <PID>)` 줄 아래 마지막 `Result:` 줄로 확인합니다. 터미널을 닫아도 계속 돌고, 경로에 공백이 있으면 `'D:\My Videos'` 처럼 따옴표로 한 번만 감싸면 됩니다. 같은 폴더의 다른 실행이 있거나 인코더가 없어 변환 전에 끝나면 그 출력과 종료 코드를 대신 보여 주고(같은 `run.out` 에 쓰는 다른 실행의 줄은 빼고 보여 줍니다. 백그라운드 실행은 `run.out` 의 줄마다 맨 앞에 머리 줄 `=== ... --detach <토큰>:` 의 토큰을 `[<토큰>] ` 으로 붙이고, 줄이 끝날 때 한 줄을 통째로 씁니다), 5분 안에 시작을 확인하지 못하면 `Could not confirm that the background run started` 와 함께 1 로 끝납니다.
-   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요. `--delete-original` 을 더하면 검증을 통과한 원본을 지웁니다(VR 원본과, 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일의 원본은 그래도 보존). 되돌릴 수 없습니다. 지울 원본은 NVENC 로 인코딩할 때도 CPU 로 디코드해 오류를 확인하지만, CPU 디코더도 오류 줄을 남기지 않는 손상은 놓칩니다([잡지 못하는 경우](#원본을-읽다-난-오류)).
-   이 CPU 디코드로 4K HEVC 10-bit 같은 원본은 인코딩이 크게 느려집니다([측정값](#원본을-읽다-난-오류)). 속도가 중요하면 원본을 백업에 남기는 기본 실행을 쓰세요.
-   NVENC 로 인코딩하고 `--no-hwdec` 가 없으면 `--try` 와 기본 백업은 GPU 가 디코드하는 코덱을 GPU 로 디코드하므로, 그 종료 코드 0 은 삭제 실행의 결과를 미리 보여 주지 않습니다. 원본이나 백업을 지우기 전에 시험하려면 `--try <파일> --no-hwdec` 로 CPU 디코드 검사를 같이 보세요.
+   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요. `--delete-original` 을 더하면 검증을 통과한 원본을 지웁니다(VR 원본과, 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일의 원본은 그래도 보존). 되돌릴 수 없습니다. 지울 원본은 NVENC 로 인코딩할 때도 CPU 로 디코드해 오류를 확인하고, 그 인코딩에 오류가 없으면 지우기 전에 더 엄격한 디코드(`-err_detect explode`)로 영상을 한 번 더 읽습니다. 두 디코드가 모두 오류 줄을 남기지 않는 손상(합성 HEVC 에서 남음)은 놓칩니다([잡지 못하는 경우](#원본을-읽다-난-오류)).
+   이 CPU 디코드로 4K HEVC 10-bit 같은 원본은 인코딩이 크게 느려지고, 지우기 전의 디코드도 시간을 더합니다([측정값](#원본을-읽다-난-오류)). 속도가 중요하면 원본을 백업에 남기는 기본 실행을 쓰세요.
+   NVENC 로 인코딩하고 `--no-hwdec` 가 없으면 `--try` 와 기본 백업은 GPU 가 디코드하는 코덱을 GPU 로 디코드하므로, 그 종료 코드 0 은 삭제 실행의 결과를 미리 보여 주지 않습니다. 원본이나 백업을 지우기 전에 시험하려면 `--try <파일> --no-hwdec` 로 CPU 디코드 검사를 같이 보세요. `--try` 는 지우기 전의 `-err_detect explode` 디코드는 하지 않습니다.
 
 ### 원본 되돌리기
 
@@ -461,7 +461,7 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
    - 프레임 수(±1%)
    - 앞·중간·끝 디코딩
    - 용량 비율(`--max-ratio`, 기본 0.85)
-5. 통과하면 `<이름>.mkv` 로 확정하고(수정 시각 보존) 원본을 옮기거나 지웁니다. 변환본을 먼저 확정하므로 중간에 죽어도 둘 다 잃지 않습니다. 마지막 성공 시도에서 원본을 읽다 난 오류 줄이 있거나 그 확인을 끝내지 못한 파일은 `--delete-original` 이어도 원본을 지우지 않습니다(아래).
+5. 통과하면 `<이름>.mkv` 로 확정하고(수정 시각 보존) 원본을 옮기거나 지웁니다. 변환본을 먼저 확정하므로 중간에 죽어도 둘 다 잃지 않습니다. 마지막 성공 시도에서 원본을 읽다 난 오류 줄이 있거나 그 확인을 끝내지 못한 파일은 `--delete-original` 이어도 원본을 지우지 않습니다(지우기 전의 엄격한 디코드 검사 포함, 아래).
 
 실패하거나 검증을 통과하지 못하면 임시 파일만 지우고 원본은 그대로 둡니다.
 
@@ -472,19 +472,28 @@ ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 �
 - 오류 줄은 av1batch 가 인코딩하는 동안 ffmpeg 의 출력에서 셉니다. 같은 내용이 그 파일 로그(`.av1batch/logs/`)에 남지만, 판정에 로그 파일을 다시 열지 않으므로 다른 프로그램이 로그를 열고 있거나 지워도 판정은 같습니다.
 - 변환이 중단됨: ffmpeg 의 출력을 읽다가 실패하면(파이프 읽기 오류) 그 인코딩 시도를 멈추고 ffmpeg 오류와 같은 실패로 칩니다. ffmpeg 를 끝내고, 그 시도의 임시 출력은 확정하지 않으며(다음 시도가 덮어쓰거나 실패로 끝나면 지움), 원본은 건드리지 않습니다. 화면과 로그에 `reading ffmpeg's messages failed` 를 남깁니다. 다음 시도(GPU 디코드 다음의 CPU 디코드, 자동 선택 NVENC 다음의 SVT)가 있으면 이어 가고, 모두 실패하면 `fail`(종료 코드 3)로 남긴 뒤 다음 파일로 넘어갑니다. 실패하는 것은 그 시도입니다. 다음 시도가 성공하면 그 파일은 다른 파일과 같이 처리됩니다: 성공한 시도의 변환본으로 원래의 삭제·백업을 하고, 다른 문제가 없으면 종료 코드는 0 입니다.
 - 쓰기 오류로 멈춤: 인코딩하는 동안 로그 파일이나 화면에 쓰다 오류(`OSError`, 디스크가 가득 찬 경우 등)가 나면, ffmpeg 를 끝내고 끝날 때까지 기다린 뒤 실행이 그 파일에서 트레이스백과 종료 코드 1 로 멈춥니다(한 번 난 쓰기 오류의 경우). 그 파일의 다음 시도(CPU 디코드, SVT)는 하지 않고 뒤의 파일은 처리하지 않으며, 원본은 건드리지 않습니다. 폴더 변환이 남긴 임시 출력(`.av1tmp.mkv`)은 다음 폴더 변환이 시작할 때 지웁니다. `--try` 는 예약한 결과 이름(0바이트 `<이름>.av1.mkv`), 임시 출력(`.av1tmp.mkv`), 로그를 시험 폴더(기본 `av1batch-trial`, `--trial-dir` 로 지정)에 남기고, 다음 `--try` 는 그 폴더의 다음 빈 이름(예: `<이름>.av1 (2).mkv`)을 만듭니다.
-- 확인하지 못함(`unchecked`)은 이와 다릅니다. 변환본은 생겼는데 그 인코딩의 오류 줄 기록이 끝까지 없을 때로, 오류가 없다고 보지 않고 아래처럼 원본을 남깁니다. 지금 코드에서는 출력을 끝까지 읽지 못한 인코딩이 위처럼 실패로 끝나므로, 이 표시는 기록이 빠졌을 때를 위한 안전장치입니다.
+- 확인하지 못함(`unchecked`)은 이와 다릅니다. 변환본은 생겼는데 원본을 읽다 난 오류가 있었는지 알 수 없을 때로, 오류가 없다고 보지 않고 아래처럼 원본을 남깁니다. 두 경우가 있습니다.
+  - 인코딩이나 아래 엄격 검사의 오류 줄 기록이 끝까지 없을 때: 안내는 `note: errors reading the source could not be checked (ffmpeg's messages were not all read; log: ...)` 입니다. 지금 코드에서는 출력을 끝까지 읽지 못한 인코딩이 위처럼 실패로 끝나므로, 이 경우는 기록이 빠졌을 때를 위한 안전장치입니다.
+  - `--delete-original` 의 엄격 검사(아래)가 오류 줄 없이 0 이 아닌 종료 코드로 끝났을 때: 안내는 `note: errors reading the source could not be checked (the strict check ended with exit code N and no error line; log: ....check.log)` 입니다.
 - 세지 않는 줄: 인코더·출력 쪽 줄, SVT-AV1 의 설정 출력(`Svt[info]`), 진행 줄, 그리고 GPU 가 10-bit H.264 를 디코드하지 못해 ffmpeg 가 CPU 디코드로 넘어갈 때 남기는 정확히 이 문구의 줄들입니다: `[h264 @ …] Hardware is lacking required capabilities`, `[h264 @ …] Failed setup for format cuda: hwaccel initialisation returned error.`, 같은 문구의 `cuarray` 줄(RTX 4060, ffmpeg n9.1 에서 확인). 같은 로그에 다른 오류 줄이 함께 있으면 그 줄은 셉니다.
 - 다시 시도한 파일은 변환본을 만든 마지막 시도의 줄만 셉니다. 실패한 앞 시도(GPU 디코드 시도, NVENC 시도)에만 오류가 있었으면 이 경우가 아닙니다.
 - `--delete-original` 로 이번 실행이 지우거나 교체할 원본은 NVENC 로 인코딩할 때도 GPU 대신 CPU 로 디코드합니다. GPU 디코더는 CPU 디코더가 오류 줄을 남기는 손상 중 일부(슬라이스 일부가 손상된 MKV, 마지막 영상 패킷이 잘린 TS 등)를 오류 줄 없이 지나가기 때문입니다(RTX 4060, 드라이버 621.14, ffmpeg n9.1 에서 확인). 원래 GPU 로 디코드하던 파일(NVENC 이고 `--no-hwdec` 가 없고 GPU 가 디코드하는 코덱)을 이렇게 CPU 로 바꿀 때만 화면과 `.av1batch/av1batch.log` 에 `CPU decode (--delete-original): the GPU decoder passes over some damage` 를 남깁니다. `--encoder svt`, `--no-hwdec`, MPEG-4 Part 2 처럼 원래 CPU 로 디코드하던 파일에는 이 줄이 없습니다. 기본 백업, `--delete-vr-original` 없이 백업으로 가는 VR 원본, `--try` 는 원본을 지우지 않으므로 전처럼 GPU 로 디코드합니다.
   - 정상 파일에서 바뀌는 것: 독립 검증(위 GPU, ffmpeg n9.1)의 해상도가 고정된 합성 H.264·HEVC 대조군에서 출력이 있는 77쌍 모두 변환본의 영상·오디오 스트림 해시가 GPU 디코드 때와 같았습니다. MKV 파일 전체의 바이트는 컨테이너 UID 등으로 77쌍 모두 달랐습니다. 중간에 해상도가 바뀌는 H.264 TS 와 MPEG-2 입력은 영상 스트림 자체가 달라졌습니다(화질이 나빠진 증거는 없었습니다).
   - 인코딩 시간의 변화는 구현자의 측정에서 8-bit H.264·HEVC(720p~4K)가 -3~+3%, 4K HEVC 10-bit 가 +76% 였고, 독립 검증의 측정에서 720p H.264 가 +3.5%, 4K HEVC 10-bit 가 +83% 였습니다(위 GPU, 32 스레드 CPU). 측정한 파일의 범위이지 상한이 아니며, CPU 가 느리면 더 늘 수 있습니다.
+- `--delete-original` 로 지우거나 교체할 원본은, 인코딩에서 원본을 읽다 난 오류 줄이 없으면 원본을 지우기 전에 영상 스트림을 CPU 로 한 번 더 끝까지 디코드합니다(#37). 이번에는 `-err_detect explode` 를 주어, 보통의 디코드가 오류 줄 없이 지나가는 손상(합성 HEVC 에서 많음) 일부도 오류 줄로 남게 합니다. 화면과 로그에 `strict check (--delete-original): decoding the video once more on the CPU (-err_detect explode)` 를, 끝나면 `strict check: <초> s, exit code <N>, <M> error lines` 를 남기고, ffmpeg 의 메시지는 `.av1batch/logs/<파일>.check.log` 에 남깁니다. 폴더 경로가 길어 이 이름이 255바이트(파일 이름의 상한)를 넘으면 앞부분을 자르고 `.check.log` 앞에 `~<8자리 해시>` 를 붙입니다. 인코딩 로그(`<파일>.log`)의 이름은 전과 같습니다.
+  - 이 검사가 오류 줄을 하나라도 남기면 인코딩의 오류 줄과 같이 처리합니다(아래: 변환본은 남기고 원본은 제자리, 종료 코드 4). 오류 줄 없이 0 이 아닌 종료 코드로 끝나거나 ffmpeg 의 메시지를 끝까지 읽지 못하면 확인하지 못함(`could not be checked`, 위의 두 안내 중 하나)으로 처리합니다. ffmpeg 는 이 손상에서 오류 줄을 남기고도 종료 코드 0 으로 끝나므로(합성 HEVC 에서 확인) 종료 코드만으로 판정하지 않습니다. 무시하는 줄은 위의 세지 않는 줄과, 출력 없이 디코드하는 이 검사가 디코더가 프레임을 뺀 뒤 남기는 `[null @ …] Application provided invalid, non monotonically increasing dts to muxer in stream …` 타임스탬프 줄입니다. 다른 `[null @ …]` 줄은 오류 줄로 셉니다.
+  - 인코딩 명령은 바꾸지 않습니다. `-err_detect explode` 를 인코딩에 직접 넣으면 ffmpeg 가 오류를 낸 프레임을 출력에서 빼서(합성 표본에서 120장 중 HEVC 1~6장, H.264 최대 15장), 프레임 수가 있는 MP4 원본 8개가 변환하고 원본을 남기는 처리(종료 코드 4) 대신 검증 실패(`fail`, 종료 코드 3)로 끝났습니다. 그 가운데 H.264 4개는 이 검사 전에도 인코딩의 오류 줄로 변환하고 원본을 남기던 파일입니다. 그래서 따로 디코드합니다.
+  - 원본을 지우지 않는 실행(기본 백업, VR 원본 백업, `--try`)과, 인코딩에서 이미 오류 줄이 나온 파일, 검증 실패나 용량 비율로 원본을 남기는 파일에는 이 검사를 하지 않습니다.
+  - 정상 파일에서: 합성 정상 파일 12개(H.264 8·10-bit, HEVC 8·10-bit, MPEG-2, MPEG-4 Part 2, 열린 GOP, 4:4:4, 가변 프레임레이트, 자막과 첨부가 든 MKV, H.264·HEVC TS)에서 이 검사가 잡은 파일은 0개였고, 종료 코드, `state.tsv` 의 상태, 변환본의 영상 스트림 해시, 원본 삭제 여부가 이 검사가 없을 때와 같았습니다(NVENC 자동 선택, 4:4:4 는 SVT 로 대체). 실제 영상 파일에서는 끝까지 디코드한 깨끗한 파일 29개(H.264 20, HEVC 8-bit 5, AV1 2, WMV2 2)와 AV1 화면 녹화 8개의 일부 구간에서 `-err_detect explode` 디코드가 오류를 낸 것이 0건이었습니다(av1batch 가 아닌 같은 옵션의 디코드 명령으로 잰 것). **HEVC 10-bit 원본과 HEVC·H.264 로 녹화한 원본은 실제 파일로 확인하지 못했습니다.**
+  - 정상 파일이 잘못 잡히면: 변환은 되고, 원본은 지워지지 않고 제자리에 남습니다. 화면과 로그에 `original: kept at <원본> (not deleted despite --delete-original: errors reading the source)` 와 `note: errors reading the source: ffmpeg reported N lines (first: ...; log: ...<파일>.check.log)` 가 나오고, `state.tsv` 에 `source_errors=N original=source output=<변환본>` 이 남으며, 실패한 파일이 없으면 종료 코드는 4 입니다. 다음 실행부터 시작 부분의 목록에도 나옵니다. 변환본을 재생해 확인한 뒤 원본을 직접 지우면 됩니다.
+  - 추가 시간: 원본의 영상을 한 번 더 디코드하는 만큼입니다. 이 검사는 CPU 를 덜 쓰도록 디코드 스레드를 4개로 둡니다(`-threads 4`). 합성 1080p 10초 파일(H.264 8-bit, HEVC 8·10-bit)마다 인코딩과 이 검사를 번갈아 3번씩 잰 중앙값으로, 이 검사는 CPU 디코드를 하는 NVENC 인코딩 시간의 45~73%, SVT(preset 6) 인코딩 시간의 4.5~11% 만큼 걸렸습니다(Ryzen 9 5900XT, 디코드 4 스레드로 하나씩 실행). `done:` 줄의 시간과 처리 속도, `state.tsv` 의 시간 열은 전과 같이 인코딩만의 것이고, 이 검사의 시간은 위의 `strict check:` 줄과 `state.tsv` 메모의 `check_secs=<초>` 에 따로 남습니다. 측정한 파일의 범위이지 상한이 아니며, 4K HEVC 10-bit 처럼 디코드가 무거운 원본이나 느린 CPU 에서는 더 늘 수 있습니다.
 - 변환은 그대로 합니다. 가벼운 오류가 있는 방송 녹화본처럼 전부터 변환되던 파일이 실패로 바뀌지 않게 하기 위해서입니다.
 - `--delete-original` 이어도 원본을 지우거나 변환본으로 교체하지 않고 제자리에 둡니다. 변환본은 `<이름>.mkv` 이고, 원본도 `.mkv` 라 이름이 겹치면 `--try` 와 같은 규칙으로 `<이름>.av1.mkv`(있으면 `<이름>.av1 (2).mkv` …)에 둡니다. `originals.tsv` 에는 `source` 로 남습니다.
 - 예외: VR 원본은 `--delete-vr-original` 이 없으면 `--delete-original` 이어도 원래 백업 폴더로 가므로, 이 경우에도 백업으로 옮기고 `original=backup` 으로 남깁니다.
 - 기본 백업과 `--archive-dir` 는 전과 같이 원본을 옮깁니다. 나중에 백업을 지우기 전에 알 수 있도록 아래처럼 표시합니다.
 - 제자리에 둔 원본과 그 변환본은 `--collect-vr` 가 옮기지 않고(`collect: <파일> left in place: ...`), `--delete-dups` 가 중복으로 지우지 않습니다(`dup: kept <파일> ...`). 이번 실행과 이전 실행에서 남긴 것 모두 그렇습니다. 같은 내용의 다른 사본은 지금 규칙대로 다룹니다.
 - 로그: 그 파일의 `done:` 줄 뒤에 `note: errors reading the source: ffmpeg reported N lines (first: ...; log: ...)` 를 남깁니다. 확인하지 못했으면 `note: errors reading the source could not be checked (...)` 입니다. `--delete-original` 이면 `original: kept at <원본> (not deleted despite --delete-original: errors reading the source)`(확인하지 못했으면 `... could not be checked)`)도 남깁니다.
-- `state.tsv`: 상태는 `done` 이고, 메모에 `out_md5=…` 뒤로 `source_errors=<줄 수, 확인하지 못했으면 unchecked> original=<source|backup> output=<변환본 경로>` 가 붙습니다.
+- `state.tsv`: 상태는 `done` 이고, 메모에 `out_md5=…`(엄격 검사를 했으면 그 뒤에 `check_secs=<초>`) 뒤로 `source_errors=<줄 수, 확인하지 못했으면 unchecked> original=<source|backup> output=<변환본 경로>` 가 붙습니다.
 - 결과: `Result:` 줄 괄호에 `N converted from a source with errors reading it, original(s) kept`, 확인하지 못한 파일은 `N converted without a check for errors reading the source, original(s) kept` 가 붙고, 이번 실행에 실패한 파일이 없으면 종료 코드 4 로 끝납니다([종료 코드](#종료-코드와-마지막-줄)). `--try` 도 같은 판정으로 `note:` 를 남기고 4 로 끝납니다.
 - 다시 실행하면 그 파일은 `done` 이라 다시 변환하지 않고 원본도 그대로 둡니다. 실행할 때마다(`--dry-run` 포함) 시작 부분에 그런 파일의 목록을 다시 보여 주고, `Result:` 줄 괄호에 `N converted in earlier runs from a source with errors reading it, listed at the start` 를 붙입니다. 이전 실행의 이 경우는 종료 코드에 넣지 않습니다.
 - 그 목록은 알릴 때 파일이 기록된 경로에 있는지 확인합니다. 변환본이 없으면 `(not found at this recorded path)`, 제자리에 둔 원본이 없으면 `original not found at its recorded path <경로>` 라고 적습니다. 옮겨진 파일을 찾아 짐작하지는 않습니다.
@@ -493,7 +502,7 @@ ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 �
 잡지 못하는 경우(합성 영상으로 확인한 범위):
 
 - 그대로 복사하는 스트림(오디오, 자막, 첨부)의 손상. 인코딩 중에 디코딩하지 않으므로 로그에 남지 않습니다. 오디오만 손상된 40초 MP4 는 `done` 이었습니다. 앞·중간·끝 디코딩 검증이 손상 위치를 지나면 걸리지만 그 밖은 놓칩니다.
-- CPU 디코더도 오류 줄을 남기지 않는 손상. 합성 영상 185개(H.264 8·10-bit, HEVC 8·10-bit × MKV·MP4·TS × 손상 위치·크기)에서 CPU 디코드가 오류 줄을 남기지 않은 것이 52개였습니다. 49개가 HEVC(74개 중)였고, 3개는 10-bit H.264 프레임 한가운데의 16바이트 손상이었습니다. 이런 원본은 `--delete-original` 이면 지워지거나 교체됩니다. 모든 손상 유형을 시험하지는 않았습니다.
+- 인코딩의 CPU 디코드와 지우기 전의 `-err_detect explode` 디코드가 모두 오류 줄을 남기지 않는 손상. 합성 720p 4초 영상 72개(H.264 8·10-bit, HEVC 8·10-bit 마다: 앞·뒤 15개 패킷과 마지막 패킷의 뒤 2/3 를 0 으로, 중간 패킷의 뒤 2/3 를 난수로, 중간 패킷의 16바이트를 난수로 × MKV·MP4·TS, 패킷 하나 전체를 0 으로 × MKV·MP4, MKV 끝 150,000바이트 자르기)를 `--delete-original` 로 변환하니, 원본이 지워지거나 교체된 것이 이 검사 전에는 33개, 뒤에는 15개였습니다. 더 잡은 18개는 HEVC 8·10-bit 의 0 채우기(앞·뒤·마지막 × 3 컨테이너)입니다. 남은 15개는 HEVC 중간 난수 6개(8·10-bit × 3 컨테이너), HEVC 중간 16바이트 변경 6개(8·10-bit × 3 컨테이너), 10-bit H.264 중간 16바이트 변경 3개입니다. 이런 원본은 `--delete-original` 이면 지워지거나 교체됩니다. 이 수치는 이 합성 조합의 것이고 실제 파일에서 원본을 잃을 확률이 아닙니다. 모든 손상 유형을 시험하지는 않았습니다.
 - 원본을 지우지 않는 경로(기본 백업, VR 원본 백업, `--try`)는 NVENC 로 인코딩할 때 지원하는 코덱을 GPU 로 디코드하므로, 위의 GPU 디코더가 지나가는 손상은 표시하지 않습니다. 원본은 백업에 남거나(`--try` 는 그대로) 지워지지 않습니다.
 - 반대로, 녹화 중간부터 시작해 첫 키프레임 전 프레임을 디코딩하지 못하는 TS 녹화본(`non-existing PPS`, `no frame!`)은 이 경우로 잡힙니다. 그 프레임이 실제로 출력에서 빠지므로 원본을 남깁니다.
 
@@ -597,7 +606,7 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 | `--skip-codec` | `hevc` | 이 코덱 원본은 건드리지 않음. `none` 이면 모두 변환 |
 | `--max-ratio` | 0.85 | 출력이 원본의 이 비율보다 크면 원본 유지 |
 | `--backup-dir` | `<root>_orig` | 원본(삭제하지 않는 경우) 백업 위치 |
-| `--delete-original` | 꺼짐 | 검증 통과 시 원본 삭제 (VR 과 원본을 읽다 오류가 난 파일 제외). 지울 원본은 NVENC 로 인코딩할 때도 CPU 로 디코드해 오류를 확인. CPU 디코더도 오류 줄을 남기지 않는 손상(합성 HEVC 에서 많음)은 놓침([원본을 읽다 난 오류](#원본을-읽다-난-오류)) |
+| `--delete-original` | 꺼짐 | 검증 통과 시 원본 삭제 (VR 과 원본을 읽다 오류가 난 파일 제외). 지울 원본은 NVENC 로 인코딩할 때도 CPU 로 디코드해 오류를 확인하고, 오류가 없으면 지우기 전에 `-err_detect explode` 로 한 번 더 디코드(시간이 더 듦). 두 디코드 모두 오류 줄을 남기지 않는 손상(합성 HEVC 에서 남음)은 놓침([원본을 읽다 난 오류](#원본을-읽다-난-오류)) |
 | `--delete-vr-original` | 꺼짐 | VR 원본도 삭제 |
 | `--archive-dir` | 없음 | 백업된 원본을 옮길 Windows 폴더 (Windows·WSL) |
 | `--min-free-gb` | 30 | 여유 공간이 이보다 작아지면 멈춤 |

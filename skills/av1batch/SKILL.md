@@ -19,7 +19,14 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   Copied streams (audio, subtitles) are not decoded during the encode, so damage there gives no such error; the output check's test decode can still catch it where it reads.
   The GPU decoder passes over some damage the CPU decoder reports, so an original `--delete-original` deletes or replaces is decoded on the CPU, also on NVENC.
   The log says `CPU decode (--delete-original): ...` only for a file that would have been decoded on the GPU; `--encoder svt` and `--no-hwdec` decode on the CPU anyway.
-  Damage the CPU decoder does not report either (common in tests on HEVC) is still not caught: when the original is to be deleted and the file passes the other checks, the original is deleted.
+  An original to delete or replace whose encode gave no such error is decoded once more on the CPU with `-err_detect explode` before it is deleted (log: `strict check (--delete-original): ...`, ffmpeg's messages in `.av1batch/logs/<file>.check.log`).
+  It uses 4 decode threads. Its time is apart from the encode's: the line `strict check: <seconds> s, exit code <N>, <M> error lines`, and `check_secs=` in the `state.tsv` note.
+  Error lines from that check keep the original at its own path as above (`note: errors reading the source: ... log: ...check.log`, exit code 4).
+  So does a check that exits non-zero with no line (`could not be checked (the strict check ended with exit code N and no error line; ...)`). ffmpeg can exit 0 after such errors: the lines decide.
+  A sound file flagged by this check is converted and its original kept the same way.
+  None was flagged in 12 synthetic sound files, or in real files read apart from av1batch (29 clean files decoded to the end, parts of 8 AV1 screen recordings);
+  10-bit HEVC and HEVC or H.264 recordings were not checked with real files.
+  Damage that neither decode reports (left in synthetic tests: HEVC with random or 16 changed bytes in a middle packet, 10-bit H.264 with 16 changed bytes) is still not caught: when the original is to be deleted and the file passes the other checks, the original is deleted.
 - When `auto` picks NVENC and the ffmpeg build has `libsvtav1`, a file NVENC cannot encode (a 4:2:2 or 4:4:4 source) is tried again with SVT in the same run. SVT makes such a file 4:2:0, and the log says so once it is converted (`references/setup.md`).
   That retry uses ffmpeg `-xerror`: if ffmpeg ends on an error decoding the source, the file fails and its original stays.
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
@@ -96,7 +103,9 @@ These hold for every request, whether or not a reference file was read.
 - Folder runs start with `--dry-run`. Show the user its summary line and first entries before any real run.
 - Originals are kept unless the user has explicitly chosen to delete them; long runs keep them too. Get explicit user confirmation before adding any option that deletes:
   - `--delete-original`: deletes verified originals. VR originals are still kept in `<root>_orig` (also when their source gave errors while read), and other originals of files whose source gave errors while read, or could not be checked for them, stay at their own path.
-    An original it deletes is decoded on the CPU to check for such errors (slower than GPU decode for 4K 10-bit HEVC), but damage the CPU decoder gives no error line for is not caught. Say so when asking for the confirmation.
+    An original it deletes is decoded on the CPU to check for such errors (slower than GPU decode for 4K 10-bit HEVC), then once more with `-err_detect explode` before it is deleted.
+    That second decode takes more time (on synthetic 1080p files, 45-73% of an NVENC encode's time, 4.5-11% of an SVT encode's).
+    Damage neither decode gives an error line for is not caught. Say so when asking for the confirmation.
   - `--delete-vr-original`: together with `--delete-original`, deletes VR originals too. On its own it deletes nothing.
   - `--delete-dups`: deletes duplicate copies at run start.
 - Before `--delete-dups`, run `--find-dups`, show its report and ask the user which copy to keep.

@@ -743,6 +743,20 @@ def build_cmd(args, src, tmp, info, vs, sample_at=None, covers=(), strict=False)
     return cmd
 
 
+def strict_check_cmd(src, vs):
+    """Decode the source's video stream once more on the CPU, all of it, with -err_detect explode, writing nothing: run
+    before an original is deleted or replaced, when the encode gave no error reading the source. The stricter decoder
+    reports damage the encode's decode passes over without a line (common in HEVC, #37). In the encode itself it would
+    drop each frame it reports from the output (#37), so it runs apart from it. ffmpeg can still exit 0 after such
+    errors: count the lines (source_errors), not only the exit code."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-stats", "-stats_period", "5",
+           "-err_detect", "explode"]
+    if src.suffix.lower() in {".avi", ".wmv", ".flv"}:  # read as the encode reads it (build_cmd)
+        cmd += ["-fflags", "+genpts"]
+    # 4 decode threads: the check is not an encode, and the CPU is then free for other work
+    return cmd + ["-threads", "4", "-i", str(src), "-map", f"0:{vs['index']}", "-f", "null", "-"]
+
+
 def estimate_ratio(args, src, info, vs, dur):
     """Encode 3 x 20 s video-only samples; predict output/original size ratio."""
     if not dur or dur < 300:
@@ -798,6 +812,10 @@ def decode_errors(path, dur, hwdec):
 # settings, which it prints as Svt[info] lines whatever ffmpeg's log level
 NOT_SOURCE = ("frame=", "Svt[", "[libsvtav1 @", "[av1_nvenc @", "[out#", "[vost#", "[enc:", "Last message repeated",
               "av1batch:")
+# the timestamp note the discard muxer of the strict check (strict_check_cmd) writes after the decoder has dropped
+# a frame: this exact line only, so any other "[null @" line still counts
+NULL_MUXER_DTS = re.compile(r"\[null @ (0x)?[0-9a-fA-F]+\] Application provided invalid, non monotonically increasing "
+                            r"dts to muxer in stream \d+: \S+ >= \S+")
 # what ffmpeg (n9.1, RTX 4060) writes when the GPU cannot decode a sound 10-bit H.264 source, which it then decodes on
 # the CPU, all of it: these exact lines only, so any other line of the h264 decoder still counts
 HWDEC_FALLBACK = re.compile(r"\[h264 @ (0x)?[0-9a-fA-F]+\] (Hardware is lacking required capabilities"
@@ -812,7 +830,8 @@ SOURCE_ERRORS = {}
 def count_source_error(seen, line):
     """Count line (one line of ffmpeg's stderr, stripped) in seen (see SOURCE_ERRORS) if it is about reading the
     source: a demuxer or decoder error, such as a damaged packet or a file that ends early."""
-    if line and not line.startswith(NOT_SOURCE) and not HWDEC_FALLBACK.fullmatch(line):
+    if line and not line.startswith(NOT_SOURCE) and not HWDEC_FALLBACK.fullmatch(line) \
+            and not NULL_MUXER_DTS.fullmatch(line):
         seen[0] += 1
         seen[1] = seen[1] or line[:200]
 
@@ -828,11 +847,14 @@ def source_errors(log):
     return (seen[0], seen[1], seen[2]) if seen else (0, "", False)
 
 
-def source_errors_note(n, first, log, checked=True):
+def source_errors_note(n, first, log, checked=True, check_rc=None):
     """The note for an output made from a source that gave errors while it was read, or whose encode could not be
-    checked for them (source_errors)."""
+    checked for them (source_errors). check_rc: the exit code of a strict check (strict_check_cmd) whose messages
+    were all read, with no error line, when it was not 0."""
     if not n:
-        return (f"note: errors reading the source could not be checked (ffmpeg's messages were not all read; log: "
+        why = (f"the strict check ended with exit code {check_rc} and no error line" if check_rc
+               else "ffmpeg's messages were not all read")
+        return (f"note: errors reading the source could not be checked ({why}; log: "
                 f"{log}). The output may be missing parts of the source; play it before deleting the original")
     return (f"note: errors reading the source: ffmpeg reported {'at least ' if not checked else ''}{n} "
             f"line{'s' if n != 1 else ''} (first: {first}; log: {log}). The output may be missing parts of the source; "
@@ -855,6 +877,19 @@ def source_error_rows(state_path):
             n = None if m and m.group(1) == "unchecked" else int(m.group(1)) if m else None
             rows[f[0]] = (n, m.group(2), m.group(3)) if m else None
     return {rel: r for rel, r in rows.items() if r}
+
+
+def log_file(logs, rel, suffix=".log"):
+    """The log of rel's file in folder logs: rel with each / as __, cut from the front so that it fits, with suffix,
+    in a file name. File names are capped at 255 bytes, and Korean takes 3 bytes per char in UTF-8. The .log keeps
+    the name it has always had (the progress pane opens it by that name). A name that a longer suffix (.check.log)
+    has to cut further ends with a short hash of rel instead, so two such names do not meet."""
+    body = rel.replace("/", "__")[-150:].encode()[-251:].decode(errors="ignore")
+    room = 255 - len(suffix.encode())
+    if len(body.encode()) > room:
+        tag = "~" + hashlib.md5(rel.encode()).hexdigest()[:8]
+        body = body.encode()[len(body.encode()) - room + len(tag):].decode(errors="ignore") + tag
+    return Path(logs) / (body + suffix)
 
 
 def kept_output_path(src):
@@ -1901,7 +1936,8 @@ def main():
     ap.add_argument("--backup-dir", type=Path, help="where originals go (default: <root>_orig)")
     ap.add_argument("--delete-original", action="store_true",
                     help="delete originals instead of moving them (an original to delete is decoded on the CPU, also with "
-                         "nvenc, and kept if that gives errors; damage that gives no error line is not caught: README)")
+                         "nvenc, and if that gives no error, once more with -err_detect explode; it is kept if either "
+                         "gives errors. Damage that gives no error line in either is not caught: README)")
     ap.add_argument("--delete-vr-original", action="store_true",
                     help="with --delete-original, delete VR originals too (default: VR originals are moved to backup)")
     ap.add_argument("--archive-dir", metavar="WINPATH",
@@ -2310,9 +2346,7 @@ def main():
         else:
             say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, svt preset {args.preset}")
 
-        # file names are capped at 255 bytes; Korean takes 3 bytes per char in UTF-8
-        log_name = rel.replace("/", "__")[-150:].encode()[-251:].decode(errors="ignore")
-        log = work / "logs" / (log_name + ".log")
+        log = log_file(work / "logs", rel)
         t0 = time.time()
         covers = extract_covers(src, info, work)
         file_args, used_log = args, log  # the encoder settings and the log of the last attempt
@@ -2322,14 +2356,14 @@ def main():
             if rc != 0 and used_hwdec:
                 say(f"    ffmpeg rc={rc} with GPU decode, retrying with CPU decode")
                 cpu_args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
-                used_log = log.with_suffix(".cpu.log")
+                used_log = log_file(work / "logs", rel, ".cpu.log")
                 rc = run_ffmpeg(build_cmd(cpu_args, src, tmp, info, vs, covers=covers), used_log)
             if rc != 0 and fallback:
                 # "svt preset N" as the line above has it for a file started with SVT: the progress pane reads it
                 say(f"    ffmpeg rc={rc} with av1_nvenc (see {used_log.name}); "
                     f"retrying with libsvtav1 (CPU, {STRICT_NOTE}), svt preset {args.preset}")
                 file_args = argparse.Namespace(**{**vars(args), "encoder": fallback})
-                used_log = log.with_suffix(".svt.log")
+                used_log = log_file(work / "logs", rel, ".svt.log")
                 rc = run_ffmpeg(build_cmd(file_args, src, tmp, info, vs, covers=covers, strict=True), used_log)
         except KeyboardInterrupt:
             tmp.unlink(missing_ok=True)
@@ -2368,13 +2402,36 @@ def main():
             outcome(rel, "skip_ratio", size, out_size, secs)
             continue
 
+        # errors reading the source: the output may lack part of it, so its original is neither deleted nor replaced
+        # (or the encode could not be checked for them): it stays at its own path despite --delete-original
+        n_err, first_err, checked = source_errors(used_log)
+        err_log, check_rc, check_secs = used_log, None, None
+        if delete and not n_err and checked:
+            # an original to delete or replace, from an encode with no error reading the source: decoded once more
+            # with -err_detect explode (#37). Its error lines, or a check that did not end with exit code 0 and all of
+            # ffmpeg's messages read, keep the original as the encode's own errors do
+            err_log = log_file(work / "logs", rel, ".check.log")
+            say("    strict check (--delete-original): decoding the video once more on the CPU (-err_detect explode)")
+            t1 = time.time()
+            try:
+                check_rc = run_ffmpeg(strict_check_cmd(src, vs), err_log)
+            except KeyboardInterrupt:
+                tmp.unlink(missing_ok=True)
+                say("\nInterrupted. Partial output removed; re-run to resume.")
+                sys.exit(130)
+            # its time apart from the encode's: secs, and the speed from it, stay the encode's own
+            check_secs = time.time() - t1
+            n_err, first_err, checked = source_errors(err_log)
+            say(f"    strict check: {check_secs:.1f} s, exit code {check_rc}, {n_err} error line"
+                f"{'s' if n_err != 1 else ''}{'' if checked else ' (messages not all read)'}")
+            if checked and check_rc != 0 and not n_err:
+                checked = False  # failed without an error line: not known to be sound
+            else:
+                check_rc = None  # the note tells only that case apart from messages not all read
         st = src.stat()
         os.utime(tmp, (st.st_atime, st.st_mtime))
         # the output's bytes, so --delete-dups can later tell it from another file of its name and size
         out_hash = md5_file(tmp)
-        # errors reading the source: the output may lack part of it, so its original is neither deleted nor replaced
-        # (or the encode could not be checked for them): it stays at its own path despite --delete-original
-        n_err, first_err, checked = source_errors(used_log)
         flagged = n_err > 0 or not checked
         why_kept = "errors reading the source" + ("" if n_err else " could not be checked")
         keep = delete and flagged
@@ -2452,9 +2509,10 @@ def main():
               f"{secs / 60:.1f} min ({speed:.2f}x realtime), video size -{(space.src - space.out) / 1e9:.1f} GB so far")
         if file_args.encoder == "svt" and chroma_note(vs):  # only now: a skip or a failure keeps the original as it was
             say(f"    {chroma_note(vs)}")
-        note = f"out_md5={out_hash}"
+        # check_secs before source_errors: SOURCE_ERRORS_ROW wants output= last
+        note = f"out_md5={out_hash}" + (f" check_secs={check_secs:.1f}" if check_secs is not None else "")
         if flagged:
-            say(f"    {source_errors_note(n_err, first_err, used_log, checked)}")
+            say(f"    {source_errors_note(n_err, first_err, err_log, checked, check_rc)}")
             source_errors_done += n_err > 0
             unchecked_done += not n_err
             note += (f" source_errors={n_err or 'unchecked'} original={'source' if keep else 'backup'} "

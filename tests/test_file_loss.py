@@ -34,9 +34,14 @@ def fake_ffmpeg(cmd, logfile):
 def as_ffmpeg(stand_in):
     """run_ffmpeg for a stand-in that plays ffmpeg: what it leaves in the log after the command line is taken as the
     stderr run_ffmpeg would have read, and counted the same way (av1batch.SOURCE_ERRORS), unless the stand-in records
-    the encode itself."""
+    the encode itself. The strict check before an original is deleted (#37: -err_detect explode, no output file) goes
+    to the stand-in only if it has strict_check = True; otherwise it finds nothing (exit code 0, no line)."""
     def run(cmd, logfile):
         av1batch.SOURCE_ERRORS.pop(str(logfile), None)
+        if "-err_detect" in cmd and not getattr(stand_in, "strict_check", False):
+            Path(logfile).write_text(" ".join(map(str, cmd)) + "\n\n", encoding="utf-8")
+            av1batch.SOURCE_ERRORS[str(logfile)] = [0, "", True]
+            return 0
         rc = stand_in(cmd, logfile)
         if str(logfile) not in av1batch.SOURCE_ERRORS:
             seen = av1batch.SOURCE_ERRORS[str(logfile)] = [0, "", True]
