@@ -1151,6 +1151,8 @@ class BackupUnderRoot(Tmp):
         """self.tmp in the \\?\ form, the only one that reaches a folder named 'BK ' or 'BK..'; removed in that form too
         (the plain form cannot remove such a folder)."""
         ext = Path("\\\\?\\" + str(self.tmp))
+        if not str(ext.resolve()).startswith("\\\\?\\"):  # main() resolves --backup-dir and the folder converted
+            self.skipTest("Path.resolve() drops the \\\\?\\ prefix here (Python 3.8): such a folder cannot be given")
         self.addCleanup(shutil.rmtree, ext, ignore_errors=True)
         return ext
 
