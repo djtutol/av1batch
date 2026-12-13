@@ -176,6 +176,7 @@ class Originals:
         self.held = {}  # normalised backup path -> (rel, size, mtime_ns) of originals recorded there
         # normalised path of every 'backup' row (#44) and 'archive' row (#47), any row, whatever its size and mtime
         self.kept = set()
+        self.raw = collections.defaultdict(set)  # normalised path in kept -> the paths as recorded (#52)
         last = {}
         try:  # rows end at LF (CRLF) only: a file name may hold other line breaks, such as U+2028 (#44)
             with self.path.open(encoding="utf-8", newline="") as f:
@@ -187,11 +188,11 @@ class Originals:
             f = (line[:-1] if line.endswith("\r") else line).split("\t")
             if len(f) >= 3 and f[1] in ("backup", "archive") and f[2]:
                 path = self.local(f[1], f[2])
-                self.kept.add(self.norm(path))
+                self.keep(path)
                 for tag in QUARANTINE:  # a set-aside name: the name it gets back is kept out too
                     head, sep, token = path.rpartition(tag)
                     if sep and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and not head.endswith(("\\", "/")):
-                        self.kept.add(self.norm(head))
+                        self.keep(head)
             if len(f) >= 4:
                 last[f[0]] = f
         for rel, f in last.items():
@@ -218,7 +219,13 @@ class Originals:
             if where == "backup":
                 self.held[self.norm(path)] = (rel, size, mtime_ns)
             if where in ("backup", "archive"):
-                self.kept.add(self.norm(self.local(where, path)))
+                self.keep(self.local(where, path))
+
+    def keep(self, path):
+        """path (a str, as a row gives it) is where an original was kept: its normalised form, and path itself."""
+        k = self.norm(path)
+        self.kept.add(k)
+        self.raw[k].add(path)
 
     @staticmethod
     def local(where, path):
@@ -266,37 +273,113 @@ class Originals:
         return real in self.real_named[name]
 
     def index(self):
-        """The recorded folders of each file name, made at the first lookup (named_real, named_in)."""
+        """The recorded folders of each file name, made at the first lookup (named_real, named_in, unsure_in): their
+        normalised paths (by_name), and each folder as a file in it is opened (as_opened): the folder of the path as
+        recorded (file_folder) when a folder name on it ends in a space or a dot, which norm may read as another
+        folder ('BK ', 'BK..': #52); else the normalised folder, the same folder."""
         if not hasattr(self, "by_name"):
             self.by_name, self.real_dirs, self.real_named = collections.defaultdict(list), {}, {}
-            self.dir_ids, self.named_ids = {}, {}
+            self.dir_stats, self.named_ids, self.unclear = {}, {}, {}
+            self.as_opened = collections.defaultdict(set)
             for k in self.kept:
-                self.by_name[os.path.basename(k)].append(os.path.dirname(k))
+                name, d = os.path.basename(k), os.path.dirname(k)
+                self.by_name[name].append(d)
+                for r in self.raw[k]:
+                    self.as_opened[name].add(file_folder(r) if re.search(r"[ .](\\|/|$)", os.path.dirname(r)) else d)
+
+    def stat(self, d):
+        if d not in self.dir_stats:
+            self.dir_stats[d] = folder_stat(d)
+        return self.dir_stats[d]
 
     def named_in(self, folder, name):
         """True when a record names a file called name (a normalised name) in a folder whose folder_id is folder: the
         same folder by its file number, also by another spelling that norm and realpath leave apart, such as
         \\\\localhost\\C$\\x for C:\\x (#48). The folder and the name are compared, not the file's own number, so a hard
-        link under another name or in another folder is not found. Only the records of that file name are looked up,
+        link under another name or in another folder is not found. Each recorded folder is read by its normalised path
+        (as before #52) and as a file in it is opened (as_opened). Only the records of that file name are looked up,
         each folder once; as with named_real, the folders of a name are those of its first lookup."""
         self.index()
         if name not in self.named_ids:
-            for d in self.by_name.get(name, ()):
-                if d not in self.dir_ids:
-                    self.dir_ids[d] = folder_id(d)
-            self.named_ids[name] = {self.dir_ids[d] for d in self.by_name.get(name, ())} - {None}
+            ids = map(self.stat, {*self.by_name.get(name, ()), *self.as_opened.get(name, ())})
+            self.named_ids[name] = {i for i in ids if isinstance(i, tuple) and i[1]}
         return folder in self.named_ids[name]
+
+    def unsure_in(self, folder, name):
+        """A recorded folder of a file called name, as a file in it is opened, that folder (a folder_stat result, of a
+        folder holding such a file) can be neither told from nor matched to by file number (folder_unsure: #52), or
+        None. Each read once; when folder has a number, only those that cannot be read or give none are compared."""
+        self.index()
+        if name not in self.unclear:  # (all that are there, those without a number): a missing folder is told apart
+            there = [(d, st) for d, st in ((d, self.stat(d)) for d in sorted(self.as_opened.get(name, ())))
+                     if st != MISSING]
+            self.unclear[name] = there, [(d, st) for d, st in there if not (isinstance(st, tuple) and st[1])]
+        there, unclear = self.unclear[name]
+        return next((d for d, st in (unclear if isinstance(folder, tuple) and folder[1] else there)
+                     if folder_unsure(folder, st)), None)
 
 
 def folder_id(d):
     """(st_dev, st_ino) of the folder at d, links and junctions followed: the same number by any path to it, a share
     of this PC's disk included (#48). None when it cannot be read (missing, no access, an unreachable share) or its
     file system gives no file number (0): such a folder is never taken for another."""
+    st = folder_stat(d)
+    return st if isinstance(st, tuple) and st[1] else None
+
+
+MISSING, UNREADABLE = "missing", "unreadable"  # folder_stat of no folder, and of one that cannot be told
+
+
+def folder_stat(d):
+    """(st_dev, st_ino) of the folder at d, links and junctions followed; st_ino 0 when its file system gives no
+    number. MISSING when nothing is at d (on a share that answers); UNREADABLE when it cannot be told: no access, or a
+    share that does not answer (#52)."""
     try:
         st = os.stat(d)
-    except (OSError, ValueError):
-        return None
-    return (st.st_dev, st.st_ino) if st.st_ino else None
+    except FileNotFoundError:
+        m = re.match(r"(\\\\\?\\UNC\\|\\\\(?![?.]\\))[^\\/]+[\\/][^\\/]+", str(d), re.I)
+        if m:  # a share: missing only when the share itself answers
+            try:
+                os.stat(m.group() + "\\")
+            except (OSError, ValueError):
+                return UNREADABLE
+        return MISSING
+    except ValueError:  # not a path that can name a folder (a NUL in it)
+        return MISSING
+    except OSError:
+        return UNREADABLE
+    return (st.st_dev, st.st_ino)
+
+
+def folder_unsure(a, b):
+    """True when two folder_stat results a and b can be neither told apart nor matched by file number (#52): one
+    folder cannot be read while the other is there, or one volume (st_dev) gives a number to one and none to the
+    other, as one disk read by its drive path and by a share may. Two numbers, another volume, a missing folder, or
+    no number on either (a file system that gives none: compared by path, as before) can be told."""
+    if MISSING in (a, b):
+        return False
+    if UNREADABLE in (a, b):
+        return True
+    return a[0] == b[0] and (a[1] == 0) != (b[1] == 0)
+
+
+def file_folder(path):
+    """The folder of the file at path as opening the file reads it (#52). Windows: an extended path (\\\\?\\C:\\...,
+    \\\\?\\UNC\\srv\\...), which keeps a folder name's trailing space or dots ('BK ', 'BK..') as the file's path does,
+    where os.stat of C:\\x\\BK  would read C:\\x\\BK. Elsewhere the folder as it is."""
+    s = str(path)
+    if os.name != "nt":
+        return os.path.dirname(s)
+    if not s.startswith("\\\\?\\"):
+        s = os.path.abspath(s)  # as Windows reads the path to the file: '/', '..', a folder name's single trailing dot
+        if s.startswith("\\\\.\\"):
+            s = "\\\\?\\" + s[4:]
+        elif s.startswith("\\\\"):
+            s = "\\\\?\\UNC\\" + s[2:]
+        else:
+            s = "\\\\?\\" + s
+    d = s.rpartition("\\")[0]
+    return d + "\\" if d.endswith(":") else d
 
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
@@ -2106,11 +2189,12 @@ def main():
                         if len(kb) > len(kr) and kb.startswith(kr))
     # (real root, real backup) each way; --backup-dir root or above it: what root holds is input
     real_keys = [k for h in held for k in zip(folder_keys(os.path.realpath(root)), folder_keys(os.path.realpath(h)))]
-    real_dirs = {}
+    real_dirs, links = {}, set()
 
     def real(p):
         try:
             if p.is_symlink():
+                links.add(p)
                 return Originals.norm(os.path.realpath(p))
             if p.parent not in real_dirs:
                 real_dirs[p.parent] = os.path.realpath(p.parent)
@@ -2120,25 +2204,82 @@ def main():
     # and by the file number of a folder (#48): the same folder by a path the tests above read apart, such as a share
     # of this PC's disk (\\localhost\C$\x) for C:\x. A folder under root that is this run's backup or archive folder,
     # and a file whose folder a record names with its name. Each folder read once; a folder that cannot be read, or
-    # whose file system gives no number, is only compared by the tests above
-    held_ids = {i for i in map(folder_id, held) if i}
-    dir_ids = {}
+    # whose file system gives no number, is only compared by the tests above (but see unsure below)
+    # Each folder is read by its path (as before #52) and as a file in it is opened (file_folder): a folder name that
+    # ends in a space or dots ('BK ', 'BK..') is read as that folder by the second, as another by the first (#52)
+    stats = {}
 
-    def dir_id(d):
-        if d not in dir_ids:
-            dir_ids[d] = folder_id(d)
-        return dir_ids[d]
+    def stat_of(d):
+        if d not in stats:
+            stats[d] = folder_stat(d)
+        return stats[d]
+
+    def readings(d):
+        """The paths to read folder d by: d itself, and d as a file in it is opened when that is another folder."""
+        s = str(d)
+        return (s,) if os.name != "nt" or s.startswith("\\\\?\\") or not s.endswith((" ", ".")) \
+            else (s, file_folder(os.path.join(s, "x")))
+
+    ids = {}
+
+    def ids_of(d):
+        if d not in ids:
+            ids[d] = {st for st in map(stat_of, readings(d)) if isinstance(st, tuple) and st[1]}
+        return ids[d]
+    held_ids = set().union(*map(ids_of, held))
+    root_ids = ids_of(root)
+
+    moved_dirs = {}  # p.parent -> real_folder of a file in it that is not a link
+
+    def real_folder(p):
+        """p's folder with junctions and links resolved, when that is another path than p's folder; else None."""
+        if p not in links and p.parent in moved_dirs:
+            return moved_dirs[p.parent]
+        try:
+            rp = os.path.dirname(os.path.realpath(p)) if p in links else real_dirs.get(p.parent)
+        except (OSError, ValueError):
+            rp = None
+        rp = rp if rp and Originals.norm(os.path.join(rp, "x")) != Originals.norm(p.parent / "x") else None
+        if p not in links:
+            moved_dirs[p.parent] = rp
+        return rp
+
+    def real_chain(p):
+        """p's real folder and the folders that hold it, up to (not with) root: a junction under root to a folder inside
+        the backup folder, such as <root>\\J for OUT\\sub, has OUT among them, which p.parents does not (#52). Empty
+        when nothing on p's path is a link."""
+        a = real_folder(p)
+        chain = []
+        while a:
+            if ids_of(a) & root_ids:  # root, by its file number: what root holds is input, as for p.parents
+                break
+            chain.append(a)
+            up = os.path.dirname(a)
+            a = up if up != a else None
+        return chain
+
+    def upward(test):
+        """f(d): test(d) for folder d under root, else f of its parent, up to (not with) root, each folder once: the
+        first result that is not falsy, or None. What test gives for p's folders, p.parents up to root."""
+        memo = {}
+
+        def f(d):
+            todo = []
+            while d not in memo and d != root and d.parent != d:
+                todo.append(d)
+                d = d.parent
+            found = memo.get(d)
+            for t in reversed(todo):
+                found = memo[t] = test(t) or found
+            return found
+        return f
+    held_above = upward(lambda d: bool(ids_of(d) & held_ids))
 
     def same_folder(p):
-        i = dir_id(p.parent)
-        if i and originals.named_in(i, os.path.basename(Originals.norm(p))):
+        name = os.path.basename(Originals.norm(p))
+        if any(originals.named_in(i, name) for i in ids_of(p.parent)):
             return True
-        for d in p.parents:  # root and above: what root holds is input, as for real_keys
-            if d == root:
-                return False
-            if dir_id(d) in held_ids:
-                return True
-        return False
+        return bool(held_above(p.parent)) or any(ids_of(d) & held_ids for d in real_chain(p))
 
     def kept(p):
         if (any(h in p.parents for h in in_held) or (inside_keys and Originals.norm(p).startswith(inside_keys))
@@ -2148,6 +2289,23 @@ def main():
         return (r is None or r in originals.kept or originals.named_real(r)
                 or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys)
                 or same_folder(p))
+    # A run that deletes (--delete-original, --delete-dups) leaves out a file when the file numbers cannot tell its
+    # folder from this run's backup or archive folder, or from where a record names a file of its name: one of the two
+    # cannot be read, or one disk gives a number by one path and none by the other (folder_unsure: #52). Other runs, a
+    # dry run and --find-dups go on as before
+    deleting = (args.delete_original or args.delete_dups) and not report_only
+    as_read = lambda d: readings(d)[-1]  # the reading that is d as a file in it is opened
+
+    held_stats = [(h, stat_of(as_read(h))) for h in held]
+    unsure_of_folder = lambda d: next((h for h, hs in held_stats if folder_unsure(stat_of(as_read(d)), hs)), None)
+    unsure_above = upward(unsure_of_folder)
+
+    def unsure(p):
+        """The folder that p's folder cannot be told from (deleting only), or None."""
+        if not deleting:
+            return None
+        return (unsure_above(p.parent) or next(filter(None, map(unsure_of_folder, real_chain(p))), None)
+                or originals.unsure_in(stat_of(as_read(p.parent)), os.path.basename(Originals.norm(p))))
     kept_out = {p for p in videos if kept(p)}
     if kept_out:
         videos = [p for p in videos if p not in kept_out]
@@ -2156,6 +2314,16 @@ def main():
             + (f"or {arch_win} " if arch_win else "")
             + f"or where {work / ORIGINALS} names one: not converted, not checked for duplicates: "
             + ", ".join(shown[:3]) + (", ..." if len(shown) > 3 else ""))
+    unsure_of = {p: w for p, w in ((p, unsure(p)) for p in videos) if w} if deleting else {}
+    if unsure_of:
+        videos = [p for p in videos if p not in unsure_of]
+        shown = sorted(p.relative_to(root).as_posix() for p in unsure_of)
+        n, first = len(unsure_of), min(unsure_of, key=lambda p: p.relative_to(root).as_posix())
+        say(f"  {n} video file{'s' if n != 1 else ''} left out: cannot tell whether "
+            + ("its folder is" if n == 1 else "their folders are") + f" {unsure_of[first]}, where originals are kept: a "
+            "folder number cannot be read, or is read by one path and not by the other; not converted, not deleted "
+            "(give the folders by one kind of path, drive or share): " + ", ".join(shown[:3])
+            + (", ..." if len(shown) > 3 else ""))
     files = [p for p in videos if p.stat().st_size > MIN_BYTES]
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
     # handled, and the output of a conversion it records as done (a small source makes a small output)
@@ -2172,7 +2340,8 @@ def main():
         why = deleted_dups_in_use(root, work) if report_only else None
         if why:
             sys.exit(f"{why} Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
-        gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only, kept)
+        gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only,
+                         lambda p: kept(p) or bool(unsure(p)))
         if args.find_dups:
             return
         files = [p for p in files if p not in gone]

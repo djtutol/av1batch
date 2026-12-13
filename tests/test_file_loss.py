@@ -1773,5 +1773,166 @@ class DriveAndSharePath(Tmp):
                 self.assertEqual(self.sources(local), {"a.mp4"}, out)
 
 
+def ext_of(p):
+    """p (X:\\...) by its extended drive path, \\\\?\\X:\\..., which keeps a last name's trailing space or dot."""
+    return Path("\\\\?\\" + str(p))
+
+
+class MixedPathsLeftOver(DriveAndSharePath):
+    """#52: the three losses #48 left when one PC's drive path and its share are mixed. A folder whose name ends in a
+    space or dots, a junction to a folder inside the backup folder, and a folder whose file number cannot be read
+    from one of the two. Each keeps the original's bytes at the recorded path with --delete-original and
+    --delete-dups. Runs only where the administrative share reaches the temp folder, as DriveAndSharePath."""
+
+    FLAGS = ("--delete-original", "--delete-dups")
+    OTHER = BackupUnderRoot.OTHER
+
+    def test_backup_folder_name_ending_in_a_space_or_dots(self):
+        # finding 2 of PR #51's review 1: no sibling of the plain name. The first run gives the backup folder by one
+        # kind of path (an extended path, as the trailing space or dots can only be given), the next run the folder
+        # converted by the other kind, with the same --backup-dir or with the default backup
+        for name in ("BK ", "BK.."):
+            for case in ("backup by share", "root by share", "plain root, backup by share"):
+                for again in (True, False):
+                    for flag in self.FLAGS:
+                        with self.subTest(name=name, case=case, again=again, flag=flag):
+                            base = self.tmp / f"tail{name.count('.')}_{case[:5]}{again}{flag}"
+                            local = base / "Videos"
+                            self.write(local / "a.mp4", SRC_BYTES)
+                            if case == "backup by share":
+                                root, backup = ext_of(local), share_of(local / name, "long")
+                            elif case == "root by share":
+                                root, backup = share_of(local, "long"), ext_of(local / name)
+                            else:
+                                root, backup = local, share_of(local / name, "long")
+                            self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                            self.assertTrue(os.path.samefile(self.ledger(local)["a.mp4"][2],
+                                                             ext_of(local / name / "a.mp4")))
+                            code, out = self.convert(root, *(("--backup-dir", backup) if again else ()), flag)
+                            self.assertEqual(code, None, out)
+                            self.assertIn("1 video file left out as kept originals", out)
+                            self.assert_original_kept(local)
+                            self.assertEqual(self.sources(local), {"a.mp4"}, out)
+
+    def test_junction_to_a_folder_inside_the_backup_folder(self):
+        # finding 3: <root>\J is a junction to OUT\sub, OUT the backup folder outside root (or <root>\BK\sub, BK under
+        # root), and no record names the original (originals.tsv set aside). Backup by share and root by drive, and the
+        # other way round; and a dry run with that folder as --archive-dir only
+        for at in ("outside", "under root"):
+            for case in ("backup by share", "root by share"):
+                for flag in self.FLAGS + ("--dry-run",):
+                    with self.subTest(at=at, case=case, flag=flag):
+                        base = self.tmp / f"sub_{at[:3]}{case[:4]}{flag}"
+                        local = base / "Videos"
+                        out_dir = base / "OUT" if at == "outside" else local / "BK"
+                        self.write(local / "sub" / "a.mp4", SRC_BYTES)
+                        root = share_of(local, "plain") if case == "root by share" else local
+                        backup = share_of(out_dir, "plain") if case == "backup by share" else out_dir
+                        self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                        kept = out_dir / "sub" / "a.mp4"
+                        self.assertEqual(kept.read_bytes(), SRC_BYTES)
+                        ledger = local / ".av1batch" / av1batch.ORIGINALS
+                        ledger.rename(ledger.with_name("set-aside.tsv"))
+                        junction(local / "J", out_dir / "sub")
+                        where = ("--archive-dir", backup, "--dry-run") if flag == "--dry-run" \
+                            else ("--backup-dir", backup, flag)
+                        code, out = self.convert(root, *where)
+                        self.assertEqual(code, None, out)
+                        self.assertIn("1 video file left out as kept originals" if at == "outside"
+                                      else "2 video files left out as kept originals", out)
+                        self.assertEqual(kept.read_bytes(), SRC_BYTES)
+                        self.assertFalse([r for r in state_rows(local) if r[0].startswith(("J/", "BK/"))], out)
+
+    def test_junction_inside_root_is_still_input(self):
+        # the root exception, as for a path: a junction under root to another folder under root, the backup folder
+        # outside root by share, or root's parent folder (what root holds is input). Dry runs: nothing is written
+        for backup_at in ("outside", "parent"):
+            with self.subTest(backup=backup_at):
+                base = self.tmp / f"inroot_{backup_at}"
+                local = base / "Videos"
+                self.write(local / "sub" / "a.mp4", SRC_BYTES)
+                self.write(local / "b.mp4", self.OTHER)
+                junction(local / "J", local / "sub")
+                backup = share_of(base / "OUT" if backup_at == "outside" else base, "plain")
+                code, out = self.convert(local, "--backup-dir", backup, "--delete-original", "--dry-run")
+                self.assertEqual(code, None, out)
+                self.assertNotIn("left out", out)
+                self.assertIn("3 files to process", out)
+
+    def unreadable(self, folder, how):
+        """os.stat made to fail (how 'denied') or give no file number ('no number') for folder by the share, in
+        both spellings; any other path, folder by its drive path included, is read as it is."""
+        real_stat = os.stat
+        target = os.path.normcase(str(share_of(folder, "plain")))
+
+        def stat(p, *a, **kw):
+            s = os.path.normcase(os.fspath(p)).rstrip("\\")
+            if s.startswith("\\\\?\\unc\\"):
+                s = "\\\\" + s[8:]
+            if s == target:
+                if how == "denied":
+                    raise PermissionError(13, "Access is denied", os.fspath(p))
+                st = real_stat(p, *a, **kw)
+                return os.stat_result((st.st_mode, 0, st.st_dev) + tuple(st)[3:10])
+            return real_stat(p, *a, **kw)
+        return mock.patch.object(av1batch.os, "stat", stat)
+
+    def test_share_folder_number_unreadable(self):
+        # finding 4: after a real first backup, the next run cannot read BK's file number by the share (no access, or a
+        # file system that gives none) while it reads it by the drive path. The backup folder by share and root by
+        # drive, and the other way round. The original is not deleted, and a line says why
+        for case in ("backup by share", "root by share"):
+            for how in ("denied", "no number"):
+                for flag in self.FLAGS:
+                    with self.subTest(case=case, how=how, flag=flag):
+                        local = self.tmp / f"unread_{case[:4]}{how.replace(' ', '')}{flag}" / "Videos"
+                        self.write(local / "a.mp4", SRC_BYTES)
+                        root = share_of(local, "plain") if case == "root by share" else local
+                        backup = local / "BK" if case == "root by share" else share_of(local / "BK", "plain")
+                        self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                        with self.unreadable(local / "BK", how):
+                            code, out = self.convert(root, "--backup-dir", backup, flag)
+                        self.assertEqual(code, None, out)
+                        self.assertIn("1 video file left out: cannot tell whether its folder", out)
+                        self.assert_original_kept(local)
+                        self.assertEqual(self.sources(local), {"a.mp4"}, out)
+
+    def test_share_folder_number_unreadable_as_before_without_a_delete(self):
+        # the same folders, without a delete: a run with the backup and a dry run go on as before #52 (no new line)
+        for how in ("denied", "no number"):
+            for extra in (("--dry-run",), ("--dry-run", "--delete-original"), ("--find-dups",)):
+                with self.subTest(how=how, extra=extra):
+                    local = self.tmp / f"asbefore_{how.replace(' ', '')}{len(extra)}{extra[-1]}" / "Videos"
+                    self.write(local / "a.mp4", SRC_BYTES)
+                    backup = share_of(local / "BK", "plain")
+                    self.assertEqual(self.convert(local, "--backup-dir", backup)[0], None)
+                    with self.unreadable(local / "BK", how):
+                        code, out = self.convert(local, "--backup-dir", backup, *extra)
+                    self.assertEqual(code, None, out)
+                    self.assertNotIn("cannot tell whether", out)
+                    self.assert_original_kept(local)
+
+    def test_no_file_numbers_anywhere_as_before(self):
+        # a file system that gives no file number to any folder (both the folder converted and its backup folder by
+        # the drive path): compared by path as before, nothing new is left out, and the new file is converted
+        local = self.tmp / "nonumbers" / "Videos"
+        self.write(local / "a.mp4", SRC_BYTES)
+        backup = local / "BK"
+        self.assertEqual(self.convert(local, "--backup-dir", backup)[0], None)
+        self.write(local / "new.mp4", self.OTHER)
+        real_stat = os.stat
+
+        def stat(p, *a, **kw):
+            st = real_stat(p, *a, **kw)
+            return os.stat_result((st.st_mode, 0, st.st_dev) + tuple(st)[3:10]) if os.path.isdir(p) else st
+        with mock.patch.object(av1batch.os, "stat", stat):
+            code, out = self.convert(local, "--backup-dir", backup, "--delete-original")
+        self.assertEqual(code, None, out)
+        self.assertNotIn("cannot tell whether", out)
+        self.assertIn("1 files to process", out)
+        self.assert_original_kept(local)
+        self.assertEqual(self.sources(local), {"a.mp4", "new.mp4"}, out)
+
+
 if __name__ == "__main__":
     unittest.main()

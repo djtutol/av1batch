@@ -35,20 +35,22 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   gives as where an original is kept or archived to (`backup` or `archive`, any row, by path alone; for a set-aside name, its name without the suffix too).
   Junction and link paths are resolved: a video whose real location is one of those is left out, and so is one whose real location cannot be found
   (checked: a junction to the backup folder itself, and a backup folder that is itself a junction, with the root and the backup folder written the same way;
-  with a drive path and a share mixed, a junction straight to a folder inside the backup or archive folder is not found).
+  a junction straight to a folder inside the backup or archive folder, also with a drive path and a share mixed and no record row: the folders above its real location are compared by number, up to the root).
   It says so at its start (`N video file(s) left out as kept originals, ...: <first names>`).
   Such a file is not converted, not deleted by `--delete-original`, and never chosen as a copy to delete by `--find-dups` or `--delete-dups`
   (nor an output `state.tsv` finds in such a place for a file converted twice).
   Exception: with `--backup-dir` (or `--archive-dir`) the root itself or a folder above it, plain input under the root is not left out.
   Windows paths are compared with `\\?\C:\...`, `\\.\C:\...` and `\\?\UNC\...` taken as `C:\...` and `\\server\...`, so writing one side that way changes nothing;
-  a backup folder named with a trailing space or two dots (`BK `, `BK..`, only reachable as `\\?\...`) has its videos left out when the root and it are both drive paths or both shares;
+  a backup folder named with a trailing space or two dots (`BK `, `BK..`, only reachable as `\\?\...`) has its videos left out, also when one is given as a drive path and the other as a share (its number read as a file in it is opened; then that folder only, not the neighbours below);
   with the root written plainly, giving `BK` or `BK ` leaves out `BK`, `BK ` and `BK..`; with the root written `\\?\...`, giving `BK ` leaves out `BK` too, giving `BK` leaves out `BK` only.
   A single trailing dot (`BK.`) is compared as `BK`.
   One folder written as `C:\...` and as a share of the same PC (`\\localhost\C$\...`) is found by the folder's file number (checked with
-  `\\localhost\C$` for plain folder names); a folder whose number cannot be read gets the path tests only.
-  Mixing the two is safe only where folder numbers compare exactly: with a folder name ending in a space or dots, a junction straight to a folder
-  inside the backup or archive folder, or a share whose folder number cannot be read, a backed-up original can be input again and deleted
-  (a limit earlier versions had too). Then tell the user to keep one way of writing the paths and, before `--delete-original` or `--delete-dups`,
+  `\\localhost\C$`); a folder whose number cannot be read gets the path tests only, except in a run that deletes:
+  `--delete-original` and `--delete-dups` leave out a video whose folder cannot be told by number from the backup or archive folder or a recorded
+  folder of its name (one side unreadable, or one volume numbered by one path and 0 by the other), and say so in one line
+  (`N video file(s) left out: cannot tell whether its folder is <folder>, where originals are kept: ...`); `--dry-run` and `--find-dups` do not show it.
+  A missing folder, another volume, and a file system with no numbers on either side are told apart as before.
+  Still tell the user to keep one way of writing the paths and, when they were mixed, before `--delete-original` or `--delete-dups`,
   to check with `--dry-run` and `--find-dups` that the backed-up originals are left out.
   Not checked: a share of another PC, a mapped network drive mixed with its share path, a volume GUID path: tell the user to write such a folder one way only.
   A new video at a path an old record names, or a plain video in this run's backup or archive folder, is left out too:
