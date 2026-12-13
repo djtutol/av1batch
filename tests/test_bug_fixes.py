@@ -152,7 +152,8 @@ class FakeChild:
             os.write(out, self.output)
         elif out not in (None, subprocess.DEVNULL):
             out.write(self.output)
-        self.pid, self.ready = 4321, Path(kw["env"][av1batch.DETACHED_ENV])
+        token = kw["env"][av1batch.DETACHED_ENV]  # the run builds its ready file from the token, in its root
+        self.pid, self.ready = 4321, av1batch.ready_path(Path(cmd[2]).resolve() / ".av1batch", token)
         return self
 
     def poll(self):
@@ -172,7 +173,7 @@ class Detach(Run):
         self.root = self.tmp / "My Videos"
         self.root.mkdir()
 
-    def detach(self, *argv, child=None, start_secs=60):
+    def detach(self, *argv, child=None, start_secs=60, env_value=None):
         child = child or FakeChild(ready_at=0)
         out = io.StringIO()
         with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]), \
@@ -180,6 +181,8 @@ class Detach(Run):
                 mock.patch.multiple(av1batch, DETACH_START_SECS=start_secs, DETACH_POLL_SECS=0), \
                 mock.patch.dict(os.environ), redirect_stdout(out):
             os.environ.pop(av1batch.DETACHED_ENV, None)
+            if env_value is not None:
+                os.environ[av1batch.DETACHED_ENV] = env_value
             try:
                 code = av1batch.main()
             except SystemExit as e:
@@ -194,9 +197,9 @@ class Detach(Run):
         self.assertEqual(cmd[1], str(REPO / "av1batch.py"))
         self.assertEqual(cmd[2:], [str(self.root), "--delete-original", "--detach"])  # never split, never quoted
         self.assertNotIn("shell", kw)
-        ready = Path(kw["env"][av1batch.DETACHED_ENV])
-        self.assertEqual(ready.parent, self.root / ".av1batch")
-        self.assertFalse(ready.exists())  # read and removed
+        token = kw["env"][av1batch.DETACHED_ENV]
+        self.assertRegex(token, r"^[0-9a-f]{12}$")  # a token, never a path
+        self.assertFalse(av1batch.ready_path(self.root / ".av1batch", token).exists())  # read and removed
         self.assertIs(kw["stdin"], subprocess.DEVNULL)
         if os.name == "nt":
             for flag in (subprocess.CREATE_NEW_PROCESS_GROUP, subprocess.CREATE_NO_WINDOW):
@@ -263,17 +266,57 @@ class Detach(Run):
             self.assertEqual(sorted(int(l.split()[1]) for l in lines if l.startswith(name + " ")), list(range(50)))
 
     def test_background_run_creates_the_ready_file_only_once_it_holds_the_lock(self):
-        ready = self.root / ".av1batch" / "detach-test.ready"
-        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: str(ready)}):
+        token = "0123456789ab"
+        ready = av1batch.ready_path(self.root / ".av1batch", token)
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
             self.assertIsNone(self.main(self.root, *CONV, "--detach"))
-        self.assertEqual(ready.read_text(encoding="utf-8").split(), [str(os.getpid())])
+        self.assertEqual(ready.read_text(encoding="ascii"), f"{os.getpid()}\n")
         ready.unlink()
         lock = open(av1batch.lock_path(self.root.resolve()), "w")  # another run holds the root
         self.addCleanup(lock.close)
         hold(lock)
-        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: str(ready)}):
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
             self.assertIn("Another av1batch run", str(self.main(self.root, *CONV, "--detach")))
         self.assertFalse(ready.exists())
+
+    def test_path_in_the_variable_never_changes_that_file(self):
+        """#20 review round 2: the variable set to the path of an existing video (and a .tmp beside it) in a run
+        without --detach. Before, the video became the run's PID and was gone; now the variable is ignored."""
+        clip = self.write(self.root / "clip.mp4", SRC_BYTES)
+        side = self.write(self.root / "clip.mp4.tmp", b"another file")
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: str(clip)}):
+            self.assertIsNone(self.main(self.root, *CONV))
+        backup = self.root.with_name("My Videos_orig") / "clip.mp4"
+        self.assertEqual(backup.read_bytes(), SRC_BYTES)  # converted, and the original backed up whole
+        self.assertEqual(side.read_bytes(), b"another file")
+        self.assertEqual(list((self.root / ".av1batch").glob("detach-*")), [])
+
+    def test_token_without_detach_writes_nothing(self):
+        token = "0123456789ab"
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
+            self.assertIsNone(self.main(self.root, *CONV))
+        self.assertEqual(list((self.root / ".av1batch").glob("detach-*")), [])
+
+    def test_old_value_1_with_detach_leaves_files_named_1_alone(self):
+        """#20 review round 2: the old internal value '1' with --detach touched '1' and '1.tmp' in the working
+        folder. Now it is not a token: this run starts its own background run, and those files stay as they are."""
+        cwd = self.tmp / "work dir"
+        one, one_tmp = self.write(cwd / "1", b"file one"), self.write(cwd / "1.tmp", b"file one tmp")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(cwd)
+        code, child = self.detach(self.root, "--detach", env_value="1")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(child.calls), 1)  # it started a background run of its own, with a fresh token
+        self.assertRegex(child.calls[0][1]["env"][av1batch.DETACHED_ENV], r"^[0-9a-f]{12}$")
+        self.assertEqual((one.read_bytes(), one_tmp.read_bytes()), (b"file one", b"file one tmp"))
+
+    def test_existing_ready_file_is_neither_written_over_nor_removed(self):
+        token = "0123456789ab"
+        ready = self.write(av1batch.ready_path(self.root / ".av1batch", token), b"not ours")
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
+            self.assertIsNone(self.main(self.root, *CONV, "--detach"))
+        self.assertEqual(ready.read_bytes(), b"not ours")
+        self.assertIn("cannot create the --detach start signal", self.log())
 
     def test_detach_is_only_for_a_folder_conversion(self):
         for extra in (("--dry-run",), ("--find-dups",)):

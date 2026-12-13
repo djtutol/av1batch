@@ -32,8 +32,11 @@ FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe
 # exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
 # 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; 130 interrupted (Ctrl+C)
 FAILED_EXIT = 3
-# set in the background copy of a run that --detach starts: the file it creates once it holds the root's lock
+# set in the background copy of a run that --detach starts: a token, never a path. Once it holds the root's lock,
+# that run creates <root>/.av1batch/detach-<token>.ready (a new file only). A value of another form is ignored,
+# and a run without --detach ignores it whatever it is
 DETACHED_ENV = "AV1BATCH_DETACHED"
+DETACH_TOKEN = re.compile(r"[0-9a-f]{12}")
 # --detach waits this long for that file (the encoder test before the lock takes up to a minute per encoder)
 DETACH_START_SECS = 300
 DETACH_POLL_SECS = 0.2
@@ -1324,7 +1327,7 @@ def append_fd(path):
 def detach(root):
     """--detach: start this same command again in the background, apart from this terminal and session, with its
     output appended to <root>/.av1batch/run.out, and wait until it says it holds the root's lock and has opened
-    its log (a ready file named in DETACHED_ENV), or ends. The arguments go to it as a list, never through a
+    its log (the ready file of the token in DETACHED_ENV), or ends. The arguments go to it as a list, never through a
     shell, so a path with spaces stays one argument. Returns the exit code: 0 when the run holds the lock and is
     converting (not that the conversion will succeed); the run's own code when it ended first (another run, no
     encoder) or finished already; 1 when it did not confirm its start within DETACH_START_SECS."""
@@ -1334,11 +1337,14 @@ def detach(root):
     work = root / ".av1batch"
     work.mkdir(parents=True, exist_ok=True)
     out_path, log = work / "run.out", work / "av1batch.log"
-    token = secrets.token_hex(6)  # this run's header in run.out, and its ready file: never an earlier run's
-    ready = work / f"detach-{token}.ready"
+    while True:  # this run's header in run.out, and its ready file: never an earlier run's
+        token = secrets.token_hex(6)
+        ready = ready_path(work, token)
+        if not os.path.lexists(ready):
+            break
     cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
     # the run's output file is UTF-8 whatever the console code page, so file names in any language stay readable
-    env = dict(os.environ, **{DETACHED_ENV: str(ready), "PYTHONIOENCODING": "utf-8"})
+    env = dict(os.environ, **{DETACHED_ENV: token, "PYTHONIOENCODING": "utf-8"})
     if os.name == "nt":
         # its own hidden console: closing this terminal does not end it, Ctrl+C here does not reach it, and
         # the ffmpeg it starts opens no window. Leaving this terminal's job, where the job allows it, keeps a
@@ -1370,18 +1376,14 @@ def detach(root):
         awake = ", caffeinate keeps the Mac awake until it ends"
     deadline = time.monotonic() + DETACH_START_SECS
     while True:
-        started = ready.exists()
+        pid = read_ready(ready)  # the run itself (behind a venv launcher too)
         rc = p.poll()
-        if started or rc is not None or time.monotonic() > deadline:
+        if pid or rc is not None or time.monotonic() > deadline:
             break
         time.sleep(DETACH_POLL_SECS)
-    started = started or ready.exists()  # it may have started and finished between the two checks
-    if started:
-        try:
-            pid = int(ready.read_text(encoding="utf-8").split()[0])  # the run itself (behind a venv launcher too)
-        except (OSError, ValueError, IndexError):
-            pid = p.pid
-        ready.unlink(missing_ok=True)
+    pid = pid or read_ready(ready)  # it may have started and finished between the two checks
+    if pid:
+        ready.unlink(missing_ok=True)  # made by the run for this token, which no file had before it started
         if rc is None:
             say(f"Started in the background: PID {pid}{awake}. It holds the lock on this folder and is converting; "
                 "it keeps going when this terminal or session closes.")
@@ -1402,6 +1404,20 @@ def detach(root):
     for line in detach_output(out_path, header)[-15:]:
         say("    " + line)
     return rc
+
+
+def ready_path(work, token):
+    """The ready file of a run --detach started, in the root's own state folder."""
+    return work / f"detach-{token}.ready"
+
+
+def read_ready(ready):
+    """The PID in a whole ready file ('<pid>' and a newline), else None (not there yet, or being written)."""
+    try:
+        text = ready.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return int(text) if re.fullmatch(r"\d+\n", text) else None
 
 
 def detach_output(out_path, header):
@@ -1504,7 +1520,10 @@ def main():
         sys.exit(trial(args, src, out_dir, dry=args.dry_run))
     if args.root is None:
         ap.error("the following arguments are required: root (or --try FILE)")
-    detached = os.environ.pop(DETACHED_ENV, "")  # the ready file of a run --detach started (not for ffmpeg)
+    token = os.environ.pop(DETACHED_ENV, "")  # (not passed on to ffmpeg)
+    # a run --detach started: it has --detach and a token of the form detach() makes. Anything else is ignored: a
+    # run with --detach then starts its own background run, and one without it writes no ready file at all
+    detached = bool(args.detach and DETACH_TOKEN.fullmatch(token))
     if args.detach and not detached:
         if not args.root.is_dir():
             ap.error(f"--detach: not a folder: {args.root}")
@@ -1547,9 +1566,17 @@ def main():
             + f" max_ratio={args.max_ratio} skip_codec={','.join(sorted(skip_codecs)) or '-'}")
         say(f"    encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
         say(f"    backup_dir={backup}")
-        if detached:  # tell --detach this run holds the lock and has its log: written whole, then renamed
-            Path(detached + ".tmp").write_text(f"{os.getpid()}\n", encoding="utf-8")
-            os.replace(detached + ".tmp", detached)
+        if detached:  # tell --detach this run holds the lock and has its log
+            ready = ready_path(work, token)
+            try:  # a new file only: an existing file of that name is neither written over nor removed
+                fd = os.open(ready, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+            except OSError as e:
+                say(f"    note: cannot create the --detach start signal {ready}: {e}")
+            else:
+                try:
+                    os.write(fd, f"{os.getpid()}\n".encode())  # one small write; read_ready waits for the newline
+                finally:
+                    os.close(fd)
 
     originals = Originals(work)  # only read here; written when an original moves
     if not report_only:  # a dry run must not touch the temp output of a run in progress
