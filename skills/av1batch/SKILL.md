@@ -27,7 +27,7 @@ If Python, ffmpeg or an encoder is missing, or the user asks about encoders or G
 | a folder converted or made smaller | `python3 <script> "<root>" --dry-run` first | "Run a folder" below |
 | to know how a run is going, what it saved, what failed | read the log and `state.tsv` | `references/progress.md` |
 | to stop a run after the current file | create the empty file `<root>/.av1batch/STOP` | |
-| to resume a stopped run | run the same command again; finished files are skipped | |
+| to resume a stopped run | run the same command again; finished files are skipped | failed files run again only with `--retry-failed` |
 | to end a run at once | send an interrupt (Ctrl+C) or kill it by its PID only | safety rules below |
 | an original back, or to know where it is | look it up in `originals.tsv` | `references/originals.md` |
 | duplicate videos found or removed | `python3 <script> "<root>" --find-dups` | `references/duplicates.md` |

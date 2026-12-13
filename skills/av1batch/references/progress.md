@@ -18,7 +18,7 @@ Status values:
 - `skip_ratio`: not worth it.
 - `skip_noprobe`: unreadable.
 - `skip_conflict`: the output name is taken.
-- `fail`: retried with `--retry-failed`.
+- `fail`: failed. A later run retries it only with `--retry-failed`.
 - `dup_deleted`: removed as a duplicate.
 
 To summarize:
