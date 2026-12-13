@@ -5,7 +5,7 @@ for Claude Code and Codex CLI.
 ffmpeg/ffprobe are replaced by stubs; nothing is installed and no client configuration is touched.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import hashlib, io, json, os, shutil, subprocess, sys, unittest
+import hashlib, io, json, os, re, shutil, subprocess, sys, unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -246,14 +246,41 @@ class SetupWindows(Tmp):
     def tool(self, name, line):
         (self.bin / (name + ".cmd")).write_text(f"@echo {line}\r\n", encoding="ascii")
 
-    def run_setup(self, *args):
+    def run_setup(self, *args, script=SCRIPTS / "setup-windows.ps1", cwd=None):
         env = {k: v for k, v in os.environ.items() if k.upper() not in ("PATH", "AV1BATCH_FFDIR")}
         system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
         env.update(PATH=f"{self.bin};{system}", AV1BATCH_WINGET=str(self.winget))
         r = subprocess.run([shutil.which("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                            str(SCRIPTS / "setup-windows.ps1"), *args], env=env, capture_output=True, text=True,
-                           timeout=120)
+                            str(script), *args], env=env, capture_output=True, text=True, timeout=120, cwd=cwd)
         return r.returncode, r.stdout
+
+    def printed_paths(self, out):
+        """The quoted file paths in the commands the check printed (install, then encoder check)."""
+        return [Path(p) for p in re.findall(r'-File "([^"]+)" -Install| "([^"]+)" --check-encoder', out)
+                for p in p if p]
+
+    def test_printed_commands_name_files_that_exist(self):
+        """#11 review finding 1: the commands the check prints name both files by full path, from the repository
+        folder (started as the README says) and from a copy of the skill folder alone
+        in a path with spaces, so they work as printed wherever they are run."""
+        copy = self.tmp / "copied skill" / "av1batch"
+        shutil.copytree(REPO / "skills" / "av1batch", copy, ignore=shutil.ignore_patterns("__pycache__"))
+        for where, script, cwd in (("repository", Path("skills") / "av1batch" / "scripts" / "setup-windows.ps1", REPO),
+                                   ("skill copy", Path("scripts") / "setup-windows.ps1", copy)):
+            with self.subTest(where=where):
+                for f in self.bin.iterdir():
+                    f.unlink()
+                here = (cwd / script).resolve()
+                code, out = self.run_setup(script=script, cwd=cwd)  # missing tools: prints the install command
+                self.assertEqual(code, 1, out)
+                self.assertEqual(self.printed_paths(out), [here], out)
+                self.tool("python", "3.12")
+                self.tool("ffmpeg", " V....D libsvtav1  SVT-AV1")
+                self.tool("ffprobe", "ffprobe version 7")
+                code, out = self.run_setup(script=script, cwd=cwd)  # all there: prints the encoder check
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.printed_paths(out), [here.parent / "av1batch.py"], out)
+                self.assertTrue((here.parent / "av1batch.py").is_file())
 
     def installed(self):
         return self.calls.read_text().split() if self.calls.exists() else []
@@ -269,6 +296,7 @@ class SetupWindows(Tmp):
         self.tool("python", "3.11")
         code, out = self.run_setup("-Install")
         self.assertEqual(code, 0, out)
+        self.assertEqual(self.printed_paths(out), [SCRIPTS / "av1batch.py"], out)  # in the "Done." line
         self.assertNotIn("Python.Python.3.12", self.installed())
         self.assertIn("Gyan.FFmpeg", self.installed())
         self.assertIn("--accept-package-agreements", self.installed())
