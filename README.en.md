@@ -81,17 +81,17 @@ Once the one-file trial looks good. `D:\Videos` stands for your folder. Nothing 
    ```
    `output:` is the converted file and `original:` is where the original went. For example `D:\Videos\sub\clip.mp4` becomes the output `D:\Videos\sub\clip.mkv`, with the original at `D:\Videos_orig\sub\clip.mp4`. Read the `Space this run` block below: while the original is kept on the same drive, free space goes *down* by the output's size.
 4. Play the output. To undo, see [Restore an original](#restore-an-original).
-5. Run the whole folder in its own window. Originals still go to `D:\Videos_orig`.
+5. Run the whole folder in the background. Originals still go to `D:\Videos_orig`.
    ```powershell
-   Start-Process python -ArgumentList 'av1batch.py','D:\Videos' `
-     -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized
+   python av1batch.py D:\Videos --detach
    ```
-   To free the space, decide yourself once you have checked the outputs: adding `'--delete-original'` to `-ArgumentList` deletes each verified original (VR originals are still kept). This cannot be undone.
+   `--detach` starts the conversion as a background process apart from the terminal, prints its PID and where the log (`<folder>\.av1batch\av1batch.log`) and its output file (`<folder>\.av1batch\run.out`) are, and returns at once. It keeps going when the terminal closes, and a path with spaces needs only one pair of quotes, as in `'D:\My Videos'`. If the run ends at once (another run on the folder, no encoder), it shows that output and exit code instead.
+   To free the space, decide yourself once you have checked the outputs: adding `--delete-original` deletes each verified original (VR originals are still kept). This cannot be undone.
 
 - Stop after the current file: `New-Item D:\Videos\.av1batch\STOP`. Resume: run the same command again.
 - Progress: `Get-Content D:\Videos\.av1batch\av1batch.log -Tail 20 -Wait`.
 
-Linux, WSL and macOS work the same with `python3` and paths such as `/mnt/d/Videos`; detach long runs with `setsid nohup python3 av1batch.py /mnt/d/Videos > run_all.out 2>&1 &` (macOS: `nohup caffeinate -i python3 ...`). Add `--delete-original` only when you have chosen to.
+Linux, WSL and macOS work the same with `python3` and paths such as `/mnt/d/Videos`; start long runs in the background the same way, `python3 av1batch.py /mnt/d/Videos --detach` (on macOS it also keeps the Mac awake until the run ends). Add `--delete-original` only when you have chosen to.
 
 ## Restore an original
 
@@ -196,5 +196,6 @@ The log line `VR by name (<name>)` or `VR by resolution (<w>x<h>)` says which ru
 | `--try FILE` | - | convert only this file into a new file in an `av1batch-trial` folder beside it (`--trial-dir DIR` for another folder); the original and every other file stay as they are, no state folder is made. With `--dry-run` it writes nothing and only shows the output name it would use |
 | `--check-encoder` | off | test both encoders, show which one `auto` picks and how to fix a failure, then exit; needs no folder |
 | `--collect-vr` | off | after the last file of a VR group spread over several folders, move the group into one folder. Without it, no file changes folder |
+| `--detach` | off | start the conversion in the background, apart from the terminal and session, print its PID and where its log and output file (`<folder>/.av1batch/run.out`) are, and return. On macOS it keeps the Mac awake until the run ends. Not with `--dry-run`, `--find-dups` or `--try` |
 
 All other options are listed in the [Korean README](README.md#옵션).

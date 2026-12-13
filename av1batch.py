@@ -6,7 +6,7 @@ duration, audio count, size ratio) -> move original to backup dir (or delete
 with --delete-original) -> rename result to <name>.mkv (mtime preserved).
 Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
 """
-import argparse, base64, collections, hashlib, json, ntpath, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, hashlib, json, ntpath, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
 try:
     import fcntl
 except ImportError:  # Windows
@@ -32,6 +32,8 @@ FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe
 # exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
 # 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; 130 interrupted (Ctrl+C)
 FAILED_EXIT = 3
+DETACHED_ENV = "AV1BATCH_DETACHED"  # set in the background copy of a run that --detach starts
+DETACH_CHECK_SECS = 5  # --detach watches the background run this long, to report a run that could not start
 
 
 def probe(path):
@@ -1275,6 +1277,67 @@ class Space:
         return lines
 
 
+def detach(root):
+    """--detach: start this same command again in the background, apart from this terminal and session, with its
+    output appended to <root>/.av1batch/run.out, and say where that and the log are and its PID. The arguments go
+    to it as a list, never through a shell, so a path with spaces stays one argument. Returns the exit code: 0
+    when the run is going; the run's own code when it ended within DETACH_CHECK_SECS (another run, no encoder)."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    work = root / ".av1batch"
+    work.mkdir(parents=True, exist_ok=True)
+    out_path, log = work / "run.out", work / "av1batch.log"
+    cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
+    # the run's output file is UTF-8 whatever the console code page, so file names in any language stay readable
+    env = dict(os.environ, **{DETACHED_ENV: "1", "PYTHONIOENCODING": "utf-8"})
+    if os.name == "nt":
+        # its own hidden console: closing this terminal does not end it, Ctrl+C here does not reach it, and
+        # the ffmpeg it starts opens no window. Leaving this terminal's job, where the job allows it, keeps a
+        # job that ends with the terminal from ending the run too
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        tries = [{"creationflags": flags | subprocess.CREATE_BREAKAWAY_FROM_JOB}, {"creationflags": flags}]
+    else:
+        tries = [{"start_new_session": True}]  # setsid: no terminal, so closing it (SIGHUP) does not end the run
+    shown = subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
+    with open(out_path, "ab") as out:
+        out.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} --detach: {shown}\n".encode())
+        out.flush()
+        start = out.tell()
+        for i, kw in enumerate(tries):
+            try:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env,
+                                     **kw)
+                break
+            except OSError:
+                if i == len(tries) - 1:
+                    raise
+    awake = ""
+    if sys.platform == "darwin" and shutil.which("caffeinate"):
+        # keeps the Mac from idle sleep until the run ends (-w: then caffeinate ends too)
+        subprocess.Popen(["caffeinate", "-i", "-w", str(p.pid)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        awake = ", caffeinate keeps the Mac awake until it ends"
+    deadline = time.monotonic() + DETACH_CHECK_SECS
+    while p.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.2)
+    rc = p.poll()
+    if rc is None:
+        say(f"Started in the background: PID {p.pid}{awake}. It keeps going when this terminal or session closes.")
+        say(f"    log:    {log}")
+        say(f"    output: {out_path}")
+        say(f"    stop after the current file: create {work / 'STOP'}")
+        return 0
+    with open(out_path, "rb") as f:
+        f.seek(start)
+        lines = f.read().decode("utf-8", errors="replace").replace("\r", "\n").splitlines()
+    say(f"The background run already ended, exit code {rc}. Its output ({out_path}):")
+    # (a run already going on this root appends to the same file: its ffmpeg progress lines are left out)
+    for line in [l for l in lines if l.strip() and not l.strip().startswith("frame=")][-15:]:
+        say("    " + line)
+    return rc
+
+
 class Archiver:
     """Runs archive_backups in the background, one pass at a time."""
 
@@ -1340,7 +1403,14 @@ def main():
     ap.add_argument("--collect-vr", action="store_true",
                     help="when the last file of a VR group spread over several folders is done, move the group's "
                          "files into one folder (off by default: files stay where they are)")
+    ap.add_argument("--detach", action="store_true",
+                    help="start the conversion in the background, apart from this terminal and session, and return; "
+                         "prints its PID and where its log and output (<root>/.av1batch/run.out) are. "
+                         "On macOS it also keeps the machine awake until the run ends")
     args = ap.parse_args()
+    if args.detach and (args.check_encoder or args.trial or args.dry_run or args.find_dups):
+        ap.error("--detach starts a folder conversion in the background; "
+                 "leave out --check-encoder, --try, --dry-run and --find-dups")
     if args.check_encoder:
         sys.exit(check_encoders())
     if args.trial:
@@ -1359,6 +1429,10 @@ def main():
         sys.exit(trial(args, src, out_dir, dry=args.dry_run))
     if args.root is None:
         ap.error("the following arguments are required: root (or --try FILE)")
+    if args.detach and not os.environ.get(DETACHED_ENV):
+        if not args.root.is_dir():
+            ap.error(f"--detach: not a folder: {args.root}")
+        sys.exit(detach(args.root.resolve()))
     report_only = args.dry_run or args.find_dups
     # report-only runs go by the build's encoder list: no test encode, so they stay quick
     args.encoder, encoder_why, encoder_notes = choose_encoder(args.encoder, test=not report_only)
@@ -1394,7 +1468,7 @@ def main():
         except OSError:
             sys.exit(f"Another av1batch run is already working on {root}.")
         RUN_LOG = work / "av1batch.log"
-        say(f"=== run start: {' '.join(sys.argv[1:])}")
+        say(f"=== run start (pid {os.getpid()}): {' '.join(sys.argv[1:])}")
         say(f"    encoder={args.encoder} " + (f"cq={args.cq} preset 4k={args.nv_preset_4k} fhd-and-below={args.nv_preset}" if args.encoder == "nvenc" else f"crf={args.crf} preset={args.preset}")
             + f" max_ratio={args.max_ratio} skip_codec={','.join(sorted(skip_codecs)) or '-'}")
         say(f"    encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))

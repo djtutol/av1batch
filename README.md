@@ -88,12 +88,12 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
    ```
    끝에 나오는 `output:` 이 변환본, `original:` 이 옮겨 둔 원본입니다. 예를 들어 `D:\Videos\sub\clip.mp4` 는 변환본 `D:\Videos\sub\clip.mkv`, 원본 `D:\Videos_orig\sub\clip.mp4` 가 됩니다. 마지막의 `Space this run` 은 [공간 변화 읽기](#공간-변화-읽기)를 보세요. 원본을 같은 드라이브에 보관하는 동안에는 여유 공간이 오히려 변환본 크기만큼 줄어듭니다.
 4. 변환본을 재생해 봅니다. 마음에 들지 않으면 원본을 되돌립니다. 아래 [원본 되돌리기](#원본-되돌리기)를 참고하세요.
-5. 괜찮으면 전체를 별도 창에서 돌립니다. 이때도 원본은 `D:\Videos_orig` 로 옮겨질 뿐 지워지지 않습니다.
+5. 괜찮으면 전체를 백그라운드로 돌립니다. 이때도 원본은 `D:\Videos_orig` 로 옮겨질 뿐 지워지지 않습니다.
    ```powershell
-   Start-Process python -ArgumentList 'av1batch.py','D:\Videos' `
-     -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized
+   python av1batch.py D:\Videos --detach
    ```
-   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요. `'--delete-original'` 을 `-ArgumentList` 에 더하면 검증을 통과한 원본을 지웁니다(VR 원본은 그래도 보존). 되돌릴 수 없습니다.
+   `--detach` 는 변환을 터미널과 떨어진 백그라운드 프로세스로 띄우고, PID 와 로그(`<폴더>\.av1batch\av1batch.log`)·출력 파일(`<폴더>\.av1batch\run.out`) 위치를 보여 준 뒤 바로 돌아옵니다. 터미널을 닫아도 계속 돌고, 경로에 공백이 있으면 `'D:\My Videos'` 처럼 따옴표로 한 번만 감싸면 됩니다. 같은 폴더의 다른 실행이 있거나 인코더가 없어 바로 끝나면 그 출력과 종료 코드를 대신 보여 줍니다.
+   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요. `--delete-original` 을 더하면 검증을 통과한 원본을 지웁니다(VR 원본은 그래도 보존). 되돌릴 수 없습니다.
 
 ### 원본 되돌리기
 
@@ -187,12 +187,11 @@ PowerShell 에서 진행합니다.
    # $env:AV1BATCH_FFDIR = "C:\ffmpeg\bin"               # ffmpeg 가 PATH 에 없을 때만
    python av1batch.py D:\Videos --dry-run
    ```
-6. 오래 걸리는 변환은 별도 창에서 돌립니다. 원본은 `D:\Videos_orig` 로 옮겨집니다.
+6. 오래 걸리는 변환은 백그라운드로 돌립니다(`--detach`: 터미널을 닫아도 계속 돌고, PID 와 로그 위치를 보여 준 뒤 바로 돌아옴). 원본은 `D:\Videos_orig` 로 옮겨집니다.
    ```powershell
-   Start-Process python -ArgumentList 'av1batch.py','D:\Videos' `
-     -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized
+   python av1batch.py D:\Videos --detach
    ```
-   - 원본을 지우려면 변환본을 확인한 뒤 `'--delete-original'` 을 `-ArgumentList` 에 직접 더합니다.
+   - 원본을 지우려면 변환본을 확인한 뒤 `--delete-original` 을 직접 더합니다.
    - 멈추려면 `New-Item D:\Videos\.av1batch\STOP` 을 실행합니다. 현재 파일까지 처리하고 멈춥니다.
    - 진행 상황은 `Get-Content D:\Videos\.av1batch\av1batch.log -Tail 20 -Wait` 로 봅니다.
 
@@ -222,8 +221,8 @@ GPU 를 쓸 때 가장 잘 시험된 환경입니다.
 5. Windows 드라이브는 `/mnt/c`, `/mnt/d` 처럼 보입니다.
    ```bash
    python3 av1batch.py /mnt/d/Videos --dry-run
-   # 오래 걸리는 변환: 터미널을 닫아도 계속 돌게 실행. 원본은 /mnt/d/Videos_orig 로 옮겨짐
-   setsid nohup python3 av1batch.py /mnt/d/Videos > run_all.out 2>&1 &
+   # 오래 걸리는 변환: 터미널을 닫아도 계속 돌게 백그라운드로 실행. 원본은 /mnt/d/Videos_orig 로 옮겨짐
+   python3 av1batch.py /mnt/d/Videos --detach
    # 원본을 지우려면 변환본을 확인한 뒤 --delete-original 을 직접 붙임
    ```
 6. VR 원본을 다른 드라이브로 옮기려면 `--archive-dir 'E:\Videos_orig'` 를 붙입니다. USB 드라이브처럼 WSL 에 마운트되지 않은 드라이브도 됩니다([원본을 다른 드라이브로 옮기기](#원본을-다른-드라이브로-옮기기---archive-dir)).
@@ -247,8 +246,8 @@ macOS 에는 NVENC 가 없으므로 자동으로 CPU 인코더(SVT)를 씁니다
    ```bash
    git clone https://github.com/djtutol/av1batch.git ~/av1batch && cd ~/av1batch
    python3 av1batch.py ~/Movies/Videos --encoder svt --dry-run
-   # 오래 걸리는 변환: 잠자기 방지(caffeinate) + 터미널 분리. 원본은 ~/Movies/Videos_orig 로 옮겨짐
-   nohup caffeinate -i python3 av1batch.py ~/Movies/Videos --encoder svt > run_all.out 2>&1 &
+   # 오래 걸리는 변환: 백그라운드로 실행. 끝날 때까지 잠자기 방지(caffeinate)도 함께. 원본은 ~/Movies/Videos_orig 로 옮겨짐
+   python3 av1batch.py ~/Movies/Videos --encoder svt --detach
    # 원본을 지우려면 변환본을 확인한 뒤 --delete-original 을 직접 붙임
    ```
 3. 원본 백업을 외장 디스크에 두려면 `--backup-dir /Volumes/<디스크>/Videos_orig` 를 붙입니다. `--archive-dir` 는 Windows 전용입니다.
@@ -553,6 +552,7 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 | `--find-dups` | 꺼짐 | 중복 리포트만 작성 |
 | `--delete-dups` | 꺼짐 | 실행 시작 시 중복 사본 삭제 후 변환 |
 | `--collect-vr` | 꺼짐 | 여러 폴더에 흩어진 같은 이름의 VR 묶음을 처리 후 한 폴더로 옮김 |
+| `--detach` | 꺼짐 | 변환을 터미널·세션과 떨어진 백그라운드로 띄우고 PID, 로그, 출력 파일(`<폴더>/.av1batch/run.out`) 위치를 보여 준 뒤 바로 돌아옴. macOS 는 끝날 때까지 잠자기 방지. `--dry-run`·`--find-dups`·`--try` 와는 함께 쓰지 않음 |
 
 | 환경 변수 | 설명 |
 |---|---|

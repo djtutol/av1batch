@@ -45,9 +45,7 @@ Long runs keep originals too unless the user has explicitly chosen to delete the
 
 `--collect-vr` moves VR files of one name spread over several folders into one folder after the group is done. It is off by default (no file changes folder); add it only when the user asks for that regrouping.
 
-A full collection takes hours to days. Start long runs detached from the terminal, and tell the user where the log is.
-- Linux / WSL / macOS: `nohup python3 <script> <root> [options] > run_all.out 2>&1 &`. On WSL or Linux, prefixing `setsid` also survives closing the terminal. On macOS, wrap the command in `caffeinate -i` so the machine does not sleep.
-- Windows (PowerShell): `Start-Process python -ArgumentList '<script>','<root>' -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized`. Append the options to `-ArgumentList` as further quoted items. Setting `$env:PYTHONUTF8=1` first keeps non-ASCII file names readable.
+A full collection takes hours to days. Start long runs in the background by adding `--detach`, the same on every system: `python3 <script> "<root>" [options] --detach`. It starts the run apart from the terminal and this session, prints `Started in the background: PID ...` with the log path and its raw output file (`<root>/.av1batch/run.out`, UTF-8), and returns at once; on macOS it also keeps the Mac awake until the run ends. If the run could not start (another run on the root, no encoder), it prints that run's output and exit code instead. Tell the user where the log is. The run's exit code goes nowhere: read the log's last `Result:` line.
 
 Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …". `--dry-run` and `--find-dups` only read, so they can run alongside a run in progress.
 

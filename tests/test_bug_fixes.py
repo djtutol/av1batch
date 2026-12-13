@@ -4,13 +4,18 @@ path) and #17 (VR taken from a 'vr' anywhere in the path), on synthetic files in
 ffmpeg/ffprobe are replaced by stubs, except in the one detached run that starts a real background process.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import sys, unittest
+import io, os, shutil, subprocess, sys, time, unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_file_loss import SRC_BYTES, state_rows  # noqa: E402
 from test_release_usability import Run  # noqa: E402
 import av1batch  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+FFMPEG = shutil.which("ffmpeg", path=os.environ.get("AV1BATCH_FFDIR"))
 
 CONV = ("--encoder", "svt", "--no-estimate", "--min-free-gb", "0")
 
@@ -65,6 +70,103 @@ class ExitCode(Run):
     def test_files_left_by_limit_are_counted_as_not_started(self):
         self.assertIsNone(self.main(self.root, *CONV, "--limit", "1"))
         self.assertIn("Result: 1 converted, 0 skipped, 0 failed, 1 not started; exit code 0", self.last_line())
+
+
+class FakeChild:
+    """subprocess.Popen stand-in for the background run: keeps the command, runs nothing."""
+
+    def __init__(self, rc=None, output=b""):
+        self.rc, self.output, self.calls = rc, output, []
+
+    def __call__(self, cmd, **kw):
+        self.calls.append((cmd, kw))
+        if kw.get("stdout") not in (None, subprocess.DEVNULL):
+            kw["stdout"].write(self.output)
+        self.pid = 4321
+        return self
+
+    def poll(self):
+        return self.rc
+
+
+class Detach(Run):
+    """#10: --detach starts the run again in the background itself, with the folder as one argument."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "My Videos"
+        self.root.mkdir()
+
+    def detach(self, *argv, child=None):
+        child = child or FakeChild()
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]), \
+                mock.patch.object(av1batch.subprocess, "Popen", child), \
+                mock.patch.object(av1batch, "DETACH_CHECK_SECS", 0), \
+                mock.patch.dict(os.environ), redirect_stdout(out):
+            os.environ.pop(av1batch.DETACHED_ENV, None)
+            try:
+                code = av1batch.main()
+            except SystemExit as e:
+                code = e.code
+        self.out = out.getvalue()
+        return code, child
+
+    def test_path_with_spaces_is_one_argument(self):
+        code, child = self.detach(self.root, "--delete-original", "--detach")
+        self.assertEqual(code, 0)
+        cmd, kw = child.calls[0]
+        self.assertEqual(cmd[1], str(REPO / "av1batch.py"))
+        self.assertEqual(cmd[2:], [str(self.root), "--delete-original", "--detach"])  # never split, never quoted
+        self.assertNotIn("shell", kw)
+        self.assertEqual(kw["env"][av1batch.DETACHED_ENV], "1")
+        self.assertIs(kw["stdin"], subprocess.DEVNULL)
+        self.assertEqual(Path(kw["stdout"].name), self.root / ".av1batch" / "run.out")
+        if os.name == "nt":
+            for flag in (subprocess.CREATE_NEW_PROCESS_GROUP, subprocess.CREATE_NO_WINDOW):
+                self.assertTrue(kw["creationflags"] & flag)
+        else:
+            self.assertTrue(kw["start_new_session"])
+        self.assertIn("Started in the background: PID 4321", self.out)
+        self.assertIn(str(self.root / ".av1batch" / "av1batch.log"), self.out)
+        self.assertIn(str(self.root / ".av1batch" / "run.out"), self.out)
+
+    def test_run_that_ends_at_once_reports_its_code_and_output(self):
+        code, _ = self.detach(self.root, "--detach",
+                              child=FakeChild(1, f"Another av1batch run is already working on {self.root}.\n".encode()))
+        self.assertEqual(code, 1)
+        self.assertIn("already ended, exit code 1", self.out)
+        self.assertIn("Another av1batch run is already working", self.out)
+
+    def test_detach_is_only_for_a_folder_conversion(self):
+        for extra in (("--dry-run",), ("--find-dups",)):
+            with mock.patch("sys.stderr", io.StringIO()):
+                code, child = self.detach(self.root, "--detach", *extra)
+            self.assertEqual((code, child.calls), (2, []), extra)
+        with mock.patch("sys.stderr", io.StringIO()):
+            code, child = self.detach(self.tmp / "no such folder", "--detach")
+        self.assertEqual((code, child.calls), (2, []))
+        self.assertFalse((self.tmp / "no such folder").exists())
+
+    @unittest.skipUnless(FFMPEG, "needs ffmpeg (PATH or AV1BATCH_FFDIR)")
+    def test_real_background_run_gets_the_folder_with_spaces(self):
+        """The script started as a user would, in a folder with spaces: the background run gets that folder."""
+        clip = self.root / "sub folder" / "a clip.mp4"
+        clip.parent.mkdir()
+        clip.write_bytes(b"\0" * 1000)  # under the 1 MB floor: nothing to convert, the run ends at once
+        r = subprocess.run([sys.executable, str(REPO / "av1batch.py"), str(self.root), "--detach"],
+                           capture_output=True, timeout=120, encoding="utf-8", errors="replace",
+                           env={k: v for k, v in os.environ.items() if k != av1batch.DETACHED_ENV})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = self.root / ".av1batch" / "av1batch.log"
+        deadline = time.monotonic() + 120
+        while not (log.exists() and "Result:" in log.read_text(encoding="utf-8")) and time.monotonic() < deadline:
+            time.sleep(0.5)
+        text = log.read_text(encoding="utf-8")
+        self.assertIn(f"backup_dir={self.root.with_name('My Videos_orig')}", text)
+        self.assertIn("0 files to process", text)
+        self.assertIn("exit code 0", text)
+        self.assertNotIn("unrecognized arguments", (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8"))
 
 
 class VrName(Run):
