@@ -559,9 +559,10 @@ def extract_covers(src, info, work):
     return covers
 
 
-def build_cmd(args, src, tmp, info, vs, sample_at=None, covers=()):
-    """Full conversion command, or with sample_at: 20 s video-only sample to stdout."""
-    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
+def build_cmd(args, src, tmp, info, vs, sample_at=None, covers=(), strict=False):
+    """Full conversion command, or with sample_at: 20 s video-only sample to stdout. With strict, ffmpeg stops
+    with an error at the first error decoding the source (-xerror) instead of leaving the broken part out."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", "error"] + (["-xerror"] if strict else [])
     cmd += ["-stats", "-stats_period", "5"] if sample_at is None else ["-ss", f"{sample_at:.1f}", "-t", "20"]
     if args.encoder == "nvenc" and vs.get("codec_name") in HWDEC_CODECS and not args.no_hwdec:
         cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
@@ -708,10 +709,11 @@ def trial_reserve(out_dir, src, create=True):
     raise SystemExit(f"No free output name for {src.stem} in {out_dir}; clear out old trial outputs.")
 
 
-def trial(args, src, out_dir, dry=False, fallback=None):
+def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
     """Convert just this one file to a new file in out_dir. The source is only read: it is not moved,
     renamed or deleted, and nothing else in its folder is looked at. With dry, only say what would be
-    done, writing nothing. With fallback, an encode that fails is tried again with that encoder.
+    done, writing nothing. With fallback, an encode that fails is tried again with that encoder, stopping at
+    the first error decoding the source. With no_svt, a failed encode says what to do to get SVT.
     Returns the exit code."""
     say(f"Trial of one file{' (dry run: nothing is written)' if dry else ''}: {src}")
     say(f"    encoder={args.encoder}, original stays where it is, output goes to {out_dir}")
@@ -725,8 +727,6 @@ def trial(args, src, out_dir, dry=False, fallback=None):
         return 0
     amount = lambda n: f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
     say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, {amount(src.stat().st_size)}")
-    if args.encoder == "svt" and chroma_note(vs):
-        say(f"    {chroma_note(vs)}")
     if dry:
         say(f"    would write: {trial_reserve(out_dir, src, create=False)[0]}")
         return 0
@@ -742,11 +742,10 @@ def trial(args, src, out_dir, dry=False, fallback=None):
                 args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
                 rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
             if rc != 0 and fallback:  # the same log: a --try writes no file but the three it reserved
-                say(f"    ffmpeg rc={rc} with av1_nvenc; retrying with libsvtav1 (CPU), svt preset {args.preset}")
+                say(f"    ffmpeg rc={rc} with av1_nvenc; retrying with libsvtav1 (CPU, {STRICT_NOTE}), "
+                    f"svt preset {args.preset}")
                 args = argparse.Namespace(**{**vars(args), "encoder": fallback})
-                if chroma_note(vs):
-                    say(f"    {chroma_note(vs)}")
-                rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
+                rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers, strict=True), log)
         except KeyboardInterrupt:
             tmp.unlink(missing_ok=True)
             final.unlink(missing_ok=True)
@@ -764,6 +763,8 @@ def trial(args, src, out_dir, dry=False, fallback=None):
         tmp.unlink(missing_ok=True)
         final.unlink(missing_ok=True)
         say(f"    FAIL: {problem}. The original was not touched.")
+        if no_svt and rc != 0:
+            say(f"    {NO_SVT_HINT}: run --try again with --encoder svt")
         return FAILED_EXIT
     os.replace(tmp, final)  # over the empty file reserved for it above
     size, out_size = src.stat().st_size, final.stat().st_size
@@ -771,6 +772,8 @@ def trial(args, src, out_dir, dry=False, fallback=None):
     say(f"    original: {src} (unchanged)")
     say(f"    size: {amount(size)} -> {amount(out_size)} ({out_size / size:.0%} of the original), "
         f"{secs / 60:.1f} min")
+    if args.encoder == "svt" and chroma_note(vs):
+        say(f"    {chroma_note(vs)}")
     if out_size / size > args.max_ratio:
         say(f"    note: above --max-ratio {args.max_ratio}; a folder run would keep this original as it is")
     say("Play the output and compare. Nothing else was changed; delete the output when you are done with it.")
@@ -1136,11 +1139,18 @@ def fallback_encoder(asked, chosen):
 
 
 FALLBACK_NOTE = "a file NVENC cannot encode is tried again with libsvtav1 (CPU)"
+# the fallback encode is strict (build_cmd strict=True): a source with decode errors fails instead of becoming a
+# shorter output that the checks may pass (they count frames only when the source header gives a frame count)
+STRICT_NOTE = "stops at the first decode error in the source"
+# a failed NVENC encode in a run where auto picked NVENC but the build has no libsvtav1 to try instead
+NO_SVT_HINT = ("this ffmpeg build has no libsvtav1, so the file was not tried with SVT. Check with --check-encoder, "
+               "point AV1BATCH_FFDIR at a build with libsvtav1")
 
 
 def chroma_note(vs):
-    """The note for an SVT encode of a source that is not 4:2:0, or None. libsvtav1 takes only yuv420p and
-    yuv420p10le, so ffmpeg turns a 4:2:2 or 4:4:4 source into 4:2:0: the output keeps less colour detail."""
+    """The note for a source that is not 4:2:0 that SVT has converted, or None. libsvtav1 takes only yuv420p and
+    yuv420p10le, so ffmpeg turns a 4:2:2 or 4:4:4 source into 4:2:0: the output keeps less colour detail.
+    Said only once the output is there (done, or a --try output). No note: a gray source, an unknown format."""
     pix = vs.get("pix_fmt") or ""
     if not pix or "420" in pix or pix.startswith(("nv12", "nv21", "p010", "p016", "gray")):
         return None
@@ -1552,7 +1562,8 @@ def main():
         args.encoder, why, notes = choose_encoder(args.encoder, test=not args.dry_run)
         fallback = fallback_encoder(asked, args.encoder)
         say(f"encoder choice: {why}" + "".join(f"; {n}" for n in notes) + (f"; {FALLBACK_NOTE}" if fallback else ""))
-        sys.exit(trial(args, src, out_dir, dry=args.dry_run, fallback=fallback))
+        no_svt = asked == "auto" and args.encoder == "nvenc" and not fallback
+        sys.exit(trial(args, src, out_dir, dry=args.dry_run, fallback=fallback, no_svt=no_svt))
     if args.root is None:
         ap.error("the following arguments are required: root (or --try FILE)")
     token = os.environ.pop(DETACHED_ENV, "")  # (not passed on to ffmpeg)
@@ -1568,6 +1579,7 @@ def main():
     asked = args.encoder
     args.encoder, encoder_why, encoder_notes = choose_encoder(args.encoder, test=not report_only)
     fallback = fallback_encoder(asked, args.encoder)
+    no_svt = asked == "auto" and args.encoder == "nvenc" and not fallback
     if fallback:
         encoder_notes.append(FALLBACK_NOTE)
     if args.archive_dir and not shutil.which("powershell.exe"):
@@ -1793,8 +1805,6 @@ def main():
             say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, preset {nv_preset(args, vs)}")
         else:
             say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, svt preset {args.preset}")
-            if chroma_note(vs):
-                say(f"    {chroma_note(vs)}")
 
         tmp = src.with_name(src.stem + TMP_SUFFIX)
         # file names are capped at 255 bytes; Korean takes 3 bytes per char in UTF-8
@@ -1812,14 +1822,12 @@ def main():
                 used_log = log.with_suffix(".cpu.log")
                 rc = run_ffmpeg(build_cmd(cpu_args, src, tmp, info, vs, covers=covers), used_log)
             if rc != 0 and fallback:
-                # ends with the preset, as the line above does for a file started with SVT: the progress pane reads it
+                # "svt preset N" as the line above has it for a file started with SVT: the progress pane reads it
                 say(f"    ffmpeg rc={rc} with av1_nvenc (see {used_log.name}); "
-                    f"retrying with libsvtav1 (CPU), svt preset {args.preset}")
+                    f"retrying with libsvtav1 (CPU, {STRICT_NOTE}), svt preset {args.preset}")
                 file_args = argparse.Namespace(**{**vars(args), "encoder": fallback})
-                if chroma_note(vs):
-                    say(f"    {chroma_note(vs)}")
                 used_log = log.with_suffix(".svt.log")
-                rc = run_ffmpeg(build_cmd(file_args, src, tmp, info, vs, covers=covers), used_log)
+                rc = run_ffmpeg(build_cmd(file_args, src, tmp, info, vs, covers=covers, strict=True), used_log)
         except KeyboardInterrupt:
             tmp.unlink(missing_ok=True)
             say("\nInterrupted. Partial output removed; re-run to resume.")
@@ -1831,6 +1839,8 @@ def main():
         if rc != 0 or not tmp.exists():
             tmp.unlink(missing_ok=True)
             say(f"    FAIL (ffmpeg rc={rc}), see {used_log}")
+            if no_svt and rc != 0:
+                say(f"    {NO_SVT_HINT}, then re-run with --retry-failed --encoder svt")
             outcome(rel, "fail", size, 0, secs, f"rc={rc} {tail(used_log)}")
             continue
 
@@ -1919,6 +1929,8 @@ def main():
         # video size only: a kept original still takes its space (see the space report at the end)
         say(f"    done: {size / 1e9:.2f} -> {out_size / 1e9:.2f} GB ({ratio:.0%}), "
               f"{secs / 60:.1f} min ({speed:.2f}x realtime), video size -{(space.src - space.out) / 1e9:.1f} GB so far")
+        if file_args.encoder == "svt" and chroma_note(vs):  # only now: a skip or a failure keeps the original as it was
+            say(f"    {chroma_note(vs)}")
         outcome(rel, "done", size, out_size, secs, f"out_md5={out_hash}")
 
     if prev is not None:
