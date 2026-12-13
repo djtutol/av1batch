@@ -1457,6 +1457,33 @@ def lock_path(root):
     return os.path.join(tempfile.gettempdir(), f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock")
 
 
+def deleted_dups_in_use(root, work):
+    """True when <work>/duplicates.tsv lists copies deleted (result 'deleted', a --delete-dups report) and another
+    run holds the root's lock: a --find-dups now would write over that report while the run goes on (#29). The lock
+    is taken and let go at once to test it (a run starting in that instant would find it taken), and only when the
+    report lists a deleted copy."""
+    try:
+        rows = (work / "duplicates.tsv").read_text(encoding="utf-8").splitlines()[1:]
+    except OSError:
+        return False
+    if not any(r.split("\t")[-1] == "deleted" for r in rows):
+        return False
+    with open(lock_path(root), "a") as lock:  # "a": the run's lock file is never emptied or written
+        lock.seek(0)  # the byte a run locks (msvcrt locks from the current position)
+        try:
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return True
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        else:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    return False
+
+
 def append_fd(path):
     """A file descriptor that only appends to path, also when several processes write to it at once (two runs
     started with --detach on one root). On Windows the handle has append access only: a handle a child inherits
@@ -1766,6 +1793,11 @@ def main():
     files.sort(key=lambda p: p.stat().st_size, reverse=True)  # biggest savings first
     if args.find_dups or args.delete_dups:
         archive = win_path(args.archive_dir) if args.archive_dir else None
+        # a report-only search (--find-dups, or --dry-run with --delete-dups) rewrites the report
+        if report_only and deleted_dups_in_use(root, work):
+            sys.exit(f"Another av1batch run is working on {root}, and {work / 'duplicates.tsv'} lists deleted duplicate "
+                     "copies (--delete-dups): it is not written over. Search again when that run has ended. "
+                     f"Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
         gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only)
         if args.find_dups:
             return

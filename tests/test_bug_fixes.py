@@ -390,6 +390,56 @@ class Detach(Run):
         self.assertNotIn("unrecognized arguments", (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8"))
 
 
+class DupReportDuringRun(Run):
+    """#29: a search for duplicates while a run that deleted copies was going on wrote over that run's report. The
+    deleted copies stay recorded in state.tsv and av1batch.log, which are only appended to; and a search does not
+    write over a report that lists deleted copies while another run holds the root."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.root / "a.mkv", SRC_BYTES)
+        self.write(self.root / "sub" / "b.mkv", SRC_BYTES)  # the same bytes, deeper: the copy deleted
+        self.report = self.root / ".av1batch" / "duplicates.tsv"
+
+    def delete_dups(self):
+        # h264 left as it is: the run only deletes the copy (stub ffprobe says h264)
+        self.assertIsNone(self.main(self.root, *CONV, "--delete-dups", "--skip-codec", "h264"))
+        report = self.report.read_text(encoding="utf-8")
+        self.assertIn("\ta.mkv\tsub/b.mkv\tdeleted\n", report)
+        return report
+
+    def hold_root(self):
+        lock = open(av1batch.lock_path(self.root.resolve()), "w")  # the run still going on this root
+        self.addCleanup(lock.close)
+        hold(lock)
+
+    def test_search_during_the_run_leaves_its_report(self):
+        report = self.delete_dups()
+        self.hold_root()
+        for extra in (("--find-dups",), ("--dry-run", "--delete-dups")):
+            with self.subTest(extra=extra):
+                code = self.main(self.root, *extra)
+                self.assertIn("lists deleted duplicate copies (--delete-dups): it is not written over", str(code))
+                self.assertEqual(self.report.read_text(encoding="utf-8"), report)
+
+    def test_deleted_copies_stay_recorded_when_the_report_is_rewritten(self):
+        self.delete_dups()
+        self.assertIsNone(self.main(self.root, "--find-dups"))  # no run going on: the report is written anew
+        self.assertNotIn("deleted", self.report.read_text(encoding="utf-8"))
+        self.assertEqual([(r[0], r[1], r[6]) for r in state_rows(self.root)],
+                         [("sub/b.mkv", "dup_deleted", "same as a.mkv")])
+        self.assertIn("dup: deleted sub/b.mkv (same as a.mkv)", self.log())
+        # the search let go of the lock it tested: a run starts as before
+        self.assertIsNone(self.main(self.root, *CONV, "--skip-codec", "h264"))
+
+    def test_search_during_a_run_without_deleted_copies_goes_on(self):
+        self.assertIsNone(self.main(self.root, "--find-dups"))
+        self.hold_root()
+        self.report.write_text("# old\tkind\n", encoding="utf-8")
+        self.assertIsNone(self.main(self.root, "--find-dups"))  # provisional, as before; nothing deleted to lose
+        self.assertIn("\ta.mkv\tsub/b.mkv\tkept (report only)\n", self.report.read_text(encoding="utf-8"))
+
+
 class VrName(Run):
     """#17: a name is VR only with VR standing apart or in a release code; resolution is unchanged."""
 

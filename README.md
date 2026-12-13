@@ -541,7 +541,8 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 실행 방식은 다음과 같습니다.
 
 - `--find-dups` 는 리포트만 쓰고 끝냅니다. 읽기만 하므로 변환 중에도 실행할 수 있습니다.
-- `--delete-dups` 는 실행 시작 시 중복 사본을 지우고 `av1batch.log` 와 `state.tsv`(`dup_deleted`)에 남긴 뒤 변환을 이어 갑니다. 지운 사본의 원본 백업(`--archive-dir` 등)은 그대로 둡니다.
+  - 다만 리포트에 지운 사본(결과 `deleted`)이 있고 같은 폴더에서 다른 실행이 도는 중이면, 리포트를 덮어쓰지 않고 종료 코드 1 로 멈춥니다. 그 실행이 끝난 뒤 다시 찾으세요.
+- `--delete-dups` 는 실행 시작 시 중복 사본을 지우고 `av1batch.log` 와 `state.tsv`(`dup_deleted`)에 남긴 뒤 변환을 이어 갑니다. 두 파일은 덧붙이기만 하므로 나중 검색이 `duplicates.tsv` 를 새로 써도 기록이 남습니다. `state.tsv` 의 `dup_deleted` 행은 지운 사본의 경로·크기와 메모 `same as <남긴 파일>` 을, `av1batch.log` 는 `dup: deleted <사본> (same as <남긴 파일>)` 과 남긴 사본의 `dup: kept ...`(이유 포함)를 적습니다. 지운 사본의 원본 백업(`--archive-dir` 등)은 그대로 둡니다.
 - 해시는 `hash_cache.json` 에 저장해 다음 실행에서 다시 계산하지 않습니다.
 
 ### 이어하기와 중지

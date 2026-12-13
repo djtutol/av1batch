@@ -70,6 +70,7 @@ These hold for every request, whether or not a reference file was read.
 - Never overwrite a file to restore one (steps in `references/originals.md`).
 - To end a run at once, use Ctrl+C or kill it by its PID only. Never use `pkill -f` or `killall`: they can match other processes, including the shell that runs them.
 - Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …". `--dry-run` and `--find-dups` take no lock, so they can run alongside a run in progress.
+  A search stops instead of rewriting a report that lists deleted copies while another run is going on (`references/duplicates.md`).
   A `--find-dups` report made during a conversion is provisional; before deleting, search again after the conversion ends.
 - After `Could not confirm that the background run started`, check `run.out` and the log before starting again: the first run may still be starting.
 - Install programs only after the user says yes. Never install drivers.
