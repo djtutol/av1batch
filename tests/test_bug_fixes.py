@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_file_loss import REPO, SCRIPTS, SRC_BYTES, state_rows  # noqa: E402
+from test_file_loss import REPO, SCRIPTS, SRC_BYTES, fake_probe, state_rows  # noqa: E402
 from test_release_usability import Run  # noqa: E402
 import av1batch  # noqa: E402
 
@@ -439,6 +439,113 @@ class VrName(Run):
         root = self.root
         self.assertEqual(av1batch.vr_group(root / "DVR" / "ABC-123A.mp4", root), root / "DVR" / "ABC-123A.mp4")
         self.assertEqual(av1batch.vr_group(root / "VR" / "x" / "ABC-123A.mp4", root), ("name", ("abc", 123)))
+
+
+def chroma_probe(path):
+    """fake_probe, with the source's pixel format taken from its name: '422' yuv422p, '444' yuv444p, else 4:2:0."""
+    info = fake_probe(path)
+    name = Path(path).name
+    if not name.endswith(av1batch.TMP_SUFFIX):
+        info["streams"][0]["pix_fmt"] = "yuv422p" if "422" in name else "yuv444p" if "444" in name else "yuv420p"
+    return info
+
+
+class NvencRefuses:
+    """A stand-in ffmpeg on an NVIDIA GPU whose AV1 encoder takes 4:2:0 only: av1_nvenc fails for the files
+    whose name has '422' or '444' (as 'Provided device doesn't support required NVENC features' does), and
+    anything else is converted. calls: (file name, encoder, GPU decode) of each run."""
+
+    def __init__(self, svt_works=True):
+        self.svt_works, self.calls = svt_works, []
+
+    def __call__(self, cmd, logfile):
+        src, enc = Path(cmd[cmd.index("-i") + 1]), cmd[cmd.index("-c:v") + 1]
+        self.calls.append((src.name, enc, "-hwaccel" in cmd))
+        if (enc == "av1_nvenc" and ("422" in src.name or "444" in src.name)) or (enc == "libsvtav1" and not self.svt_works):
+            Path(logfile).write_text(f"[{enc} @ 0x1] Provided device doesn't support required NVENC features\n")
+            return 4294967256  # what Windows reports for ffmpeg's -40
+        Path(cmd[-1]).write_bytes(b"\0" * 100_000)
+        return 0
+
+    def encoders(self, name):
+        return [enc for n, enc, _ in self.calls if n == name]
+
+
+class NvencPixelFormat(Run):
+    """#28: with --encoder auto on NVENC, a file NVENC cannot encode (4:2:2, 4:4:4) is tried again with SVT in the
+    same run, folder runs and --try alike, and the log says so and that the output is 4:2:0."""
+
+    def setUp(self):
+        super().setUp()
+        self.ffmpeg = NvencRefuses()
+
+    def run_folder(self, *extra):
+        return self.main(self.root, "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=self.ffmpeg, probe=chroma_probe)
+
+    def test_folder_run_retries_with_svt_and_says_so(self):
+        for name in ("a422.mp4", "b444.mp4", "c420.mp4"):
+            self.write(self.root / name, SRC_BYTES + name.encode())
+        self.assertIsNone(self.run_folder())  # exit code 0
+        log = self.log()
+        self.assertIn("encoder=nvenc", log)
+        self.assertIn("Result: 3 converted, 0 skipped, 0 failed; exit code 0", log)
+        self.assertEqual(sorted(r[1] for r in state_rows(self.root)), ["done"] * 3)
+        # the GPU decode retry as before, then SVT; a 4:2:0 file is encoded once, with NVENC
+        self.assertEqual(self.ffmpeg.encoders("a422.mp4"), ["av1_nvenc", "av1_nvenc", "libsvtav1"])
+        self.assertEqual(self.ffmpeg.encoders("b444.mp4"), ["av1_nvenc", "av1_nvenc", "libsvtav1"])
+        self.assertEqual(self.ffmpeg.encoders("c420.mp4"), ["av1_nvenc"])
+        self.assertEqual(log.count("retrying with libsvtav1"), 2)
+        self.assertIn("a422.mp4.cpu.log); retrying with libsvtav1 (CPU), svt preset 6", log)  # ETA reads the preset
+        self.assertIn("source pixel format yuv422p is not 4:2:0; libsvtav1 encodes 4:2:0 only", log)
+        self.assertIn("source pixel format yuv444p is not 4:2:0", log)
+        self.assertEqual(log.count("is not 4:2:0"), 2)
+        self.assertIn("a file NVENC cannot encode is tried again with libsvtav1", log)
+
+    def test_try_retries_with_svt(self):
+        src = self.write(self.root / "clip 422.mp4", SRC_BYTES)
+        self.assertEqual(self.main("--try", src, ffmpeg=self.ffmpeg, probe=chroma_probe), 0)
+        self.assertEqual(self.ffmpeg.encoders(src.name), ["av1_nvenc", "av1_nvenc", "libsvtav1"])
+        self.assertTrue((self.root / av1batch.TRIAL_DIR / "clip 422.av1.mkv").is_file())
+        self.assertIn("retrying with libsvtav1 (CPU), svt preset 6", self.out)
+        self.assertIn("source pixel format yuv422p is not 4:2:0", self.out)
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+
+    def test_explicit_nvenc_has_no_fallback(self):
+        self.write(self.root / "a422.mp4", SRC_BYTES)
+        self.assertEqual(self.run_folder("--encoder", "nvenc"), av1batch.FAILED_EXIT)
+        self.assertEqual(self.ffmpeg.encoders("a422.mp4"), ["av1_nvenc", "av1_nvenc"])
+        self.assertEqual(state_rows(self.root)[-1][1], "fail")
+        self.assertNotIn("libsvtav1", self.log())
+
+    def test_build_without_svt_fails_as_before(self):
+        self.ff.listed = self.ff.works = {"av1_nvenc"}
+        self.write(self.root / "a422.mp4", SRC_BYTES)
+        self.assertEqual(self.run_folder(), av1batch.FAILED_EXIT)
+        self.assertEqual(self.ffmpeg.encoders("a422.mp4"), ["av1_nvenc", "av1_nvenc"])
+        self.assertIn("FAIL (ffmpeg rc=4294967256), see ", self.log())
+
+    def test_svt_failing_too_records_the_svt_log(self):
+        self.ffmpeg.svt_works = False
+        self.write(self.root / "a422.mp4", SRC_BYTES)
+        self.assertEqual(self.run_folder(), av1batch.FAILED_EXIT)
+        log = self.log()
+        self.assertIn("a422.mp4.svt.log", log.split("FAIL (ffmpeg rc=")[1].splitlines()[0])
+        self.assertIn("libsvtav1 @ 0x1", state_rows(self.root)[-1][6])
+        self.assertIn("Result: 0 converted, 0 skipped, 1 failed; exit code 3", log)
+
+    def test_try_failing_with_both_says_fail(self):
+        self.ffmpeg.svt_works = False
+        src = self.write(self.root / "clip 444.mp4", SRC_BYTES)
+        self.assertEqual(self.main("--try", src, ffmpeg=self.ffmpeg, probe=chroma_probe), av1batch.FAILED_EXIT)
+        self.assertEqual(self.ffmpeg.encoders(src.name), ["av1_nvenc", "av1_nvenc", "libsvtav1"])
+        self.assertIn("FAIL: ffmpeg rc=", self.out)
+
+    def test_svt_from_the_start_notes_the_pixel_format(self):
+        self.write(self.root / "a422.mp4", SRC_BYTES)
+        self.write(self.root / "c420.mp4", SRC_BYTES + b"c")
+        self.assertIsNone(self.run_folder("--encoder", "svt"))
+        self.assertEqual(self.ffmpeg.encoders("a422.mp4"), ["libsvtav1"])
+        self.assertEqual(self.log().count("is not 4:2:0"), 1)
 
 
 if __name__ == "__main__":

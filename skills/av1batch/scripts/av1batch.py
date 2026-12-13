@@ -706,10 +706,11 @@ def trial_reserve(out_dir, src, create=True):
     raise SystemExit(f"No free output name for {src.stem} in {out_dir}; clear out old trial outputs.")
 
 
-def trial(args, src, out_dir, dry=False):
+def trial(args, src, out_dir, dry=False, fallback=None):
     """Convert just this one file to a new file in out_dir. The source is only read: it is not moved,
     renamed or deleted, and nothing else in its folder is looked at. With dry, only say what would be
-    done, writing nothing. Returns the exit code."""
+    done, writing nothing. With fallback, an encode that fails is tried again with that encoder.
+    Returns the exit code."""
     say(f"Trial of one file{' (dry run: nothing is written)' if dry else ''}: {src}")
     say(f"    encoder={args.encoder}, original stays where it is, output goes to {out_dir}")
     info = probe(src)
@@ -722,6 +723,8 @@ def trial(args, src, out_dir, dry=False):
         return 0
     amount = lambda n: f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
     say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, {amount(src.stat().st_size)}")
+    if args.encoder == "svt" and chroma_note(vs):
+        say(f"    {chroma_note(vs)}")
     if dry:
         say(f"    would write: {trial_reserve(out_dir, src, create=False)[0]}")
         return 0
@@ -735,6 +738,12 @@ def trial(args, src, out_dir, dry=False):
             if rc != 0 and "-hwaccel" in build_cmd(args, src, tmp, info, vs):
                 say(f"    ffmpeg rc={rc} with GPU decode, retrying with CPU decode")
                 args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
+                rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
+            if rc != 0 and fallback:  # the same log: a --try writes no file but the three it reserved
+                say(f"    ffmpeg rc={rc} with av1_nvenc; retrying with libsvtav1 (CPU), svt preset {args.preset}")
+                args = argparse.Namespace(**{**vars(args), "encoder": fallback})
+                if chroma_note(vs):
+                    say(f"    {chroma_note(vs)}")
                 rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
         except KeyboardInterrupt:
             tmp.unlink(missing_ok=True)
@@ -1113,6 +1122,28 @@ def choose_encoder(choice, test=True):
             return name, f"auto: {ENCODERS[name]} test encode OK", notes
         notes.append(f"{ENCODERS[name]}: test encode failed: {why}")
     sys.exit("No usable AV1 encoder.\n  " + "\n  ".join(notes) + f"\nFix: {FIX_NONE}.")
+
+
+def fallback_encoder(asked, chosen):
+    """'svt' when auto picked NVENC and the build has libsvtav1: a file whose NVENC encode ends with an ffmpeg error
+    (av1_nvenc on an RTX 4060 refuses 4:2:2 and 4:4:4 sources) is then tried again with SVT. None otherwise:
+    an encoder given with --encoder is used as given."""
+    if asked == "auto" and chosen == "nvenc" and f" {ENCODERS['svt']} " in ffmpeg_list("-encoders"):
+        return "svt"
+    return None
+
+
+FALLBACK_NOTE = "a file NVENC cannot encode is tried again with libsvtav1 (CPU)"
+
+
+def chroma_note(vs):
+    """The note for an SVT encode of a source that is not 4:2:0, or None. libsvtav1 takes only yuv420p and
+    yuv420p10le, so ffmpeg turns a 4:2:2 or 4:4:4 source into 4:2:0: the output keeps less colour detail."""
+    pix = vs.get("pix_fmt") or ""
+    if not pix or "420" in pix or pix.startswith(("nv12", "nv21", "p010", "p016", "gray")):
+        return None
+    return (f"note: source pixel format {pix} is not 4:2:0; libsvtav1 encodes 4:2:0 only, "
+            "so the output has less colour detail than the source")
 
 
 def check_encoders():
@@ -1515,9 +1546,11 @@ def main():
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(errors="replace")
         # a dry run only reads: the encoder list, no test encode
+        asked = args.encoder
         args.encoder, why, notes = choose_encoder(args.encoder, test=not args.dry_run)
-        say(f"encoder choice: {why}" + "".join(f"; {n}" for n in notes))
-        sys.exit(trial(args, src, out_dir, dry=args.dry_run))
+        fallback = fallback_encoder(asked, args.encoder)
+        say(f"encoder choice: {why}" + "".join(f"; {n}" for n in notes) + (f"; {FALLBACK_NOTE}" if fallback else ""))
+        sys.exit(trial(args, src, out_dir, dry=args.dry_run, fallback=fallback))
     if args.root is None:
         ap.error("the following arguments are required: root (or --try FILE)")
     token = os.environ.pop(DETACHED_ENV, "")  # (not passed on to ffmpeg)
@@ -1530,7 +1563,11 @@ def main():
         sys.exit(detach(args.root.resolve()))
     report_only = args.dry_run or args.find_dups
     # report-only runs go by the build's encoder list: no test encode, so they stay quick
+    asked = args.encoder
     args.encoder, encoder_why, encoder_notes = choose_encoder(args.encoder, test=not report_only)
+    fallback = fallback_encoder(asked, args.encoder)
+    if fallback:
+        encoder_notes.append(FALLBACK_NOTE)
     if args.archive_dir and not shutil.which("powershell.exe"):
         sys.exit("--archive-dir needs Windows PowerShell (Windows or WSL); use --backup-dir on other systems.")
     for stream in (sys.stdout, sys.stderr):  # file names in any language, even on a cp949/cp1252 console
@@ -1745,6 +1782,8 @@ def main():
             say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, preset {nv_preset(args, vs)}")
         else:
             say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, svt preset {args.preset}")
+            if chroma_note(vs):
+                say(f"    {chroma_note(vs)}")
 
         tmp = src.with_name(src.stem + TMP_SUFFIX)
         # file names are capped at 255 bytes; Korean takes 3 bytes per char in UTF-8
@@ -1752,13 +1791,24 @@ def main():
         log = work / "logs" / (log_name + ".log")
         t0 = time.time()
         covers = extract_covers(src, info, work)
+        file_args, used_log = args, log  # the encoder settings and the log of the last attempt
         try:
             rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
             used_hwdec = "-hwaccel" in build_cmd(args, src, tmp, info, vs)
             if rc != 0 and used_hwdec:
                 say(f"    ffmpeg rc={rc} with GPU decode, retrying with CPU decode")
                 cpu_args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
-                rc = run_ffmpeg(build_cmd(cpu_args, src, tmp, info, vs, covers=covers), log.with_suffix(".cpu.log"))
+                used_log = log.with_suffix(".cpu.log")
+                rc = run_ffmpeg(build_cmd(cpu_args, src, tmp, info, vs, covers=covers), used_log)
+            if rc != 0 and fallback:
+                # ends with the preset, as the line above does for a file started with SVT: the progress pane reads it
+                say(f"    ffmpeg rc={rc} with av1_nvenc (see {used_log.name}); "
+                    f"retrying with libsvtav1 (CPU), svt preset {args.preset}")
+                file_args = argparse.Namespace(**{**vars(args), "encoder": fallback})
+                if chroma_note(vs):
+                    say(f"    {chroma_note(vs)}")
+                used_log = log.with_suffix(".svt.log")
+                rc = run_ffmpeg(build_cmd(file_args, src, tmp, info, vs, covers=covers), used_log)
         except KeyboardInterrupt:
             tmp.unlink(missing_ok=True)
             say("\nInterrupted. Partial output removed; re-run to resume.")
@@ -1769,13 +1819,13 @@ def main():
 
         if rc != 0 or not tmp.exists():
             tmp.unlink(missing_ok=True)
-            say(f"    FAIL (ffmpeg rc={rc}), see {log}")
-            outcome(rel, "fail", size, 0, secs, f"rc={rc} {tail(log)}")
+            say(f"    FAIL (ffmpeg rc={rc}), see {used_log}")
+            outcome(rel, "fail", size, 0, secs, f"rc={rc} {tail(used_log)}")
             continue
 
         out_size = tmp.stat().st_size
         try:
-            problem = check_output(args, info, vs, tmp)
+            problem = check_output(file_args, info, vs, tmp)
         except KeyboardInterrupt:  # during the output check (test decode, frame count)
             tmp.unlink(missing_ok=True)
             say("\nInterrupted. Partial output removed; re-run to resume.")

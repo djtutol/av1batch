@@ -9,6 +9,7 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 
 - Files of 1,000,000 bytes or less are left out. During the run, HEVC files are skipped unless `--skip-codec` says otherwise.
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves or deletes the original.
+- When `auto` picks NVENC, a file NVENC cannot encode (a 4:2:2 or 4:4:4 source) is tried again with SVT in the same run; SVT makes such a file 4:2:0, and the log says so (`references/setup.md`).
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
 - By default originals are moved to `<root>_orig`, never deleted.
 
@@ -108,3 +109,4 @@ Report back in the user's language.
    - each drive's free-space change: `expected` is computed from file sizes, `observed` is measured and includes any other writes. Say "not available" where the log does, and do not add numbers from earlier runs.
 3. With the default backup on the same drive, the drive has less free space after converting; say so plainly.
 4. Then list anything the user should check. VR originals are kept in `<root>_orig`, or on the archive drive given with `--archive-dir`; the user may want to check playback before deleting them.
+   Files with a `note: source pixel format ... is not 4:2:0` line were made 4:2:0 (less colour detail); their originals are kept unless `--delete-original` was given.

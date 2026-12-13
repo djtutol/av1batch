@@ -162,6 +162,10 @@ ffmpeg 위치는 이렇게 정합니다.
 3. 기본(`--encoder auto`)은 실행을 시작할 때 생성한 시험 화면을 0.5초 인코딩해 봅니다. NVENC 가 되면 NVENC, 안 되면 SVT 를 쓰고, 고른 인코더와 이유를 로그에 남깁니다. 둘 다 안 되면 할 일을 알려 주고 종료합니다.
    - `--dry-run`·`--find-dups` 는 빠르게 끝나도록 시험 인코딩 없이 ffmpeg 의 인코더 목록으로만 판단합니다.
    - `--encoder nvenc`·`--encoder svt` 로 정하면 시험 없이 그대로 씁니다. 그 인코더가 ffmpeg 에 없을 때만 바로 종료합니다. 파일이 줄줄이 실패로 기록되지 않게 하기 위해서입니다.
+   - 자동 선택이 NVENC 를 고르고 ffmpeg 에 `libsvtav1` 도 있으면, NVENC 인코딩이 ffmpeg 오류로 끝난 파일을 같은 실행 안에서 SVT 로 한 번 더 인코딩합니다(폴더 변환과 `--try` 모두). 로그에 `retrying with libsvtav1 (CPU)` 가 남고, `encoder choice:` 줄 끝에 `a file NVENC cannot encode is tried again with libsvtav1 (CPU)` 가 붙습니다. 출력 검증에서 실패한 파일은 다시 인코딩하지 않습니다. SVT 도 실패하면 전처럼 `fail` 로 기록합니다.
+     - 흔한 경우는 4:2:2·4:4:4 원본(캠코더, 화면 녹화, 편집용 중간 파일)입니다. RTX 4060 의 AV1 NVENC 는 둘 다 받지 않았습니다.
+4. SVT(`libsvtav1`)는 4:2:0 만 인코딩하므로 4:2:2·4:4:4 원본은 4:2:0 으로 바뀝니다. 색 정보가 줄고, 비트 깊이는 10-bit 까지 그대로입니다. 자동 대체와 `--encoder svt` 모두 그렇고, 그런 파일마다 로그에 `note: source pixel format <형식> is not 4:2:0` 이 남습니다.
+   - 기본 설정은 원본을 백업 폴더에 보관합니다. 편집 등으로 원래 색 정보가 필요하면 `--delete-original` 을 쓰지 말고 원본을 보관하세요.
 
 ## 환경별 설정
 
@@ -434,7 +438,7 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
      - 대상에 같은 이름이 있으면 옮기지 않고 로그에 남깁니다.
      - 비게 된 폴더는 지웁니다.
 2. 5분 이상 영상은 3곳에서 20초씩 샘플을 인코딩해 압축률을 예측합니다. `--max-ratio`+5% 를 넘으면 원본을 그대로 둡니다.
-3. `<이름>.av1tmp.mkv` 로 인코딩합니다. GPU 디코딩이 실패하면 CPU 디코딩으로 다시 시도합니다.
+3. `<이름>.av1tmp.mkv` 로 인코딩합니다. GPU 디코딩이 실패하면 CPU 디코딩으로 다시 시도합니다. 자동 선택으로 NVENC 를 쓰는 실행에서 그래도 실패하면 SVT 로 한 번 더 시도합니다([준비물](#준비물)의 인코더 설명).
 4. 다음 항목으로 검증합니다. 하나라도 어긋나면 원본을 그대로 둡니다.
    - AV1 인지
    - 재생 길이(±0.5%)
@@ -586,11 +590,12 @@ NVENC 공통 설정:
 | 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |
 | `No usable AV1 encoder` | NVENC·SVT 모두 시험 인코딩 실패. 출력의 이유를 보고 `Fix:` 를 따름: libsvtav1 이 든 ffmpeg(Gyan full, BtbN)를 설치하고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정 |
 | `... has no av1_nvenc encoder` | `--encoder nvenc` 로 정했는데 쓰는 ffmpeg 에 NVENC AV1 이 없음. BtbN·Gyan 빌드로 바꾸고 `AV1BATCH_FFDIR` 지정, 또는 `--encoder` 를 빼서 자동 선택 |
+| 로그에 `Provided device doesn't support required NVENC features` 뒤 `retrying with libsvtav1` | NVENC 가 받지 않는 픽셀 형식(4:2:2·4:4:4)의 원본. 자동 선택이면 그 파일만 SVT 로 다시 인코딩하고, 출력은 4:2:0 이 됨(`note: source pixel format ...`). `--encoder nvenc` 로 정했으면 대체 없이 `fail` 로 남으므로 `--retry-failed --encoder svt` 로 다시 시도 |
 | `Driver does not support the required nvenc API version` / `No capable devices found` | NVIDIA 드라이버가 오래됐거나 GPU 가 AV1 인코딩 미지원(RTX 30 이하). 자동 선택이면 SVT 로 넘어가고 로그의 `encoder choice:` 에 이유가 남음. NVENC 를 쓰려면 드라이버 업데이트 |
 | 변환했는데 여유 공간이 줄었음 | 기본 설정은 원본을 같은 드라이브의 `<폴더>_orig` 에 보관하므로 변환본 크기만큼 더 씀. 변환본을 확인한 뒤 `_orig` 를 다른 드라이브로 옮기거나 지우면 확보됨([공간 변화 읽기](#공간-변화-읽기)) |
 | `--archive-dir needs Windows PowerShell` | macOS·Linux 에서 `--archive-dir` 사용. `--backup-dir` 로 대신 지정 |
 | `Another av1batch run is already working on ...` | 같은 폴더에 대한 실행이 이미 있음. 끝나기를 기다리거나 그 실행을 멈춤 |
-| 로그에 `no new frame for 10 min, ffmpeg killed` | ffmpeg 가 10분 동안 새 프레임을 내지 못해(원본 읽기 멈춤, GPU 드라이버 멈춤 등) 강제 종료함. GPU 디코드였으면 CPU 디코드로 한 번 더 시도하고, 그래도 안 되면 `fail` 로 기록하고 다음 파일로 넘어감. `--retry-failed` 로 다시 시도 |
+| 로그에 `no new frame for 10 min, ffmpeg killed` | ffmpeg 가 10분 동안 새 프레임을 내지 못해(원본 읽기 멈춤, GPU 드라이버 멈춤 등) 강제 종료함. GPU 디코드였으면 CPU 디코드로 한 번 더 시도하고, 자동 선택으로 NVENC 를 쓰는 실행이면 그다음 SVT 로 한 번 더 시도함. 그래도 안 되면 `fail` 로 기록하고 다음 파일로 넘어감. `--retry-failed` 로 다시 시도 |
 | 변환이 갑자기 아주 느려짐 | 다른 프로그램이 GPU(연산·VRAM)를 크게 쓰는 중. `nvidia-smi` 로 확인 |
 | Windows 에서 파일명이 `?` 로 보이거나 출력 오류 | `$env:PYTHONUTF8 = 1` 설정 후 실행 |
 | 테스트 클립이 길이·프레임 수 검증에서 실패 | `-ss` + `-c copy` 로 잘라낸 클립은 앞부분 프리롤 프레임 때문에 오탐. 처음부터 자르거나 `testsrc2` 등으로 만든 클립 사용 |
