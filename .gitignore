@@ -12,6 +12,10 @@
 !/.claude-plugin/
 !/.codex-plugin/
 !/.agents/
+# release files and CI
+!/LICENSE
+!/CHANGELOG.md
+!/.github/
 # written by Claude Code when it loads the plugin
 /claude-plugin/*/.claude-plugin/types/
 __pycache__/
