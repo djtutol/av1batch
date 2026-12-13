@@ -9,7 +9,10 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 
 - Video files of 1,000,000 bytes or less are left out; the dry run and the `Result:` line say how many (`--try` converts one of any size). During the run, HEVC files are skipped unless `--skip-codec` says otherwise.
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves or deletes the original.
-- When `auto` picks NVENC and the ffmpeg build has `libsvtav1`, a file NVENC cannot encode (a 4:2:2 or 4:4:4 source) is tried again with SVT in the same run; a source with decode errors then fails. SVT makes such a file 4:2:0, and the log says so once it is converted (`references/setup.md`).
+- A file whose encode log has errors from reading the source (a damaged or cut-short file) is still converted, but its original is never deleted or replaced, even with `--delete-original`; the run then ends with exit code 4.
+  Damage in copied streams (audio, subtitles) gives no such error and is not caught.
+- When `auto` picks NVENC and the ffmpeg build has `libsvtav1`, a file NVENC cannot encode (a 4:2:2 or 4:4:4 source) is tried again with SVT in the same run. SVT makes such a file 4:2:0, and the log says so once it is converted (`references/setup.md`).
+  That retry uses ffmpeg `-xerror`: if ffmpeg ends on an error decoding the source, the file fails and its original stays.
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
 - By default originals are moved to `<root>_orig`, never deleted.
 
@@ -52,7 +55,7 @@ These hold for every request, whether or not a reference file was read.
 
 - Folder runs start with `--dry-run`. Show the user its summary line and first entries before any real run.
 - Originals are kept unless the user has explicitly chosen to delete them; long runs keep them too. Get explicit user confirmation before adding any option that deletes:
-  - `--delete-original`: deletes verified originals. VR originals are still kept in `<root>_orig`.
+  - `--delete-original`: deletes verified originals. VR originals are still kept in `<root>_orig`, and originals of files whose source gave errors while read stay at their own path.
   - `--delete-vr-original`: together with `--delete-original`, deletes VR originals too. On its own it deletes nothing.
   - `--delete-dups`: deletes duplicate copies at run start.
 - Before `--delete-dups`, run `--find-dups`, show its report and ask the user which copy to keep.
@@ -96,10 +99,12 @@ When the user names one video file (or asks to try one first and picks one), con
 
 Report back in the user's language.
 
-1. Outcome first: files converted, failures and why. A folder run that reaches its end prints `Result: N converted, M skipped, K failed; exit code C` (with `, N not started` after a stop, and in brackets a count of earlier failures not retried and of files of 1,000,000 bytes or less left out).
+1. Outcome first: files converted, failures and why. A folder run that reaches its end prints `Result: N converted, M skipped, K failed; exit code C`.
+   After a stop it adds `, N not started`; in brackets it counts earlier failures not retried, files converted from a source with errors reading it, and files of 1,000,000 bytes or less left out.
    A run that could not start or was interrupted may have no `Result:` line. Exit codes:
-   - 0: no file failed in this run.
+   - 0: no file failed in this run, and none was converted from a source with read errors.
    - 3: at least one file failed (read its `FAIL` line). `--try` gives 3 when the file could not be converted.
+   - 4: no file failed, but a file was converted from a source that gave errors while read (its `note: errors reading the source` line). `--try` gives 4 when it made the output but the source gave such errors.
    - 1: the run could not start (no encoder, another run on the root).
    - 2: wrong arguments.
    - 130: interrupted.
@@ -110,3 +115,6 @@ Report back in the user's language.
 3. With the default backup on the same drive, the drive has less free space after converting; say so plainly.
 4. Then list anything the user should check. VR originals are kept in `<root>_orig`, or on the archive drive given with `--archive-dir`; the user may want to check playback before deleting them.
    Files with a `note: source pixel format ... is not 4:2:0` line were made 4:2:0 (less colour detail): the note comes after the file's `done:` line (`--try`: after its `output:` line). Their originals are kept unless `--delete-original` was given.
+5. Files with a `note: errors reading the source` line (after `done:`; `--try`: after `output:`), and those a run lists at its start as converted in earlier runs from a source with errors reading it:
+   - give the output path and where the original is (its `original:` line; under `--delete-original` it stays at its own path);
+   - say that parts of the source may be missing from the output, and ask the user to play it before deleting the original or its backup.

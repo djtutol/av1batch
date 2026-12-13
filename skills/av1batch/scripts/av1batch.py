@@ -32,8 +32,11 @@ FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe
 # a folder run leaves out video files of this many bytes or less, and says how many (--try takes any size)
 MIN_BYTES = 1_000_000
 # exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
-# 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; 130 interrupted (Ctrl+C)
+# 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; SOURCE_ERRORS_EXIT finished with no failed
+# file, but a file was converted from a source that gave errors while it was read (source_errors): its original is
+# kept, even with --delete-original; 130 interrupted (Ctrl+C)
 FAILED_EXIT = 3
+SOURCE_ERRORS_EXIT = 4
 # set in the background copy of a run that --detach starts: a token, never a path. Once it holds the root's lock,
 # that run creates <root>/.av1batch/detach-<token>.ready (a new file only). A value of another form is ignored,
 # and a run without --detach ignores it whatever it is
@@ -123,7 +126,8 @@ def is_vr(rel, vs):
 
 MOVED = "moved from "  # note of a state.tsv row written for a file collect_group moved; it is not a conversion
 
-# where each converted file's original went: rel, deleted|backup|archive, path, size, mtime_ns (may be empty)
+# where each converted file's original went: rel, deleted|backup|archive|source (left at its own path), path, size,
+# mtime_ns (may be empty)
 ORIGINALS = "originals.tsv"
 
 
@@ -647,6 +651,70 @@ def decode_errors(path, dur, hwdec):
     return None
 
 
+# lines of an encode log that are not about reading the source: the encoder and the output side, and SVT-AV1's
+# settings, which it prints as Svt[info] lines whatever ffmpeg's log level
+NOT_SOURCE = ("frame=", "Svt[", "[libsvtav1 @", "[av1_nvenc @", "[out#", "[vost#", "[enc:", "Last message repeated",
+              "av1batch:")
+
+
+def source_errors(log):
+    """(count, first) of the lines ffmpeg wrote to log (an encode at -loglevel error) while reading or decoding the
+    source: demuxer and decoder errors, such as a damaged packet or a file that ends early. Such an encode leaves the
+    broken part out and still exits 0, and the output checks pass it when the source gives no frame count (MKV).
+    Streams copied as they are (audio, subtitles) are not decoded, so damage there gives no line. (0, '') when
+    there is none or the log cannot be read."""
+    n, first = 0, ""
+    try:
+        with open(log, "rb") as f:
+            next(f, None)  # the command line run_ffmpeg wrote
+            for chunk in f:
+                for line in chunk.decode("utf-8", errors="replace").split("\r"):
+                    line = line.strip()
+                    if line and not line.startswith(NOT_SOURCE):
+                        n += 1
+                        first = first or line[:200]
+    except OSError:
+        return 0, ""
+    return n, first
+
+
+def source_errors_note(n, first, log):
+    """The note for an output made from a source that gave errors while it was read (source_errors)."""
+    return (f"note: errors reading the source: ffmpeg reported {n} line{'s' if n != 1 else ''} (first: {first}; "
+            f"log: {log}). The output may be missing parts of the source; play it before deleting the original")
+
+
+# the state.tsv note of a conversion from a source that gave errors while it was read, after out_md5: where the
+# original is (left at its own path, or the backup as usual) and the output, last since a path may hold spaces
+SOURCE_ERRORS_ROW = re.compile(r"\bsource_errors=(\d+) original=(source|backup) output=(.+)$")
+
+
+def source_error_rows(state_path):
+    """rel -> (error lines, 'source' or 'backup', output rel) of each file whose last state.tsv row is a conversion
+    from a source that gave errors while it was read."""
+    rows = {}
+    for line in state_path.read_text(encoding="utf-8").splitlines() if state_path.exists() else []:
+        f = line.split("\t")
+        if len(f) >= 2:
+            m = SOURCE_ERRORS_ROW.search(f[6]) if f[1] == "done" and len(f) > 6 else None
+            rows[f[0]] = (int(m.group(1)), m.group(2), m.group(3)) if m else None
+    return {rel: r for rel, r in rows.items() if r}
+
+
+def kept_output_path(src):
+    """A free name beside src for the output of a source whose original stays at its own path and has the output's
+    name (an MKV): <stem>.av1.mkv, then <stem>.av1 (2).mkv and so on, as --try names its outputs (trial_names). It is
+    created empty (O_EXCL), so no file is written over. None when the first 999 names are all taken."""
+    for n in range(1, 1000):
+        p = trial_names(src.parent, src, n)[0]
+        try:
+            os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return p
+        except FileExistsError:
+            continue
+    return None
+
+
 def check_output(args, info, vs, tmp):
     """Why the encoded tmp does not match the source, or None if it does."""
     oinfo = probe(tmp)
@@ -776,8 +844,11 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
         say(f"    {chroma_note(vs)}")
     if out_size / size > args.max_ratio:
         say(f"    note: above --max-ratio {args.max_ratio}; a folder run would keep this original as it is")
+    n_err, first_err = source_errors(log)
+    if n_err:  # a folder run would keep this original, even with --delete-original
+        say(f"    {source_errors_note(n_err, first_err, log)}")
     say("Play the output and compare. Nothing else was changed; delete the output when you are done with it.")
-    return 0
+    return SOURCE_ERRORS_EXIT if n_err else 0
 
 
 def run_ffmpeg(cmd, logfile):
@@ -1234,7 +1305,7 @@ class Space:
         self.vols = collections.OrderedDict()  # key -> {"labels", "path", "start"}
         self.lock = threading.Lock()
         self.expect = collections.defaultdict(int)
-        self.files = self.src = self.out = self.deleted = self.archived = self.already = 0
+        self.files = self.src = self.out = self.deleted = self.archived = self.already = self.in_place = 0
         self.backed = {}  # rel -> (size, volume key of its backup path)
         self.archive = archive
         for label, path in places:
@@ -1265,14 +1336,18 @@ class Space:
             v["labels"].append(label)
         return dev
 
-    def converted(self, rel, final, size, out_size, backup_path=None):
-        """final: the output, in the source's folder. backup_path: where the original went (None: deleted)."""
+    def converted(self, rel, final, size, out_size, backup_path=None, in_place=False):
+        """final: the output, in the source's folder. backup_path: where the original went (None: deleted).
+        in_place: the original stayed at its own path, beside the output."""
         with self.lock:
             self.files += 1
             self.src += size
             self.out += out_size
             self.expect[self.key(final.parent)] += size - out_size  # the original left, the output came
-            if backup_path is None:
+            if in_place:
+                self.expect[self.key(final.parent)] -= size
+                self.in_place += size
+            elif backup_path is None:
                 self.deleted += size
             else:
                 k = self.key(backup_path)
@@ -1324,6 +1399,8 @@ class Space:
                          f"{g(unk)} on a drive that could not be identified" if unk else ""]
                 tail = " (" + ", ".join(x for x in parts if x) + ")"
             where.append(f"{g(kept)} kept in {backup}" + tail)
+        if self.in_place:
+            where.append(f"{g(self.in_place)} left in place (errors reading the source)")
         if self.archived:
             where.append(f"{g(self.archived)} moved on to {self.archive}")
         if self.already:
@@ -1647,6 +1724,8 @@ def main():
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
     # handled, and the output of a conversion it records as done (a small source makes a small output)
     outputs = {Path(rel).with_suffix(".mkv").as_posix() for rel, s in state.items() if s == "done"}
+    earlier_errors = source_error_rows(state_path)  # their output may have another name (kept_output_path)
+    outputs |= {out for _, _, out in earlier_errors.values()}
     small = sum(1 for p in videos if p.stat().st_size <= MIN_BYTES
                 and state.get(p.relative_to(root).as_posix()) not in FINAL_STATES
                 and p.relative_to(root).as_posix() not in outputs)
@@ -1678,6 +1757,12 @@ def main():
     if small:
         say(f"  {small} video file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out: "
             "not converted or listed (--try FILE converts one)")
+    if earlier_errors:  # said again on every run, so the note is not lost with an earlier run's output
+        say(f"  {len(earlier_errors)} file{'s' if len(earlier_errors) != 1 else ''} converted in earlier runs from a "
+            "source with errors reading it; play each output before deleting its original:")
+        for rel, (n_err, where, out) in earlier_errors.items():
+            say(f"    {out}: {n_err} error line{'s' if n_err != 1 else ''}; original "
+                + (f"kept at {rel}" if where == "source" else f"{rel} kept as a backup (see {ORIGINALS})"))
     if args.dry_run:
         say(f"  encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
         if not args.delete_original or not args.delete_vr_original:
@@ -1742,6 +1827,7 @@ def main():
         counts["done" if status == "done" else "fail" if status == "fail" else "skip"] += 1
 
     converted = 0
+    source_errors_done = 0  # this run's files converted from a source that gave errors while it was read
     prev = None
     for i, src in enumerate(todo, 1):
         if prev is not None:  # the file before has been handled, whatever its outcome
@@ -1869,10 +1955,19 @@ def main():
         os.utime(tmp, (st.st_atime, st.st_mtime))
         # the output's bytes, so --delete-dups can later tell it from another file of its name and size
         out_hash = md5_file(tmp)
+        # errors reading the source: the output may lack part of it, so its original is neither deleted nor replaced
+        n_err, first_err = source_errors(used_log)
+        keep = delete and n_err > 0  # the original stays at its own path despite --delete-original
+        if keep and final == src:  # an MKV source: the output must not take its name
+            final = kept_output_path(src)
+            if final is None:  # the temp output is a leftover that the next run removes
+                say(f"    FAIL: no free output name beside {src} (its original is kept: errors reading the source)")
+                outcome(rel, "fail", size, out_size, secs, "no free output name; errors reading the source")
+                continue
         if delete:
             # commit the output first, so a crash here never loses both files
             os.replace(tmp, final)
-            if final != src:
+            if final != src and not keep:
                 try:
                     src.unlink()
                 except PermissionError:
@@ -1912,9 +2007,14 @@ def main():
                     outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
                 continue
         say(f"    output: {final}")
-        say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
-        space.converted(rel, final, size, out_size, None if delete else backup / rel)
-        if delete:
+        if keep:
+            say(f"    original: kept at {src} (not deleted despite --delete-original: errors reading the source)")
+        else:
+            say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
+        space.converted(rel, final, size, out_size, None if delete else backup / rel, in_place=keep)
+        if keep:
+            originals.record(rel, "source", src, size)
+        elif delete:
             originals.record(rel, "deleted", "", size)
         else:
             try:
@@ -1931,7 +2031,13 @@ def main():
               f"{secs / 60:.1f} min ({speed:.2f}x realtime), video size -{(space.src - space.out) / 1e9:.1f} GB so far")
         if file_args.encoder == "svt" and chroma_note(vs):  # only now: a skip or a failure keeps the original as it was
             say(f"    {chroma_note(vs)}")
-        outcome(rel, "done", size, out_size, secs, f"out_md5={out_hash}")
+        note = f"out_md5={out_hash}"
+        if n_err:
+            say(f"    {source_errors_note(n_err, first_err, used_log)}")
+            source_errors_done += 1
+            note += (f" source_errors={n_err} original={'source' if keep else 'backup'} "
+                     f"output={final.relative_to(root).as_posix()}")
+        outcome(rel, "done", size, out_size, secs, note)
 
     if prev is not None:
         settle(prev)
@@ -1943,14 +2049,18 @@ def main():
         say(line)
     say(f"Finished. Video size -{(space.src - space.out) / 1e9:.1f} GB this run (not the same as free space: "
         f"see above). State: {state_path}")
-    code = FAILED_EXIT if counts["fail"] else 0
+    code = FAILED_EXIT if counts["fail"] else SOURCE_ERRORS_EXIT if source_errors_done else 0
     left = len(todo) - sum(counts.values())
+    n, m = source_errors_done, len(earlier_errors)
     notes = ([f"{earlier_fail} failed in earlier runs, not retried: add --retry-failed"] if earlier_fail else []) \
+        + ([f"{n} converted from a source with errors reading it, original{'s' if n != 1 else ''} kept"] if n else []) \
+        + ([f"{m} converted in earlier runs from a source with errors reading it, listed at the start"] if m else []) \
         + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
         + (f", {left} not started" if left else "")
         + (f" ({'; '.join(notes)})" if notes else "")
-        + f"; exit code {code}" + (" (see the FAIL lines above)" if code else ""))
+        + f"; exit code {code}" + (" (see the FAIL lines above)" if code == FAILED_EXIT
+                                   else " (see the 'errors reading the source' notes above)" if code else ""))
     if code:
         sys.exit(code)
 
