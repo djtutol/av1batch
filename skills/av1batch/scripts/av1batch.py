@@ -1624,7 +1624,9 @@ def main():
     ap.add_argument("--max-ratio", type=float, default=0.85,
                     help="keep original if output/original size is above this (default 0.85)")
     ap.add_argument("--backup-dir", type=Path, help="where originals go (default: <root>_orig)")
-    ap.add_argument("--delete-original", action="store_true", help="delete originals instead of moving them")
+    ap.add_argument("--delete-original", action="store_true",
+                    help="delete originals instead of moving them (an original to delete is decoded on the CPU, also with "
+                         "nvenc, and kept if that gives errors; damage that gives no error line is not caught: README)")
     ap.add_argument("--delete-vr-original", action="store_true",
                     help="with --delete-original, delete VR originals too (default: VR originals are moved to backup)")
     ap.add_argument("--archive-dir", metavar="WINPATH",
@@ -1926,12 +1928,18 @@ def main():
             if est is not None:
                 say(f"    sample estimate {est:.0%}")
 
+        tmp = src.with_name(src.stem + TMP_SUFFIX)
+        # an original this run deletes or replaces: decoded on the CPU, whose decoder reports damage that the GPU
+        # decoder passes over without a line (#34); such lines keep the original (source_errors)
+        enc_args = args
+        if delete and "-hwaccel" in build_cmd(args, src, tmp, info, vs):
+            enc_args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
+            say("    CPU decode (--delete-original): the GPU decoder passes over some damage")
         if args.encoder == "nvenc":
             say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, preset {nv_preset(args, vs)}")
         else:
             say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, svt preset {args.preset}")
 
-        tmp = src.with_name(src.stem + TMP_SUFFIX)
         # file names are capped at 255 bytes; Korean takes 3 bytes per char in UTF-8
         log_name = rel.replace("/", "__")[-150:].encode()[-251:].decode(errors="ignore")
         log = work / "logs" / (log_name + ".log")
@@ -1939,8 +1947,8 @@ def main():
         covers = extract_covers(src, info, work)
         file_args, used_log = args, log  # the encoder settings and the log of the last attempt
         try:
-            rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
-            used_hwdec = "-hwaccel" in build_cmd(args, src, tmp, info, vs)
+            rc = run_ffmpeg(build_cmd(enc_args, src, tmp, info, vs, covers=covers), log)
+            used_hwdec = "-hwaccel" in build_cmd(enc_args, src, tmp, info, vs)
             if rc != 0 and used_hwdec:
                 say(f"    ffmpeg rc={rc} with GPU decode, retrying with CPU decode")
                 cpu_args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
