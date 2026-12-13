@@ -24,6 +24,13 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   That retry uses ffmpeg `-xerror`: if ffmpeg ends on an error decoding the source, the file fails and its original stays.
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
 - By default originals are moved to `<root>_orig`, never deleted.
+- A folder run leaves out of its input the videos under this run's `--backup-dir` when that folder is inside the root,
+  and the videos at a path `originals.tsv` gives as where an original is kept (`backup`, any row, by path alone).
+  It says so at its start (`N video file(s) left out as kept originals`).
+  Such a file is not converted, not deleted by `--delete-original`, and not a duplicate for `--find-dups` or `--delete-dups`.
+  An earlier backup folder inside the root that the record does not point to (no `originals.tsv`, or a row cut short in its path)
+  is searched like any other folder unless it is this run's `--backup-dir`.
+  Before adding `--delete-original` in a root with such a folder, tell the user to move it outside the root or give it as `--backup-dir`.
 
 ## Before the first command
 

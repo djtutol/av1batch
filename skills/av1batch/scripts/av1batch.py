@@ -146,10 +146,13 @@ class Originals:
         self.path = work / ORIGINALS
         self.lock = threading.RLock()
         self.held = {}  # normalised backup path -> (rel, size, mtime_ns) of originals recorded there
+        self.kept = set()  # normalised path of every 'backup' row, any row, whatever its size and mtime (#44)
         last = {}
         try:
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 f = line.split("\t")
+                if len(f) >= 3 and f[1] == "backup" and f[2]:
+                    self.kept.add(self.norm(f[2]))
                 if len(f) >= 4:
                     last[f[0]] = f
         except OSError:
@@ -168,6 +171,7 @@ class Originals:
                 f.write("\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n")
             if where == "backup":
                 self.held[self.norm(path)] = (rel, size, mtime_ns)
+                self.kept.add(self.norm(path))
 
     def moved(self, src, where, dst, size, mtime_ns):
         """The backup file src (size, mtime_ns as read before it moved) is now at dst: 'archive' or a 'backup'
@@ -184,6 +188,11 @@ class Originals:
     def holds(self, path):
         """True when a record says an original is in the backup at path."""
         return self.norm(path) in self.held
+
+    def named(self, path):
+        """True when any record has named path as where an original was kept in the backup (by path alone: a later
+        row, a size or a modification time that no longer match do not take it back). Such a file is never a source."""
+        return self.norm(path) in self.kept
 
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
@@ -1910,13 +1919,25 @@ def main():
                 t.unlink(missing_ok=True)
         # files an interrupted run had set aside to check before deleting, and originals an archive conflict
         # left under another name: the record of where an original is follows it to its name
-        restored = lambda old, new, size, mtime_ns: originals.moved(old, "backup", new, size, mtime_ns)
+        def restored(old, new, size, mtime_ns):
+            if originals.named(old):  # by path alone, as named(): the name it gets back is left out of the search (#44)
+                originals.kept.add(originals.norm(new))
+            originals.moved(old, "backup", new, size, mtime_ns)
         restore_quarantined(root, restored, originals.holds)  # a backup folder under root is restored here (#43)
         restore_quarantined(backup, restored, originals.holds)
 
     videos = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
               and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
               and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]]
+    # originals kept under root: in this run's backup folder, or where originals.tsv names one (an earlier run's
+    # backup folder). Not sources, so --delete-original never converts and deletes one, and not duplicates (#44)
+    inside = root in backup.parents
+    kept_out = {p for p in videos if (inside and backup in p.parents) or originals.named(p)}
+    if kept_out:
+        videos = [p for p in videos if p not in kept_out]
+        say(f"  {len(kept_out)} video file{'s' if len(kept_out) != 1 else ''} left out as kept originals, "
+            + (f"in {backup} or " if inside else "") + f"where {work / ORIGINALS} names one: "
+            "not converted, not checked for duplicates")
     files = [p for p in videos if p.stat().st_size > MIN_BYTES]
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
     # handled, and the output of a conversion it records as done (a small source makes a small output)

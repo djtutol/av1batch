@@ -3,7 +3,7 @@
 ffmpeg/ffprobe are replaced by stubs, so no real video, encoder or batch folder is needed.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import hashlib, json, os, re, shutil, subprocess, sys, tempfile, unittest
+import contextlib, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -800,6 +800,161 @@ class DupSelfMatch(Tmp):
             deleted, _ = self.dups([keep, dup], True)
         self.assertEqual(deleted, [])
         self.assertEqual(dup.read_bytes(), SRC_BYTES)
+
+
+class BackupUnderRoot(Tmp):
+    """4. #44: originals kept in a backup folder under the folder converted (this run's --backup-dir, or a path
+    originals.tsv records as where an original is kept) are not sources and not duplicates: a run with
+    --delete-original or --delete-dups never converts or deletes them."""
+
+    LAYOUTS = ("BK", "sub/BK", ".av1batch/BK", "outside", "parent")
+    OTHER = b"another video at a path a record names, with other bytes" * 30_000
+
+    def layout(self, name):
+        """(root, backup) for --backup-dir <root>\\BK, <root>\\sub\\BK, <root>\\.av1batch\\BK, a folder beside root,
+        and root's parent folder (outside root, root inside it)."""
+        base = self.tmp / name.replace("/", "_")
+        root = base / "Videos"
+        backup = {"outside": base / "OUT", "parent": base}.get(name, root / name)
+        return root, backup
+
+    def convert(self, root, *extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.run_main(root, "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", *extra)
+        return code, out.getvalue()
+
+    @staticmethod
+    def ledger(root):
+        """Last originals.tsv row of each rel."""
+        rows = (root / ".av1batch" / av1batch.ORIGINALS).read_text(encoding="utf-8").splitlines()
+        return {f[0]: f for f in (l.split("\t") for l in rows)}
+
+    def assert_original_kept(self, root, rel="a.mp4", data=SRC_BYTES):
+        """The file originals.tsv records as rel's original still has the original's SHA-256."""
+        where, path = self.ledger(root)[rel][1:3]
+        self.assertEqual(where, "backup")
+        self.assertEqual(hashlib.sha256(Path(path).read_bytes()).hexdigest(), hashlib.sha256(data).hexdigest())
+
+    def sources(self, root):
+        """rels state.tsv has a conversion outcome or a dup delete for (rows a collect move wrote left out)."""
+        return {r[0] for r in state_rows(root) if not (len(r) > 6 and r[6].startswith(av1batch.MOVED))}
+
+    def test_backup_folder_is_not_converted_again(self):
+        # the issue's plain case: convert with --backup-dir, then run again in the same folder with --delete-original
+        for name in self.LAYOUTS:
+            with self.subTest(backup=name):
+                root, backup = self.layout(name)
+                self.write(root / "a.mp4", SRC_BYTES)
+                self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                self.assertEqual(self.ledger(root)["a.mp4"][2], str(backup / "a.mp4"))
+                code, out = self.convert(root, "--backup-dir", backup, "--delete-original")
+                self.assertEqual(code, None)
+                self.assertIn("0 files to process", out)
+                self.assert_original_kept(root)
+                self.assertEqual(self.sources(root), {"a.mp4"})
+                inside = name in ("BK", "sub/BK")  # .av1batch was always left out of the search
+                self.assertEqual("left out as kept originals" in out, inside, out)
+
+    def test_earlier_backup_folder_named_by_originals_tsv(self):
+        # review 2 of PR #43, finding 1: an earlier run kept its originals in <root>\previous, and an archive conflict
+        # set the original aside there (the state that run leaves, written here). A later run with another backup
+        # folder gives it its name back first (#43), then must not take it as a source and delete it.
+        for later in ("outside", "BK"):
+            with self.subTest(later_backup=later):
+                root, backup = self.layout(later)
+                self.write(root / "a.mkv", b"\0" * 100_000)  # the AV1 output
+                (root / ".av1batch").mkdir(parents=True)
+                (root / ".av1batch" / "state.tsv").write_text(f"a.mp4\tdone\t{len(SRC_BYTES)}\t100000\t1.0\t1\t\n",
+                                                              encoding="utf-8")
+                kept = root / "previous" / "a.mp4"
+                aside = self.write(kept.with_name("a.mp4" + av1batch.QUARANTINE[1] + "0a1b2c3d"), SRC_BYTES)
+                st = aside.stat()
+                # only the row the archive step wrote: the row naming previous\a.mp4 is the one the restore writes
+                av1batch.Originals(root / ".av1batch").record("a.mp4", "backup", aside, st.st_size, st.st_mtime_ns)
+                code, out = self.convert(root, "--backup-dir", backup, "--delete-original")
+                self.assertEqual(code, None)
+                self.assertIn("restored", out)
+                self.assertIn("0 files to process", out)
+                self.assertEqual(self.ledger(root)["a.mp4"][2], str(kept))
+                self.assert_original_kept(root)
+                self.assertEqual(self.sources(root), {"a.mp4"})
+
+    def test_record_that_does_not_match_the_file_still_keeps_it_out(self):
+        # originals.tsv judges by path only: a recorded backup path whose file has other bytes, or a row without the
+        # modification time (unreadable when it was written), still keeps that file out; the doubt keeps it, it is
+        # not taken as a source. A truncated later row (the archive step's) leaves the complete row before it in force.
+        cases = {"other bytes": ("{size}\t{mtime}", self.OTHER, ""),
+                 "no mtime": ("{size}\t", SRC_BYTES, ""),
+                 "later row truncated": ("{size}\t{mtime}", SRC_BYTES, "a.mp4\tarchive\tE:\\Videos_orig\\a.mp4\t11")}
+        for case, (fields, data, after) in cases.items():
+            with self.subTest(case=case):
+                root, backup = self.layout("outside")
+                root = root.with_name(case.replace(" ", "_"))
+                kept = self.write(root / "old" / "a.mp4", data)
+                st = kept.stat()
+                (root / ".av1batch").mkdir(parents=True)
+                row = f"a.mp4\tbackup\t{kept}\t" + fields.format(size=len(SRC_BYTES), mtime=st.st_mtime_ns)
+                (root / ".av1batch" / av1batch.ORIGINALS).write_text(row + "\n" + after, encoding="utf-8")
+                code, out = self.convert(root, "--backup-dir", backup, "--delete-original")
+                self.assertEqual(code, None)
+                self.assertIn("0 files to process", out)
+                self.assertEqual(kept.read_bytes(), data)
+                self.assertEqual(self.sources(root), set())
+
+    def test_set_aside_file_a_record_names_stays_out_under_its_name(self):
+        # the record of the set-aside original does not match it (another size): the restore writes no new row, and
+        # the name the file gets back is still left out, by the path the record gave
+        root, backup = self.layout("outside")
+        kept = root / "previous" / "a.mp4"
+        aside = self.write(kept.with_name("a.mp4" + av1batch.QUARANTINE[1] + "0a1b2c3d"), SRC_BYTES)
+        (root / ".av1batch").mkdir(parents=True)
+        av1batch.Originals(root / ".av1batch").record("a.mp4", "backup", aside, 12345, aside.stat().st_mtime_ns)
+        code, out = self.convert(root, "--backup-dir", backup, "--delete-original")
+        self.assertEqual(code, None)
+        self.assertIn("restored", out)
+        self.assertIn("0 files to process", out)
+        self.assertEqual(kept.read_bytes(), SRC_BYTES)
+        self.assertEqual(self.ledger(root)["a.mp4"][2], str(aside))  # not advanced: the size does not match
+
+    def test_no_record_this_runs_backup_folder_still_left_out(self):
+        # no originals.tsv (removed, or a run before it), or only a truncated row: this run's --backup-dir under root
+        # is left out by its place alone
+        for case, cut in (("no record", None), ("truncated", 4)):
+            with self.subTest(case=case):
+                root, backup = self.layout("BK")
+                root = root.with_name(case.replace(" ", "_"))
+                backup = root / "BK"
+                kept = self.write(backup / "a.mp4", SRC_BYTES)
+                (root / ".av1batch").mkdir(parents=True)
+                if cut:  # the only row, cut inside its path
+                    (root / ".av1batch" / av1batch.ORIGINALS).write_text(f"a.mp4\tbackup\t{str(kept)[:-cut]}",
+                                                                          encoding="utf-8")
+                code, out = self.convert(root, "--backup-dir", backup, "--delete-original")
+                self.assertEqual(code, None)
+                self.assertIn("0 files to process", out)
+                self.assertEqual(kept.read_bytes(), SRC_BYTES)
+
+    def test_delete_dups_keeps_originals_in_the_backup_folder(self):
+        # --find-dups and --delete-dups search the same files: the original in the backup folder is neither "a copy
+        # of the converted file's original" (it is that original) nor a byte copy of x.mp4 to remove
+        for name in ("BK", "sub/BK", "outside"):
+            for flag in ("--find-dups", "--delete-dups"):
+                with self.subTest(backup=name, flag=flag):
+                    root, backup = self.layout(name)
+                    root = root.with_name("Videos" + flag)
+                    backup = root.with_name("OUT" + flag) if name == "outside" else root / name
+                    self.write(root / "a.mp4", SRC_BYTES)
+                    self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                    copy = self.write(root / "x.mp4", SRC_BYTES)  # the same bytes under another name
+                    code, out = self.convert(root, "--backup-dir", backup, flag)
+                    self.assertEqual(code, None)
+                    self.assert_original_kept(root)
+                    self.assertFalse([r for r in state_rows(root) if r[1] == "dup_deleted"], out)
+                    if flag == "--find-dups":
+                        self.assertEqual(copy.read_bytes(), SRC_BYTES)
+                    dups = (root / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
+                    self.assertNotIn("BK/", dups)
 
 
 if __name__ == "__main__":
