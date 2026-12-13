@@ -89,10 +89,16 @@ def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
         f.write(f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
 
 
-# VR in a file or folder name: VR on its own ([VR] ..., _VR_, VR/, VR180) with no Latin letter or digit before it
-# and no Latin letter after it (so 한글VR영상 is VR: Korean names often run VR into the word), or a release code with VR at the start or end of its letters (ABCVR-123, VRKM-123).
-# DVR, driver or survival are not VR; a code needs two letters before VR, so a DVR-001 recording is not either.
-VR_NAME = re.compile(r"(?<![a-z0-9])(?:vr(?![a-z])|[a-z]{2,}vr-\d|vr[a-z]+-\d)", re.IGNORECASE)
+# VR in a file or folder name, either
+# - VR on its own ([VR] ..., _VR_, VR/, VR180): no Latin letter or digit before it and no Latin letter after it
+#   (so 한글VR영상 is VR: Korean names often run VR into the word), or
+# - a release code: two Latin letters or more, VR, up to two more letters, then a hyphen and a digit, or two digits
+#   with no hyphen (ABCVR-123, ABCVR123, sivr00123, 13dsvr00123, ABCVRA-123); or VR, one to four letters, then
+#   the same (VRKM-123, VRKM00123).
+# DVR, driver, survival, DVR-123 or DVR2023 are not VR. Taking a file for VR only keeps its original; missing one
+# deletes it under --delete-original, so a code-like name counts.
+VR_NAME = re.compile(r"(?<![a-z0-9])vr(?![a-z])"
+                     r"|(?<![a-z])(?:[a-z]{2,}vr[a-z]{0,2}|vr[a-z]{1,4})(?:-\d|\d{2})", re.IGNORECASE)
 
 
 def is_vr(rel, vs):

@@ -174,14 +174,18 @@ class VrName(Run):
 
     def test_names_with_vr_inside_a_word_are_not_vr(self):
         for rel in ("driver.mp4", "DVR/clip.mp4", "DVR\\clip.mp4", "survival.mp4", "Survival Guide/ep1.mp4",
-                    "DVR-001.mp4", "hevr.mp4"):
+                    "DVR-001.mp4", "DVR-123.mp4", "DVR123.mp4", "DVR2023.mp4", "2VR.mp4", "hevr.mp4", "vroom.mp4"):
             self.assertIsNone(av1batch.is_vr(rel, {"width": 1920, "height": 1080}), rel)
 
     def test_vr_names_stay_vr(self):
         for rel, part in (("ABCVR-123.mp4", "ABCVR-123.mp4"), ("abcvr-123.mp4", "abcvr-123.mp4"),
                           ("x/[VR] some title.mp4", "[VR] some title.mp4"), ("title_VR_.mp4", "title_VR_.mp4"),
                           ("VR/ABC-123 part 1/ABC-123A.mp4", "VR"), ("VR\\clip.mp4", "VR"),
-                          ("title VR180.mp4", "title VR180.mp4"), ("VRKM-123.mp4", "VRKM-123.mp4")):
+                          ("title VR180.mp4", "title VR180.mp4"), ("VRKM-123.mp4", "VRKM-123.mp4"),
+                          # codes without a hyphen (#20 review finding 6): main kept these originals too
+                          ("ABCVR123.mp4", "ABCVR123.mp4"), ("sivr00123.mp4", "sivr00123.mp4"),
+                          ("13dsvr00123.mp4", "13dsvr00123.mp4"), ("ABCVRA-123.mp4", "ABCVRA-123.mp4"),
+                          ("VRKM00123.mp4", "VRKM00123.mp4")):
             self.assertEqual(av1batch.is_vr(rel, {"width": 1920, "height": 1080}), f"name ({part})", rel)
 
     def test_korean_letters_next_to_vr_count_as_a_boundary(self):
@@ -208,6 +212,15 @@ class VrName(Run):
         log = self.log()
         self.assertIn("VR by name ([VR] title.mp4); its original is kept despite --delete-original", log)
         self.assertEqual(log.count("VR by "), 1)
+
+    def test_code_without_hyphen_keeps_its_original_under_delete_original(self):
+        self.write(self.root / "ABCVR123.mp4", SRC_BYTES)
+        self.write(self.root / "DVR123.mp4", SRC_BYTES + b"d")
+        self.assertIsNone(self.main(self.root, *CONV, "--delete-original"))
+        backup = self.tmp / "Videos_orig"
+        self.assertTrue((backup / "ABCVR123.mp4").is_file())
+        self.assertFalse((backup / "DVR123.mp4").exists())
+        self.assertIn("VR by name (ABCVR123.mp4)", self.log())
 
     def test_groups_use_the_same_name_rule(self):
         root = self.root
