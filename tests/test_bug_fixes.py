@@ -242,6 +242,26 @@ class Detach(Run):
         self.assertEqual(code, 3)
         self.assertIn("started and has already finished, exit code 3", self.out)
 
+    def test_two_runs_writing_run_out_at_once_keep_every_line(self):
+        """#20 review finding 5: a second --detach on a busy root appended its header and its 'Another run' line,
+        and the first run, writing on, wrote over them (Windows: an inherited handle writes at its own position)."""
+        out = self.root / ".av1batch" / "run.out"
+        out.parent.mkdir()
+        writer = "import sys, time\nfor i in range(50):\n    print(sys.argv[1], i, flush=True); time.sleep(0.01)\n"
+        children = []
+        for name in ("first", "second"):
+            fd = av1batch.append_fd(out)
+            os.write(fd, f"=== header {name}\n".encode())
+            children.append(subprocess.Popen([sys.executable, "-c", writer, name], stdout=fd, stderr=subprocess.STDOUT))
+            os.close(fd)
+        for c in children:
+            c.wait()
+        lines = out.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 102)
+        self.assertEqual([l for l in lines if l.startswith("===")], ["=== header first", "=== header second"])
+        for name in ("first", "second"):
+            self.assertEqual(sorted(int(l.split()[1]) for l in lines if l.startswith(name + " ")), list(range(50)))
+
     def test_background_run_creates_the_ready_file_only_once_it_holds_the_lock(self):
         ready = self.root / ".av1batch" / "detach-test.ready"
         with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: str(ready)}):

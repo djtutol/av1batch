@@ -1302,6 +1302,25 @@ def lock_path(root):
     return os.path.join(tempfile.gettempdir(), f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock")
 
 
+def append_fd(path):
+    """A file descriptor that only appends to path, also when several processes write to it at once (two runs
+    started with --detach on one root). On Windows the handle has append access only: a handle a child inherits
+    would otherwise write at its own position, over what another process appended meanwhile."""
+    if os.name != "nt":
+        return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                wintypes.DWORD, wintypes.HANDLE]
+    FILE_APPEND_DATA, SYNCHRONIZE, SHARE_ALL, OPEN_ALWAYS, NORMAL = 0x4, 0x100000, 0x7, 4, 0x80
+    h = k32.CreateFileW(str(path), FILE_APPEND_DATA | SYNCHRONIZE, SHARE_ALL, None, OPEN_ALWAYS, NORMAL, None)
+    if h is None or h == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(h, os.O_APPEND)
+
+
 def detach(root):
     """--detach: start this same command again in the background, apart from this terminal and session, with its
     output appended to <root>/.av1batch/run.out, and wait until it says it holds the root's lock and has opened
@@ -1329,10 +1348,10 @@ def detach(root):
     else:
         tries = [{"start_new_session": True}]  # setsid: no terminal, so closing it (SIGHUP) does not end the run
     shown = subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
-    with open(out_path, "ab") as out:
+    out = append_fd(out_path)
+    try:
         header = f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} --detach {token}: "
-        out.write(f"\n{header}{shown}\n".encode())
-        out.flush()
+        os.write(out, f"\n{header}{shown}\n".encode())
         for i, kw in enumerate(tries):
             try:
                 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env,
@@ -1341,6 +1360,8 @@ def detach(root):
             except OSError:
                 if i == len(tries) - 1:
                     raise
+    finally:
+        os.close(out)
     awake = ""
     if sys.platform == "darwin" and shutil.which("caffeinate"):
         # keeps the Mac from idle sleep until the run ends (-w: then caffeinate ends too)
