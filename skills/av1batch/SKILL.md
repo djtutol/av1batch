@@ -13,7 +13,9 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   Its original is not deleted or replaced, even with `--delete-original` (a VR original goes to `<root>_orig` unless `--delete-vr-original` is given).
   `--collect-vr` does not move such an original or its output, and `--delete-dups` does not delete them.
   With no failed file, the run ends with exit code 4 (a failure gives 3 instead).
-  Damage in copied streams (audio, subtitles) gives no such error and is not caught. GPU decode reports some damage that CPU decode reports and some it does not.
+  Damage in copied streams (audio, subtitles) gives no such error and is not caught.
+  The GPU decoder passes over some damage the CPU decoder reports, so an original `--delete-original` deletes or replaces is decoded on the CPU, also on NVENC (log: `CPU decode (--delete-original): ...`).
+  Damage the CPU decoder does not report either (common in tests on HEVC) is still not caught, and its original is deleted.
 - When `auto` picks NVENC and the ffmpeg build has `libsvtav1`, a file NVENC cannot encode (a 4:2:2 or 4:4:4 source) is tried again with SVT in the same run. SVT makes such a file 4:2:0, and the log says so once it is converted (`references/setup.md`).
   That retry uses ffmpeg `-xerror`: if ffmpeg ends on an error decoding the source, the file fails and its original stays.
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
@@ -59,6 +61,7 @@ These hold for every request, whether or not a reference file was read.
 - Folder runs start with `--dry-run`. Show the user its summary line and first entries before any real run.
 - Originals are kept unless the user has explicitly chosen to delete them; long runs keep them too. Get explicit user confirmation before adding any option that deletes:
   - `--delete-original`: deletes verified originals. VR originals are still kept in `<root>_orig` (also when their source gave errors while read), and other originals of files whose source gave errors while read, or could not be checked for them, stay at their own path.
+    An original it deletes is decoded on the CPU to check for such errors (slower than GPU decode for 4K 10-bit HEVC), but damage the CPU decoder gives no error line for is not caught. Say so when asking for the confirmation.
   - `--delete-vr-original`: together with `--delete-original`, deletes VR originals too. On its own it deletes nothing.
   - `--delete-dups`: deletes duplicate copies at run start.
 - Before `--delete-dups`, run `--find-dups`, show its report and ask the user which copy to keep.

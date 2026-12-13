@@ -1,7 +1,7 @@
 """Regression tests for bug issues #9 (exit code when a file fails), #10 (detached runs with spaces in the
 path), #17 (VR taken from a 'vr' anywhere in the path), #27 (small files left out without a word), #28 (4:2:2
-and 4:4:4 sources failing on NVENC) and #31 (a source with read errors replaced by a shorter output), on synthetic
-files in a temp folder.
+and 4:4:4 sources failing on NVENC), #31 (a source with read errors replaced by a shorter output) and #34 (damage the
+GPU decoder passes over without an error line), on synthetic files in a temp folder.
 
 ffmpeg/ffprobe are replaced by stubs, except in the one detached run that starts a real background process and the
 classes that need real ffmpeg (skipped without it).
@@ -614,7 +614,8 @@ class NvencPixelFormat(Run):
         # an MKV: fake_probe gives no nb_frames, so the frame count check cannot catch a shorter output
         src = self.write(self.root / "broken422.mkv", SRC_BYTES)
         self.assertEqual(self.run_folder("--delete-original"), av1batch.FAILED_EXIT)
-        self.assertEqual(self.ffmpeg.strict(src.name), [False, False, True])
+        # #34: with --delete-original the NVENC encode already decodes on the CPU, so no GPU decode attempt comes first
+        self.assertEqual(self.ffmpeg.strict(src.name), [False, True])
         self.assertEqual(src.read_bytes(), SRC_BYTES)
         self.assertEqual(list(self.root.rglob("*" + av1batch.TMP_SUFFIX)), [])
         self.assertEqual(state_rows(self.root)[-1][:2], ["broken422.mkv", "fail"])
@@ -1092,6 +1093,164 @@ class SourceErrorsRealFFmpeg(Tmp):
             self.assertEqual(av1batch.main_video(av1batch.probe(self.root / name))["codec_name"], "av1")
         self.assertIn("Result: 3 converted, 0 skipped, 0 failed (1 converted from a source with errors reading it, "
                       "original kept); exit code 4", r.stdout)
+
+
+class GpuDecoderSaysNothing:
+    """A stand-in ffmpeg on an NVIDIA GPU whose decoder, as NVDEC does for some damage (#34), says nothing of the damage
+    in a file whose name has 'broken': with GPU decode (-hwaccel) the encode writes no error line, and the same encode
+    decoding on the CPU writes the decoder's errors (BROKEN_LOG); both make an output and exit 0.
+    calls: (file name, GPU decode) of each encode."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, cmd, logfile):
+        src, gpu = Path(cmd[cmd.index("-i") + 1]), "-hwaccel" in cmd
+        self.calls.append((src.name, gpu))
+        write_log(cmd, logfile, BROKEN_LOG if "broken" in src.name and not gpu else SOUND_LOG)
+        Path(cmd[-1]).write_bytes(b"\0" * 100_000)
+        return 0
+
+    def gpu(self, name):
+        return [g for n, g in self.calls if n == name]
+
+
+class GpuDecodeDamage(Run):
+    """#34: a source whose damage the GPU decoder passes over without an error line was converted on NVENC with GPU
+    decode, and --delete-original then deleted or replaced its original. An original the run deletes or replaces is now
+    decoded on the CPU, so the errors keep it at its own path (#31's path: source_errors, originals.tsv 'source', exit
+    code 4, listed again later). Where no original is deleted, the GPU still decodes."""
+
+    def setUp(self):
+        super().setUp()
+        self.ffmpeg = GpuDecoderSaysNothing()
+
+    def run_folder(self, *extra):
+        return self.main(self.root, "--no-estimate", "--min-free-gb", "0", *extra, ffmpeg=self.ffmpeg, probe=av1_probe)
+
+    def test_damaged_mkv_and_ts_keep_their_originals_through_a_second_run(self):
+        # the issue's two cases: an MKV replaced by its output, a TS deleted. Before: exit code 0 and both gone
+        for opts in (("--delete-original",), ("--encoder", "nvenc", "--delete-original")):  # auto picks NVENC here
+            with self.subTest(opts):
+                self.root = self.tmp / "-".join(opts) / "Videos"
+                self.ffmpeg.calls.clear()
+                mkv = self.write(self.root / "a broken.mkv", SRC_BYTES + b"a")
+                ts = self.write(self.root / "b broken.ts", SRC_BYTES)
+                before = {p: (sha(p), p.stat().st_size) for p in (mkv, ts)}
+                codes = []
+                for run in range(2):
+                    codes.append(self.run_folder(*opts))
+                    for p, (h, size) in before.items():  # at the same path, the same bytes, after each run
+                        self.assertTrue(p.is_file(), f"{p.name} gone after run {run + 1}:\n{self.log()}")
+                        self.assertEqual((sha(p), p.stat().st_size), (h, size), f"{p.name} changed after run {run + 1}")
+                self.assertEqual(codes, [av1batch.SOURCE_ERRORS_EXIT, None])
+                # each encoded once, decoded on the CPU; the second run converts neither again
+                self.assertEqual((self.ffmpeg.gpu(mkv.name), self.ffmpeg.gpu(ts.name)), ([False], [False]))
+                rows = {r[0]: r for r in state_rows(self.root)}
+                self.assertRegex(rows[mkv.name][6], r" source_errors=3 original=source output=a broken\.av1\.mkv$")
+                self.assertRegex(rows[ts.name][6], r" source_errors=3 original=source output=b broken\.mkv$")
+                self.assertEqual({k: v[0] for k, v in ledger(self.root).items()}, {mkv.name: "source", ts.name: "source"})
+                for out in ("a broken.av1.mkv", "b broken.mkv"):
+                    self.assertEqual((self.root / out).read_bytes(), b"\0" * 100_000)
+                first, second = self.log().split("=== run start")[1:]
+                self.assertEqual(first.count("    CPU decode (--delete-original): the GPU decoder passes over some damage\n"), 2)
+                self.assertIn(f"original: kept at {mkv} (not deleted despite --delete-original: errors reading the "
+                              "source)", first)
+                self.assertIn("(2 converted from a source with errors reading it, originals kept); exit code 4", first)
+                self.assertIn("2 files converted in earlier runs from a source with errors reading it", second)
+                self.assertIn("b broken.mkv: 3 error lines; original kept at b broken.ts\n", second)
+
+    def test_sound_files_are_replaced_and_deleted_as_before(self):
+        a, b = self.write(self.root / "a.mkv", SRC_BYTES), self.write(self.root / "b.mp4", SRC_BYTES + b"b")
+        self.assertIsNone(self.run_folder("--delete-original"))  # exit code 0
+        self.assertEqual(a.read_bytes(), b"\0" * 100_000)  # replaced by its output
+        self.assertFalse(b.exists())
+        self.assertEqual((self.root / "b.mkv").read_bytes(), b"\0" * 100_000)
+        self.assertEqual({r[0] for r in ledger(self.root).values()}, {"deleted"})
+        self.assertEqual((self.ffmpeg.gpu("a.mkv"), self.ffmpeg.gpu("b.mp4")), ([False], [False]))
+        self.assertNotIn("errors reading the source", self.log())
+
+    def test_gpu_still_decodes_where_no_original_is_deleted(self):
+        vr = self.write(self.root / "VR" / "c broken.mkv", SRC_BYTES + b"c")  # VR: backed up despite --delete-original
+        self.assertIsNone(self.run_folder("--delete-original"))  # as on main: the GPU says nothing of the damage
+        self.assertEqual(self.ffmpeg.gpu(vr.name), [True])
+        self.assertEqual((self.tmp / "Videos_orig" / "VR" / "c broken.mkv").read_bytes(), SRC_BYTES + b"c")
+        b = self.write(self.root / "b broken.mp4", SRC_BYTES + b"b")  # the default backup
+        self.assertIsNone(self.run_folder())
+        self.assertEqual(self.ffmpeg.gpu(b.name), [True])
+        self.assertEqual((self.tmp / "Videos_orig" / "b broken.mp4").read_bytes(), SRC_BYTES + b"b")
+        self.assertNotIn("CPU decode (", self.log())
+        t = self.write(self.tmp / "t broken.mp4", SRC_BYTES)  # --try never deletes its original
+        self.assertEqual(self.main("--try", t, ffmpeg=self.ffmpeg, probe=av1_probe), 0)
+        self.assertEqual(self.ffmpeg.gpu(t.name), [True])
+        s = self.write(self.root / "s broken.mp4", SRC_BYTES + b"s")  # --no-hwdec: on the CPU already, no note
+        self.assertEqual(self.run_folder("--delete-original", "--no-hwdec"), av1batch.SOURCE_ERRORS_EXIT)
+        self.assertEqual((self.ffmpeg.gpu(s.name), s.read_bytes()), ([False], SRC_BYTES + b"s"))
+        self.assertNotIn("CPU decode (", self.log())
+
+
+def nvenc_works():
+    """True when this machine's ffmpeg encodes with av1_nvenc (an NVIDIA GPU with an AV1 encoder)."""
+    return bool(FFMPEG and FFPROBE) and av1batch.probe_encoder("nvenc")[0]
+
+
+@unittest.skipUnless(FFMPEG and FFPROBE, "needs ffmpeg and ffprobe (PATH or AV1BATCH_FFDIR)")
+class GpuDecodeDamageRealFFmpeg(Tmp):
+    """#34 with real ffmpeg on an NVIDIA GPU, the whole script as a user runs it (--encoder auto picks NVENC): the two
+    damaged sources of the issue, made as PR #33's review made them, keep their originals through a second run, and a
+    sound MP4 is converted and its original deleted as before. (RTX 4060, ffmpeg n9.1: with GPU decode both gave no
+    error line and their originals were replaced and deleted.) Skipped where NVENC does not encode."""
+
+    def setUp(self):
+        super().setUp()
+        if not nvenc_works():
+            self.skipTest("needs an NVIDIA GPU that encodes AV1 (av1_nvenc)")
+        self.root = self.tmp / "Videos"
+        self.root.mkdir()
+        good = self.tmp / "good.mkv"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=3", "-f",
+                        "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:v", "libx264", "-pix_fmt",
+                        "yuv420p", "-preset", "ultrafast", "-qp", "0", "-g", "30", "-c:a", "aac", str(good)], check=True)
+        subprocess.run([FFMPEG, "-v", "error", "-i", str(good), "-c", "copy", str(self.root / "sound.mp4")], check=True)
+        packets = lambda p: json.loads(subprocess.run(
+            [FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pos,size", "-of", "json", str(p)],
+            capture_output=True, text=True, check=True).stdout)["packets"]
+        # a slice partly damaged: from the 76th video packet on, all but the first third of each payload zeroed
+        data = bytearray(good.read_bytes())
+        for p in packets(good)[75:]:
+            start, size = int(p["pos"]) + 4, int(p["size"])  # past the 4-byte block header
+            data[start + size // 3:start + size] = bytes(size - size // 3)
+        (self.root / "slice.mkv").write_bytes(bytes(data))
+        # a TS whose last video packet is cut short: the first 163 of 180 video packets, less 40 TS packets at the end
+        full = self.tmp / "full.ts"
+        subprocess.run([FFMPEG, "-v", "error", "-stream_loop", "1", "-i", str(good), "-c", "copy", "-f", "mpegts",
+                        str(full)], check=True)
+        (self.root / "partial.ts").write_bytes(full.read_bytes()[:int(packets(full)[163]["pos"]) - 188 * 40])
+        self.damaged = {n: (self.root / n).read_bytes() for n in ("slice.mkv", "partial.ts")}
+        for p in self.root.iterdir():  # above the floor for a folder run
+            self.assertGreater(p.stat().st_size, av1batch.MIN_BYTES, p.name)
+
+    def test_damaged_sources_keep_their_originals_and_a_sound_file_converts(self):
+        codes = []
+        for run in range(2):
+            r = subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), str(self.root), "--delete-original",
+                                "--preset", "12", "--no-estimate", "--min-free-gb", "0"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+            codes.append(r.returncode)
+            for name, data in self.damaged.items():  # before: slice.mkv replaced by its output, partial.ts deleted
+                self.assertEqual((self.root / name).read_bytes(), data, f"{name} after run {run + 1}:\n{r.stdout}")
+            if run == 0:
+                self.assertIn("encoder=nvenc", r.stdout)
+                self.assertIn("Result: 3 converted, 0 skipped, 0 failed (2 converted from a source with errors reading "
+                              "it, originals kept); exit code 4", r.stdout)
+        self.assertEqual(codes, [av1batch.SOURCE_ERRORS_EXIT, 0])
+        rows = {r[0]: r for r in state_rows(self.root)}
+        self.assertRegex(rows["slice.mkv"][6], r" source_errors=\d+ original=source output=slice\.av1\.mkv$")
+        self.assertRegex(rows["partial.ts"][6], r" source_errors=\d+ original=source output=partial\.mkv$")
+        self.assertNotIn("source_errors", rows["sound.mp4"][6])
+        self.assertFalse((self.root / "sound.mp4").exists())  # deleted, as before
+        for name in ("slice.av1.mkv", "partial.mkv", "sound.mkv"):
+            self.assertEqual(av1batch.main_video(av1batch.probe(self.root / name))["codec_name"], "av1")
 
 
 class SmallFiles(Run):
