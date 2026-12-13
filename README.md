@@ -469,7 +469,9 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 인코딩을 끝내며 0 을 돌려줄 수 있습니다. 위 검증의 프레임 수 비교는 원본 헤더에 프레임 수가 있을 때만 하므로(MKV 는 보통 없음) 짧아진 출력이 검증을 통과할 수 있습니다. 그래서 변환본을 만든 **마지막 성공 시도**의 인코딩에서 ffmpeg 가 원본을 읽거나 디코딩하다 남긴 오류 줄(`-loglevel error`)이 하나라도 있거나, 그 줄을 끝까지 확인하지 못했으면 이렇게 합니다.
 
-- 오류 줄은 av1batch 가 인코딩하는 동안 ffmpeg 의 출력에서 셉니다. 같은 내용이 그 파일 로그(`.av1batch/logs/`)에 남지만, 판정에 로그 파일을 다시 열지 않으므로 다른 프로그램이 로그를 열고 있거나 지워도 판정은 같습니다. ffmpeg 의 출력을 끝까지 읽지 못했으면 오류가 없다고 보지 않고 "확인하지 못함" 으로 다룹니다.
+- 오류 줄은 av1batch 가 인코딩하는 동안 ffmpeg 의 출력에서 셉니다. 같은 내용이 그 파일 로그(`.av1batch/logs/`)에 남지만, 판정에 로그 파일을 다시 열지 않으므로 다른 프로그램이 로그를 열고 있거나 지워도 판정은 같습니다.
+- 변환이 중단됨: ffmpeg 의 출력을 읽다가 실패하면(파이프 읽기 오류) 그 인코딩 시도를 멈추고 ffmpeg 오류와 같은 실패로 칩니다. ffmpeg 를 끝내고, 그 시도의 임시 출력은 확정하지 않으며(다음 시도가 덮어쓰거나 실패로 끝나면 지움), 원본은 건드리지 않습니다. 화면과 로그에 `reading ffmpeg's messages failed` 를 남깁니다. 다음 시도(GPU 디코드 다음의 CPU 디코드, 자동 선택 NVENC 다음의 SVT)가 있으면 이어 가고, 모두 실패하면 `fail`(종료 코드 3)로 남긴 뒤 다음 파일로 넘어갑니다.
+- 확인하지 못함(`unchecked`)은 이와 다릅니다. 변환본은 생겼는데 그 인코딩의 오류 줄 기록이 끝까지 없을 때로, 오류가 없다고 보지 않고 아래처럼 원본을 남깁니다. 지금 코드에서는 출력을 끝까지 읽지 못한 인코딩이 위처럼 실패로 끝나므로, 이 표시는 기록이 빠졌을 때를 위한 안전장치입니다.
 - 세지 않는 줄: 인코더·출력 쪽 줄, SVT-AV1 의 설정 출력(`Svt[info]`), 진행 줄, 그리고 GPU 가 10-bit H.264 를 디코드하지 못해 ffmpeg 가 CPU 디코드로 넘어갈 때 남기는 정확히 이 문구의 줄들입니다: `[h264 @ …] Hardware is lacking required capabilities`, `[h264 @ …] Failed setup for format cuda: hwaccel initialisation returned error.`, 같은 문구의 `cuarray` 줄(RTX 4060, ffmpeg n9.1 에서 확인). 같은 로그에 다른 오류 줄이 함께 있으면 그 줄은 셉니다.
 - 다시 시도한 파일은 변환본을 만든 마지막 시도의 줄만 셉니다. 실패한 앞 시도(GPU 디코드 시도, NVENC 시도)에만 오류가 있었으면 이 경우가 아닙니다.
 - `--delete-original` 로 이번 실행이 지우거나 교체할 원본은 NVENC 로 인코딩할 때도 GPU 대신 CPU 로 디코드합니다. GPU 디코더는 CPU 디코더가 오류 줄을 남기는 손상 중 일부(슬라이스 일부가 손상된 MKV, 마지막 영상 패킷이 잘린 TS 등)를 오류 줄 없이 지나가기 때문입니다(RTX 4060, 드라이버 621.14, ffmpeg n9.1 에서 확인). 원래 GPU 로 디코드하던 파일(NVENC 이고 `--no-hwdec` 가 없고 GPU 가 디코드하는 코덱)을 이렇게 CPU 로 바꿀 때만 화면과 `.av1batch/av1batch.log` 에 `CPU decode (--delete-original): the GPU decoder passes over some damage` 를 남깁니다. `--encoder svt`, `--no-hwdec`, MPEG-4 Part 2 처럼 원래 CPU 로 디코드하던 파일에는 이 줄이 없습니다. 기본 백업, `--delete-vr-original` 없이 백업으로 가는 VR 원본, `--try` 는 원본을 지우지 않으므로 전처럼 GPU 로 디코드합니다.

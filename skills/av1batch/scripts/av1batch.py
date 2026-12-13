@@ -676,7 +676,9 @@ NOT_SOURCE = ("frame=", "Svt[", "[libsvtav1 @", "[av1_nvenc @", "[out#", "[vost#
 HWDEC_FALLBACK = re.compile(r"\[h264 @ (0x)?[0-9a-fA-F]+\] (Hardware is lacking required capabilities"
                             r"|Failed setup for format (cuda|cuarray): hwaccel initialisation returned error\.)")
 # str(log) -> [error lines, the first, True once ffmpeg's stderr was read to its end]: what run_ffmpeg read from
-# ffmpeg for the last encode written to that log, so the check does not depend on opening the log again
+# ffmpeg for the last encode written to that log, so the check does not depend on opening the log again.
+# One process-wide record per log path: only one encode at a time is supported (the files of a run are converted one
+# after another). Two encodes to the same log at once, from two threads, would read each other's record (#35)
 SOURCE_ERRORS = {}
 
 
@@ -887,7 +889,8 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
 
 def run_ffmpeg(cmd, logfile):
     """Run ffmpeg, mirror its stats line on the terminal, keep stderr in logfile.
-    Kill it when its frame count has not moved for STALL_SECS."""
+    Kill it when its frame count has not moved for STALL_SECS. When reading its stderr fails, it is ended too and the
+    encode counts as failed: the exit code returned is never 0 then (#35)."""
     seen = SOURCE_ERRORS[str(logfile)] = [0, "", False]  # filled from the stderr read below
     with open(logfile, "wb") as log:
         log.write((" ".join(cmd) + "\n\n").encode())
@@ -925,6 +928,19 @@ def run_ffmpeg(cmd, logfile):
                     buf += ch
             count_source_error(seen, buf.decode(errors="replace").strip())  # a last line with no line end
             seen[2] = True
+        except OSError as e:
+            # the encode cannot be checked, nor its progress watched: end ffmpeg, and fail this attempt whatever ffmpeg
+            # gave. The caller then removes the temp output and keeps the original, as for any failed encode
+            p.kill()
+            rc = p.wait()
+            msg = f"reading ffmpeg's messages failed ({e}); ffmpeg ended, the encode counts as failed"
+            try:
+                log.write(f"\nav1batch: {msg}\n".encode())
+            except OSError:
+                pass
+            print()
+            say(f"    {msg}")
+            return rc or 1
         except KeyboardInterrupt:
             # stop ffmpeg before the caller removes its partial output. Windows cannot send a child SIGINT
             # (ValueError: Unsupported signal), so end it there; it has usually had the console's Ctrl+C already

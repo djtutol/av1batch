@@ -11,7 +11,9 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves or deletes the original.
 - A file whose last successful encode gave errors from reading the source (a damaged or cut-short file), or could not be checked for them, is still converted.
   Its original is not deleted or replaced, even with `--delete-original` (a VR original goes to `<root>_orig` unless `--delete-vr-original` is given).
-  `--collect-vr` does not move such an original or its output, and `--delete-dups` does not delete them.
+  Under `--delete-original` it stays at its own path (`original=source`): `--collect-vr` does not move that original or its output, and `--delete-dups` does not delete them.
+  Only those are protected: an original that went to the backup (default runs, or a VR original without `--delete-vr-original`) is backed up as usual, and `--collect-vr` can move its output.
+  If reading ffmpeg's messages fails during an encode (`reading ffmpeg's messages failed`), that attempt is stopped and fails like an ffmpeg error: its output is never committed, the original is not touched, and with no retry left the file is `fail`.
   With no failed file, the run ends with exit code 4 (a failure gives 3 instead).
   Copied streams (audio, subtitles) are not decoded during the encode, so damage there gives no such error; the output check's test decode can still catch it where it reads.
   The GPU decoder passes over some damage the CPU decoder reports, so an original `--delete-original` deletes or replaces is decoded on the CPU, also on NVENC.
@@ -128,6 +130,7 @@ Report back in the user's language.
 5. Files with a `note: errors reading the source` line (after `done:`; `--try`: after `output:`), and those a run lists at its start as converted in earlier runs from a source with errors reading it:
    - give the output path and where the original is (its `original:` line; under `--delete-original` it stays at its own path);
    - say that parts of the source may be missing from the output, and ask the user to play it before deleting the original or its backup;
-   - `could not be checked` means no errors were confirmed either way: report it the same way;
+   - `could not be checked` means no errors were confirmed either way: report it the same way. The list at the start and the `Result:` count of earlier runs put such files with those that gave errors;
+   - for an original that went to the backup, the list says `kept as a backup` from the record made at the time; it does not check that the backup is still there (`originals.tsv` says where it is);
    - a listed path marked `not found at this recorded path` was moved or deleted after the run: say so, and do not guess where it went;
    - the list comes on every run while the file's `state.tsv` row stays, also after the user has deleted the original.

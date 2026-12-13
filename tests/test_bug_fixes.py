@@ -1462,6 +1462,129 @@ class GpuDecodeDamage(Run):
         self.assertNotIn("CPU decode (", self.log())
 
 
+class FailingPipe:
+    """A child's stderr pipe whose reads fail (OSError) once `after` bytes have been read, or at its end when after is
+    None (the child has finished and exited 0 by then)."""
+
+    def __init__(self, pipe, after):
+        self.pipe, self.after, self.read_bytes = pipe, after, 0
+
+    def read(self, n=-1):
+        if self.after is not None and self.read_bytes >= self.after:
+            raise OSError(5, "Input/output error")
+        data = self.pipe.read(n)
+        if not data and self.after is None:
+            raise OSError(5, "Input/output error")
+        self.read_bytes += len(data)
+        return data
+
+    def close(self):
+        self.pipe.close()
+
+
+# a child playing ffmpeg: writes a 100,000-byte output, then its stats line for up to 10 s (or exits at once, 'quick')
+PLAYS_FFMPEG = ("import sys, time\nopen(sys.argv[1], 'wb').write(bytes(100000))\n"
+                "for i in range(1 if sys.argv[2] == 'quick' else 200):\n"
+                "    sys.stderr.write('frame=%d fps=30\\r' % i); sys.stderr.flush()\n"
+                "    time.sleep(0 if sys.argv[2] == 'quick' else 0.05)\n")
+
+
+class StderrReadFails(Run):
+    """#35: reading ffmpeg's stderr failing (OSError from the pipe) ended the run with a traceback and exit code 1, with
+    no Result line. ffmpeg is now ended, the attempt counts as failed (as an ffmpeg error does), and the run goes on to
+    the next file. The original of that file is not deleted, moved or replaced, and no output of it is committed: the
+    real child below has written a whole output when the read fails."""
+
+    def setUp(self):
+        super().setUp()
+        self.children = []
+
+    def popen(self, after):
+        real = subprocess.Popen
+
+        def popen(*a, **kw):
+            p = real(*a, **kw)
+            p.stderr = FailingPipe(p.stderr, after)
+            self.children.append(p)
+            self.addCleanup(p.stderr.close)
+            return p
+        return popen
+
+    def ffmpeg(self, names, after=20):
+        """A stand-in that runs the real run_ffmpeg on a child playing ffmpeg; for the sources in names, the pipe of
+        its stderr fails."""
+        def run(cmd, logfile):
+            src = Path(cmd[cmd.index("-i") + 1])
+            child = [sys.executable, "-c", PLAYS_FFMPEG, cmd[-1], "quick" if src.name not in names or after is None
+                     else "slow"]
+            if src.name not in names:
+                return REAL_RUN_FFMPEG(child, logfile)
+            with mock.patch.object(av1batch.subprocess, "Popen", self.popen(after)):
+                return REAL_RUN_FFMPEG(child, logfile)
+        return run
+
+    def test_run_ffmpeg_ends_the_child_and_returns_a_failure(self):
+        log = self.tmp / "ffmpeg.log"
+        for after in (20, None):  # while the child writes on; at the end of a child that exited 0
+            with self.subTest(after=after), redirect_stdout(io.StringIO()) as out:
+                self.children.clear()
+                with mock.patch.object(av1batch.subprocess, "Popen", self.popen(after)):
+                    rc = REAL_RUN_FFMPEG([sys.executable, "-c", PLAYS_FFMPEG, str(self.tmp / "out.mkv"),
+                                          "slow" if after else "quick"], log)
+                self.assertNotEqual(rc, 0)
+                self.assertIsNotNone(self.children[0].poll())  # the child has ended
+                self.assertEqual(av1batch.source_errors(log)[2], False)  # not checked to its end
+                self.assertIn("av1batch: reading ffmpeg's messages failed", log.read_text(errors="replace"))
+                self.assertIn("reading ffmpeg's messages failed", out.getvalue())
+
+    def test_folder_run_records_a_failure_keeps_the_original_and_goes_on(self):
+        # SVT deleting and backing up; NVENC with GPU decode, retried with CPU decode; auto picking NVENC, deleting
+        # (CPU decode), retried with SVT. Every attempt of a and m fails the same way
+        for opts in (("--encoder", "svt", "--delete-original"), ("--encoder", "svt"), ("--encoder", "nvenc"),
+                     ("--delete-original",)):
+            for after in (20, None):
+                with self.subTest(opts=opts, after=after):
+                    self.root = self.tmp / f"{'-'.join(opts)} {after}" / "Videos"
+                    a = self.write(self.root / "a.mkv", SRC_BYTES + b"a")  # an MKV: its output would take its name
+                    m = self.write(self.root / "m.mp4", SRC_BYTES + b"m")
+                    z = self.write(self.root / "z.mp4", SRC_BYTES)  # converted after them, as usual
+                    ffmpeg = self.ffmpeg({"a.mkv", "m.mp4"}, after)
+                    code = self.main(self.root, "--no-estimate", "--min-free-gb", "0", *opts, ffmpeg=ffmpeg,
+                                     probe=av1_probe)
+                    self.assertEqual(code, av1batch.FAILED_EXIT, self.out)
+                    for src, data in ((a, SRC_BYTES + b"a"), (m, SRC_BYTES + b"m")):
+                        self.assertEqual(src.read_bytes(), data)
+                    backup = self.root.with_name("Videos_orig")
+                    self.assertFalse((backup / "a.mkv").exists() or (backup / "m.mp4").exists())
+                    left = sorted(p.name for p in self.root.iterdir() if p.is_file())
+                    self.assertEqual(left, ["a.mkv", "m.mp4", "z.mkv"])  # no temp output, no output of a or m
+                    rows = {r[0]: r[1] for r in state_rows(self.root)}
+                    self.assertEqual(rows, {"a.mkv": "fail", "m.mp4": "fail", "z.mp4": "done"})
+                    self.assertEqual(set(ledger(self.root)), {"z.mp4"})  # no record of where a or m went
+                    if "--delete-original" in opts:
+                        self.assertFalse(z.exists())
+                    else:
+                        self.assertEqual((backup / "z.mp4").read_bytes(), SRC_BYTES)
+                    log = self.log()
+                    self.assertIn("reading ffmpeg's messages failed", log)
+                    self.assertIn("Result: 1 converted, 0 skipped, 2 failed; exit code 3", log)
+                    self.assertNotIn("Traceback", self.out)
+                    for p in self.children:
+                        self.assertIsNotNone(p.poll())
+
+    def test_try_fails_and_leaves_the_original(self):
+        src = self.write(self.root / "a.mp4", SRC_BYTES)
+        out_dir = self.root / av1batch.TRIAL_DIR
+        for after in (20, None):
+            with self.subTest(after=after):
+                self.assertEqual(self.main("--try", src, "--encoder", "svt", ffmpeg=self.ffmpeg({"a.mp4"}, after),
+                                           probe=av1_probe), av1batch.FAILED_EXIT)
+                self.assertEqual(src.read_bytes(), SRC_BYTES)
+                self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
+                self.assertIn("reading ffmpeg's messages failed", self.out)
+                self.assertIn("FAIL: ffmpeg rc=", self.out)
+
+
 def nvenc_works():
     """True when this machine's ffmpeg encodes with av1_nvenc (an NVIDIA GPU with an AV1 encoder)."""
     return bool(FFMPEG and FFPROBE) and av1batch.probe_encoder("nvenc")[0]
