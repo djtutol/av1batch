@@ -10,11 +10,10 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_file_loss import SRC_BYTES, state_rows  # noqa: E402
+from test_file_loss import REPO, SCRIPTS, SRC_BYTES, state_rows  # noqa: E402
 from test_release_usability import Run  # noqa: E402
 import av1batch  # noqa: E402
 
-REPO = Path(__file__).resolve().parents[1]
 FFMPEG = shutil.which("ffmpeg", path=os.environ.get("AV1BATCH_FFDIR"))
 
 CONV = ("--encoder", "svt", "--no-estimate", "--min-free-gb", "0")
@@ -194,7 +193,7 @@ class Detach(Run):
         code, child = self.detach(self.root, "--delete-original", "--detach")
         self.assertEqual(code, 0)
         cmd, kw = child.calls[0]
-        self.assertEqual(cmd[1], str(REPO / "av1batch.py"))
+        self.assertEqual(cmd[1], str(SCRIPTS / "av1batch.py"))
         self.assertEqual(cmd[2:], [str(self.root), "--delete-original", "--detach"])  # never split, never quoted
         self.assertNotIn("shell", kw)
         token = kw["env"][av1batch.DETACHED_ENV]
@@ -342,7 +341,7 @@ class Detach(Run):
         env = {k: v for k, v in os.environ.items() if k != av1batch.DETACHED_ENV}
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(site), env.get("PYTHONPATH")]))
         t0 = time.monotonic()
-        r = subprocess.run([sys.executable, str(REPO / "av1batch.py"), str(self.root), "--detach"],
+        r = subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), str(self.root), "--detach"],
                            capture_output=True, timeout=300, encoding="utf-8", errors="replace", env=env)
         self.assertGreater(time.monotonic() - t0, 7)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -352,10 +351,23 @@ class Detach(Run):
     @unittest.skipUnless(FFMPEG, "needs ffmpeg (PATH or AV1BATCH_FFDIR)")
     def test_real_background_run_gets_the_folder_with_spaces(self):
         """The script started as a user would, in a folder with spaces: the background run gets that folder."""
+        self.real_background_run(SCRIPTS / "av1batch.py")
+
+    @unittest.skipUnless(FFMPEG, "needs ffmpeg (PATH or AV1BATCH_FFDIR)")
+    def test_real_background_run_through_the_root_launcher(self):
+        """#11: `python av1batch.py <root> --detach` in the repository folder, through the launcher left there: the
+        background run is the script in skills/av1batch/scripts, and the exit code comes back."""
+        self.real_background_run(REPO / "av1batch.py")
+        header = next(line for line in (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8").splitlines()
+                      if line.startswith("=== "))
+        self.assertIn(str(SCRIPTS / "av1batch.py"), header)
+        self.assertNotIn(str(REPO / "av1batch.py"), header)
+
+    def real_background_run(self, script):
         clip = self.root / "sub folder" / "a clip.mp4"
         clip.parent.mkdir()
         clip.write_bytes(b"\0" * 1000)  # under the 1 MB floor: nothing to convert, the run ends at once
-        r = subprocess.run([sys.executable, str(REPO / "av1batch.py"), str(self.root), "--detach"],
+        r = subprocess.run([sys.executable, str(script), str(self.root), "--detach"],
                            capture_output=True, timeout=120, encoding="utf-8", errors="replace",
                            env={k: v for k, v in os.environ.items() if k != av1batch.DETACHED_ENV})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

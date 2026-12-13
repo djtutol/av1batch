@@ -1,13 +1,13 @@
 # Only the tool itself is tracked; test videos, run outputs and caches stay local.
 /*
 !/.gitignore
+# the script is in skills/av1batch/scripts/; this one only starts it, for `python av1batch.py` here
 !/av1batch.py
 !/README.md
 !/README.en.md
 !/skills/
 !/claude-plugin/
 !/tests/
-!/setup-windows.ps1
 # plugin manifests: Claude Code (.claude-plugin) and Codex CLI (.codex-plugin, .agents/plugins)
 !/.claude-plugin/
 !/.codex-plugin/
