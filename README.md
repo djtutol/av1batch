@@ -309,7 +309,7 @@ python3 av1batch.py /mnt/d/Videos --delete-original
 
 ## AI CLI에서 쓰기 (Claude Code / Codex CLI)
 
-`skills/av1batch/SKILL.md` 는 Claude Code 와 Codex CLI 가 함께 쓰는 형식의 skill 입니다. 설치해 두면 "D:\Videos 를 AV1 으로 변환해 줘", "변환 얼마나 됐어?", "중복 파일 찾아 줘" 같은 요청을 받았을 때, AI 가 이 스크립트를 안전한 순서로 실행합니다.
+`skills/av1batch/SKILL.md` 는 Claude Code 와 Codex CLI 가 함께 쓰는 형식의 skill 입니다. `SKILL.md` 는 요청별 명령, 안전 규칙, 보고 형식만 담은 짧은 길잡이이고, 진행 기록 읽기·원본 되돌리기·중복 파일·설치와 인코더·백그라운드 실행의 자세한 내용은 `references/` 의 참고 문서에 있어 해당 요청이 올 때만 읽습니다. 설치해 두면 "D:\Videos 를 AV1 으로 변환해 줘", "변환 얼마나 됐어?", "중복 파일 찾아 줘" 같은 요청을 받았을 때, AI 가 이 스크립트를 안전한 순서로 실행합니다.
 
 - 항상 `--dry-run` 부터 실행합니다.
 - 원본을 지우는 옵션(`--delete-original`, `--delete-vr-original`, `--delete-dups`)은 사용자가 확인한 뒤에만 붙입니다.
@@ -326,7 +326,7 @@ python3 av1batch.py /mnt/d/Videos --delete-original
 | 확인 | `claude plugin list` | `codex plugin list` |
 | 제거 | `claude plugin uninstall av1batch@av1batch` | `codex plugin remove av1batch@av1batch` |
 
-- 마켓플레이스 정의는 `.claude-plugin/marketplace.json`(Claude Code), `.agents/plugins/marketplace.json`(Codex CLI), 플러그인 정의는 `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` 입니다. 스크립트(`av1batch.py`, `setup-windows.ps1`)는 skill 폴더 안 `skills/av1batch/scripts/` 에 있어, 설치할 때 복사되는 플러그인 캐시에도 함께 들어갑니다.
+- 마켓플레이스 정의는 `.claude-plugin/marketplace.json`(Claude Code), `.agents/plugins/marketplace.json`(Codex CLI), 플러그인 정의는 `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` 입니다. 스크립트(`av1batch.py`, `setup-windows.ps1`)는 skill 폴더 안 `skills/av1batch/scripts/` 에, 요청에 따라 읽는 참고 문서는 `skills/av1batch/references/` 에 있어, 설치할 때 복사되는 플러그인 캐시에도 함께 들어갑니다.
 - 받아 둔 저장소 폴더를 등록하는 방법으로 확인했습니다. 저장소를 `git pull` 로 갱신한 뒤에는 플러그인을 제거하고 다시 설치하면 새 내용이 캐시에 복사됩니다.
 - 플러그인은 아무것도 자동으로 설치하지 않습니다. 빠진 프로그램은 AI 가 `setup-windows.ps1` 로 확인한 뒤, 사용자가 동의할 때만 `-Install` 로 설치합니다.
 
@@ -355,7 +355,7 @@ New-Item -ItemType Junction -Path "$HOME\.claude\skills\av1batch" -Target "$PWD\
 New-Item -ItemType Junction -Path "$HOME\.agents\skills\av1batch" -Target "$PWD\skills\av1batch"   # Codex CLI
 ```
 
-링크 대신 `skills/av1batch` 폴더를 복사해도 됩니다. 스크립트가 그 폴더의 `scripts/` 에 함께 들어 있어 환경 변수 없이 동작합니다. 복사본은 `git pull` 로 갱신되지 않으니, 새 버전을 받으면 다시 복사하세요.
+링크 대신 `skills/av1batch` 폴더를 복사해도 됩니다. 스크립트가 그 폴더의 `scripts/` 에, 참고 문서가 `references/` 에 함께 들어 있어 환경 변수 없이 동작합니다. 복사본은 `git pull` 로 갱신되지 않으니, 새 버전을 받으면 다시 복사하세요.
 
 전에 `AV1BATCH_SCRIPT` 를 넣어 두었다면 그대로 두어도 됩니다. AI 는 이 변수가 있으면 그 경로의 스크립트를 씁니다. 저장소 폴더의 `av1batch.py` 를 가리키고 있었다면 그 파일이 새 위치의 스크립트를 실행합니다. 복사한 skill 폴더 안의 스크립트를 쓰게 하려면 이 변수를 지우세요.
 

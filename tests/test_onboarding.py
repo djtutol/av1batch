@@ -187,6 +187,9 @@ class TrialRealFFmpeg(Tmp):
         shutil.copytree(REPO / "skills" / "av1batch", skill, ignore=shutil.ignore_patterns("__pycache__"))
         self.assertIn("`scripts/av1batch.py` in the folder of this `SKILL.md`", (skill / "SKILL.md").read_text(encoding="utf-8"))
         self.assertTrue((skill / "scripts" / "setup-windows.ps1").is_file())
+        # the reference files SKILL.md points to come along with the folder (#15)
+        for name in SkillDocument.reference_names():
+            self.assertTrue((skill / "references" / name).is_file(), name)
         env = {k: v for k, v in os.environ.items() if k.upper() not in ("AV1BATCH_SCRIPT", "PYTHONPATH")}
         for args in (["--dry-run"], []):
             r = subprocess.run([sys.executable, str(skill / "scripts" / "av1batch.py"), "--try", str(self.src), *args],
@@ -382,6 +385,8 @@ class PluginManifests(unittest.TestCase):
                 script = skill.parent / "scripts" / "av1batch.py"
                 self.assertTrue(script.is_file())
                 self.assertTrue((script.parent / "setup-windows.ps1").is_file())
+                for name in SkillDocument.reference_names():
+                    self.assertTrue((skill.parent / "references" / name).is_file(), name)
 
     @unittest.skipUnless(shutil.which("git") and (REPO / ".git").exists(), "needs a git checkout")
     def test_plugin_files_are_not_ignored(self):
@@ -390,7 +395,8 @@ class PluginManifests(unittest.TestCase):
             self.skipTest("git cannot read this checkout here (a worktree made on another system)")
         for rel in (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", ".codex-plugin/plugin.json",
                     ".agents/plugins/marketplace.json", "skills/av1batch/SKILL.md", "skills/av1batch/scripts/av1batch.py",
-                    "skills/av1batch/scripts/setup-windows.ps1", "av1batch.py"):
+                    "skills/av1batch/scripts/setup-windows.ps1", "av1batch.py",
+                    *(f"skills/av1batch/references/{n}" for n in SkillDocument.reference_names())):
             r = subprocess.run(["git", "check-ignore", "-q", rel], cwd=REPO, env=env)
             self.assertEqual(r.returncode, 1, f"{rel} is ignored by .gitignore")
         # what a run can leave beside the script (cache, a root's state folder, a trial output): never tracked
@@ -399,6 +405,64 @@ class PluginManifests(unittest.TestCase):
                     "skills/av1batch/scripts/av1batch-trial/sample.av1.mkv.log"):
             r = subprocess.run(["git", "check-ignore", "--no-index", "-q", rel], cwd=REPO, env=env)
             self.assertEqual(r.returncode, 0, f"{rel} is not ignored by .gitignore")
+
+
+class SkillDocument(unittest.TestCase):
+    """#15: SKILL.md is a short guide with a table of reference files, each with when to read it; the safety
+    rules stay in SKILL.md itself, so an agent that reads no reference file still keeps the originals."""
+    SKILL = REPO / "skills" / "av1batch" / "SKILL.md"
+    REFS = REPO / "skills" / "av1batch" / "references"
+
+    @classmethod
+    def reference_names(cls):
+        return sorted(p.name for p in cls.REFS.glob("*.md"))
+
+    def text(self):
+        return self.SKILL.read_text(encoding="utf-8")
+
+    def section(self, title):
+        m = re.search(rf"^## {re.escape(title)}\n(.*?)(?=^## |\Z)", self.text(), re.M | re.S)
+        self.assertIsNotNone(m, f"no section '## {title}' in SKILL.md")
+        return m.group(1)
+
+    def test_every_reference_file_has_a_row_saying_when_to_read_it(self):
+        names = self.reference_names()
+        self.assertGreaterEqual(len(names), 4)
+        rows = []  # (file, when) from the table's rows, cells stripped: the spacing of the Markdown is free
+        for line in self.section("Reference files").splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.lstrip().startswith("|") else []
+            m = re.fullmatch(r"`references/([\w.-]+\.md)`", cells[0]) if len(cells) == 2 else None
+            if m:
+                rows.append((m.group(1), " ".join(cells[1].split())))
+        self.assertEqual(sorted(n for n, _ in rows), names, "one row for each reference file")
+        for name, when in rows:
+            self.assertGreater(len(when.split()), 5, f"{name}: say when to read it")
+        # every reference file SKILL.md names is there
+        for name in re.findall(r"references/([\w.-]+\.md)", self.text()):
+            self.assertIn(name, names, f"SKILL.md names a missing references/{name}")
+        # a reference file names its neighbours by file name (references/x.md would be references/references/)
+        for doc in self.REFS.glob("*.md"):
+            text = doc.read_text(encoding="utf-8")
+            self.assertNotIn("references/", text, doc.name)
+            for name in re.findall(r"`([\w.-]+\.md)`", text):
+                self.assertIn(name, [*names, "SKILL.md"], f"{doc.name} names a missing {name}")
+
+    def test_safety_rules_are_in_skill_md_itself(self):
+        rules = " ".join(self.section("Safety rules").split())  # line breaks and spacing do not matter
+        for needle in ("`--dry-run`", "explicit user confirmation", "`--delete-original`", "`--delete-vr-original`",
+                       "`--delete-dups`", "ask the user which copy to keep", "`--limit 1` is not a one-file trial",
+                       "`--collect-vr`", "Never overwrite a file to restore one", "Never use `pkill -f` or `killall`",
+                       "Only one real run per root", "Could not confirm that the background run started",
+                       "only after the user says yes", "Never install drivers"):
+            self.assertIn(needle, rules)
+
+    def test_body_lines_are_short(self):
+        """The frontmatter (name, description) is left as it is; every line after it is under 300 characters."""
+        lines = self.text().split("\n")
+        self.assertEqual(lines[0], "---")
+        body = lines[lines.index("---", 1) + 1:]
+        longest = max(body, key=len)
+        self.assertLess(len(longest), 300, longest)
 
 
 if __name__ == "__main__":

@@ -49,7 +49,7 @@ python av1batch.py D:\Videos                          # the whole folder; origin
 
 ## Plugin details
 
-Claude Code and Codex CLI use the same skill (`skills/av1batch`) and the same script. The scripts (`av1batch.py`, `setup-windows.ps1`) are in the skill folder, `skills/av1batch/scripts/`, so the copy each tool caches at install time contains them.
+Claude Code and Codex CLI use the same skill (`skills/av1batch`) and the same script. The scripts (`av1batch.py`, `setup-windows.ps1`) are in the skill folder, `skills/av1batch/scripts/`, so the copy each tool caches at install time contains them. `SKILL.md` is a short guide (request to command, safety rules, how to report); the details it needs only for some requests (reading progress, restoring an original, duplicates, setup and encoders, background runs) are in `skills/av1batch/references/`, which the cache contains too.
 
 | | Claude Code | Codex CLI |
 |---|---|---|
@@ -60,7 +60,7 @@ Claude Code and Codex CLI use the same skill (`skills/av1batch`) and the same sc
 
 - Manifests: `.claude-plugin/marketplace.json` and `.claude-plugin/plugin.json` (Claude Code), `.agents/plugins/marketplace.json` and `.codex-plugin/plugin.json` (Codex CLI). Tested by adding a cloned repository folder. After `git pull`, remove and install the plugin again to copy the new version into the cache.
 - The plugin installs nothing by itself. Missing programs are installed only when you agree, through `setup-windows.ps1 -Install`.
-- Without the plugin, you can link or copy the `skills/av1batch` folder into `~/.claude/skills` or `~/.agents/skills` instead (Korean README, "AI CLI에서 쓰기"). A copy carries the script in its `scripts/` folder and needs no environment variable; copy it again after an update. An `AV1BATCH_SCRIPT` set for an earlier copy still works: the skill uses the script it names (the repository's `av1batch.py` runs the moved script). Remove it to use the copy's own script.
+- Without the plugin, you can link or copy the `skills/av1batch` folder into `~/.claude/skills` or `~/.agents/skills` instead (Korean README, "AI CLI에서 쓰기"). A copy carries the script in its `scripts/` folder and the reference files in `references/`, and needs no environment variable; copy it again after an update. An `AV1BATCH_SCRIPT` set for an earlier copy still works: the skill uses the script it names (the repository's `av1batch.py` runs the moved script). Remove it to use the copy's own script.
 - The progress pane for Claude Code is optional: `claude plugin install av1-progress@av1batch`, then set the video folder in `/config`.
 
 ## Convert a whole folder (Windows)
