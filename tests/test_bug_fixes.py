@@ -195,7 +195,8 @@ def hold(lock):
 class FakeChild:
     """subprocess.Popen stand-in for the background run: keeps the command and runs nothing. polls gives what each
     poll() returns (the last one repeats; None: still running); at poll number ready_at it creates the ready file
-    that a real run creates once it holds the root's lock."""
+    that a real run creates once it holds the root's lock. Its output lines get the token's tag, as a real run's do
+    (#22); output may also be a function of the token that gives the bytes as they are."""
 
     def __init__(self, polls=(None,), output=b"", ready_at=None, ready_pid=5555):
         self.polls, self.output, self.ready_at, self.ready_pid, self.calls, self.n = list(polls), output, ready_at, \
@@ -203,12 +204,14 @@ class FakeChild:
 
     def __call__(self, cmd, **kw):
         self.calls.append((cmd, kw))
+        token = kw["env"][av1batch.DETACHED_ENV]  # the run builds its ready file from the token, in its root
+        output = self.output(token) if callable(self.output) else \
+            b"".join(f"[{token}] ".encode() + line for line in self.output.splitlines(keepends=True))
         out = kw.get("stdout")
         if isinstance(out, int):
-            os.write(out, self.output)
+            os.write(out, output)
         elif out not in (None, subprocess.DEVNULL):
-            out.write(self.output)
-        token = kw["env"][av1batch.DETACHED_ENV]  # the run builds its ready file from the token, in its root
+            out.write(output)
         self.pid, self.ready = 4321, av1batch.ready_path(Path(cmd[2]).resolve() / ".av1batch", token)
         return self
 
@@ -290,6 +293,36 @@ class Detach(Run):
         self.assertEqual(code, 1)
         self.assertIn("No usable AV1 encoder", self.out)
         self.assertNotIn("Another av1batch run", self.out)
+
+    def test_lines_of_another_run_after_this_header_are_not_shown(self):
+        """#22: a second run on the root appended its header and lines (its PID, its Result line with exit code 0)
+        between this run's header and this run's own failure, and the failure screen showed them as this run's."""
+        def overlapping(token):
+            other = "ba9876543210"
+            return (f"\n=== 2026-12-13 10:00:00 --detach {other}: python av1batch.py x --encoder svt --detach\n"
+                    f"[{other}] === run start (pid 7777): x --encoder svt --detach\n"
+                    f"[{other}]     \r    frame=   12 fps=3"  # its progress line, cut by this run's line
+                    f"[{token}] Cannot run ffmpeg. Fix: install it.\n"
+                    f"[{other}] Result: 0 converted, 0 skipped, 0 failed; exit code 0\n").encode()
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([1], overlapping))
+        self.assertEqual(code, 1)
+        shown = self.out.split("Its output")[1]
+        self.assertIn("    Cannot run ffmpeg. Fix: install it.\n", shown)
+        for other in ("7777", "Result:", "exit code 0", "frame="):
+            self.assertNotIn(other, shown)
+        text = (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8")  # both runs' lines stay
+        self.assertIn("Cannot run ffmpeg", text)
+        self.assertIn("Result: 0 converted, 0 skipped, 0 failed; exit code 0", text)
+
+    def test_background_run_tags_its_own_lines(self):
+        token = "0123456789ab"
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
+            self.assertIsNone(self.main(self.root, *CONV, "--detach"))
+        lines = self.out.splitlines()
+        self.assertTrue(lines)
+        self.assertEqual([l for l in lines if not l.startswith(f"[{token}] ")], [])
+        self.assertIn(f"=== run start (pid {os.getpid()})", self.log())  # the log is as before, untagged
+        self.assertNotIn(f"[{token}]", self.log())
 
     def test_no_confirmation_within_the_limit_is_not_success(self):
         code, _ = self.detach(self.root, "--detach", child=FakeChild([None]), start_secs=0)
@@ -404,6 +437,38 @@ class Detach(Run):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertNotIn("Started", r.stdout)
         self.assertIn("Another av1batch run is already working", r.stdout)
+
+    def test_real_failure_screen_leaves_out_another_runs_lines(self):
+        """#22, the review's reproduction with a real background run: it is slowed after its header is written (a
+        sitecustomize that sleeps only in it) and finds no ffmpeg; meanwhile another run on the root appends its
+        header, its PID and its Result line to run.out. The failure screen shows only this run's lines."""
+        site = self.tmp / "slow start"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            f"import os, time\nif os.environ.get({av1batch.DETACHED_ENV!r}):\n    time.sleep(4)\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in (av1batch.DETACHED_ENV, "AV1BATCH_FFDIR")}
+        system = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")] if os.name == "nt" else []
+        env.update(PYTHONPATH=str(site), AV1BATCH_FFDIR=str(self.tmp / "no ffmpeg here"),
+                   PATH=os.pathsep.join([os.path.dirname(sys.executable), *system]))  # no ffmpeg on it either
+        out = self.root / ".av1batch" / "run.out"
+        p = subprocess.Popen([sys.executable, str(SCRIPTS / "av1batch.py"), str(self.root), "--detach"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        deadline = time.monotonic() + 60
+        while not (out.exists() and "--detach " in out.read_text(encoding="utf-8")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        fd = av1batch.append_fd(out)  # the other run, after this run's header
+        os.write(fd, b"\n=== 2026-12-13 10:00:00 --detach ba9876543210: python av1batch.py x --encoder svt --detach\n"
+                     b"[ba9876543210] Started in the background: PID 7777.\n"
+                     b"[ba9876543210] Result: 0 converted, 0 skipped, 0 failed; exit code 0\n")
+        os.close(fd)
+        shown = p.communicate(timeout=120)[0].decode("utf-8", errors="replace")
+        self.assertEqual(p.returncode, 1, shown)
+        self.assertIn("Cannot run", shown)
+        for other in ("7777", "Result:", "exit code 0"):
+            self.assertNotIn(other, shown)
+        text = out.read_text(encoding="utf-8")  # both runs' lines stay
+        self.assertIn("Cannot run", text)
+        self.assertIn("Result: 0 converted, 0 skipped, 0 failed; exit code 0", text)
 
     @unittest.skipUnless(FFMPEG, "needs ffmpeg (PATH or AV1BATCH_FFDIR)")
     def test_real_background_run_gets_the_folder_with_spaces(self):

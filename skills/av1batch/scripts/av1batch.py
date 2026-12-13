@@ -1586,8 +1586,11 @@ def detach(root):
             f"before starting it again, and end PID {p.pid} if it does not get going.")
         return 1
     say(f"The background run ended before it started converting, exit code {rc}. Its output ({out_path}):")
-    for line in detach_output(out_path, header)[-15:]:
+    lines = detach_output(out_path, header, token)
+    for line in lines[-15:]:
         say("    " + line)
+    if not lines:
+        say("    (no line of this run found in it; read the file itself)")
     return rc
 
 
@@ -1605,13 +1608,48 @@ def read_ready(ready):
     return int(text) if re.fullmatch(r"\d+\n", text) else None
 
 
-def detach_output(out_path, header):
-    """The lines run.out holds after this --detach's header (found by its token, never an earlier run's), without
-    ffmpeg progress lines: a run already going on this root appends to the same file."""
-    text = out_path.read_bytes().decode("utf-8", errors="replace").replace("\r", "\n")
-    at = text.rfind(header)
-    lines = text[at:].splitlines()[1:] if at >= 0 else []
-    return [l for l in lines if l.strip() and not l.strip().startswith("frame=")]
+def detach_output(out_path, header, token):
+    """The lines this --detach's run wrote to run.out after its header (found by its token, never an earlier run's),
+    without ffmpeg progress lines. Other runs on this root append to the same file, also after this header (#22): a
+    line of this run is one that has its token's tag (Tagged), and only what follows the tag is its own."""
+    text = out_path.read_bytes().decode("utf-8", errors="replace")
+    at, tag = text.rfind(header), f"[{token}] "
+    lines = []
+    for line in text[at:].split("\n")[1:] if at >= 0 else []:
+        i = line.find(tag)
+        if i >= 0:
+            lines += [l for l in line[i + len(tag):].split("\r") if l.strip() and not l.strip().startswith("frame=")]
+    return lines
+
+
+class Tagged:
+    """sys.stdout or sys.stderr of a run --detach started, whose output goes to the run.out that other runs on the
+    same root append to as well (#22). Each of its lines starts with '[<token>] ' and goes out in one write (at a
+    line end or a flush), so --detach can tell this run's lines from theirs (detach_output)."""
+
+    def __init__(self, stream, token):
+        self.stream, self.tag, self.buf, self.at_start, self.lock = stream, f"[{token}] ", "", True, threading.RLock()
+
+    def write(self, s):
+        with self.lock:
+            self.buf += s
+            if "\n" in s:
+                self.flush()
+        return len(s)
+
+    def flush(self):
+        with self.lock:
+            out = ""
+            for piece in re.findall(r"[^\n]*\n|[^\n]+", self.buf):
+                out += (self.tag if self.at_start else "") + piece
+                self.at_start = piece.endswith("\n")
+            self.buf = ""
+            if out:
+                self.stream.write(out)
+            self.stream.flush()
+
+    def __getattr__(self, name):  # encoding, reconfigure, fileno, ... of the stream itself
+        return getattr(self.stream, name)
 
 
 class Archiver:
@@ -1714,6 +1752,8 @@ def main():
     # a run --detach started: it has --detach and a token of the form detach() makes. Anything else is ignored: a
     # run with --detach then starts its own background run, and one without it writes no ready file at all
     detached = bool(args.detach and DETACH_TOKEN.fullmatch(token))
+    if detached:  # its lines in run.out, which other runs on this root append to as well, carry its token (#22)
+        sys.stdout, sys.stderr = Tagged(sys.stdout, token), Tagged(sys.stderr, token)
     if args.detach and not detached:
         if not args.root.is_dir():
             ap.error(f"--detach: not a folder: {args.root}")
