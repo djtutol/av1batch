@@ -67,7 +67,10 @@ jobs:
         run: |
           "$AV1BATCH_FFDIR/ffmpeg" -hide_banner -version | sed -n 1p
           "$AV1BATCH_FFDIR/ffprobe" -hide_banner -version | sed -n 1p
-          "$AV1BATCH_FFDIR/ffmpeg" -hide_banner -encoders | grep -E ' (libsvtav1|libx264|aac) '
+          encoders=$("$AV1BATCH_FFDIR/ffmpeg" -hide_banner -encoders)
+          for e in libsvtav1 libx264 aac; do  # each one: the real-ffmpeg trial needs all three
+            echo "$encoders" | grep -E "^ [A-Z.]{6} $e " || { echo "::error::ffmpeg has no $e encoder"; exit 1; }
+          done
 
       # The other-volume tests run where the folder below is on another volume than the temp
       # folder (tmpfs on Linux); otherwise they skip and say so.
