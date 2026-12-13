@@ -1361,9 +1361,10 @@ def nvenc_works():
 @unittest.skipUnless(FFMPEG and FFPROBE, "needs ffmpeg and ffprobe (PATH or AV1BATCH_FFDIR)")
 class GpuDecodeDamageRealFFmpeg(Tmp):
     """#34 with real ffmpeg on an NVIDIA GPU, the whole script as a user runs it (--encoder auto picks NVENC): the two
-    damaged sources of the issue, made as PR #33's review made them, keep their originals through a second run, and a
-    sound MP4 is converted and its original deleted as before. (RTX 4060, ffmpeg n9.1: with GPU decode both gave no
-    error line and their originals were replaced and deleted.) Skipped where NVENC does not encode."""
+    damaged sources of the issue, made as PR #33's review made them, keep their originals through a second run; a
+    sound MP4 is converted and its original deleted as before, and a sound MKV is replaced by its output in place (#38).
+    (RTX 4060, ffmpeg n9.1: with GPU decode both damaged files gave no error line and their originals were replaced and
+    deleted.) Skipped where NVENC does not encode."""
 
     def setUp(self):
         super().setUp()
@@ -1376,6 +1377,7 @@ class GpuDecodeDamageRealFFmpeg(Tmp):
                         "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:v", "libx264", "-pix_fmt",
                         "yuv420p", "-preset", "ultrafast", "-qp", "0", "-g", "30", "-c:a", "aac", str(good)], check=True)
         subprocess.run([FFMPEG, "-v", "error", "-i", str(good), "-c", "copy", str(self.root / "sound.mp4")], check=True)
+        shutil.copyfile(good, self.root / "intact.mkv")  # a sound MKV: its output takes its name
         packets = lambda p: json.loads(subprocess.run(
             [FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pos,size", "-of", "json", str(p)],
             capture_output=True, text=True, check=True).stdout)["packets"]
@@ -1405,15 +1407,21 @@ class GpuDecodeDamageRealFFmpeg(Tmp):
                 self.assertEqual((self.root / name).read_bytes(), data, f"{name} after run {run + 1}:\n{r.stdout}")
             if run == 0:
                 self.assertIn("encoder=nvenc", r.stdout)
-                self.assertIn("Result: 3 converted, 0 skipped, 0 failed (2 converted from a source with errors reading "
+                self.assertIn("Result: 4 converted, 0 skipped, 0 failed (2 converted from a source with errors reading "
                               "it, originals kept); exit code 4", r.stdout)
+                self.assertIn("CPU decode (--delete-original)", r.stdout)
         self.assertEqual(codes, [av1batch.SOURCE_ERRORS_EXIT, 0])
         rows = {r[0]: r for r in state_rows(self.root)}
         self.assertRegex(rows["slice.mkv"][6], r" source_errors=\d+ original=source output=slice\.av1\.mkv$")
         self.assertRegex(rows["partial.ts"][6], r" source_errors=\d+ original=source output=partial\.mkv$")
-        self.assertNotIn("source_errors", rows["sound.mp4"][6])
+        for name in ("sound.mp4", "intact.mkv"):
+            self.assertEqual(rows[name][1], "done")
+            self.assertNotIn("source_errors", rows[name][6])
         self.assertFalse((self.root / "sound.mp4").exists())  # deleted, as before
-        for name in ("slice.av1.mkv", "partial.mkv", "sound.mkv"):
+        self.assertEqual({k: v[0] for k, v in ledger(self.root).items() if k in ("sound.mp4", "intact.mkv")},
+                         {"sound.mp4": "deleted", "intact.mkv": "deleted"})
+        self.assertFalse((self.root / "intact.av1.mkv").exists())  # the output took the original's name, in place
+        for name in ("slice.av1.mkv", "partial.mkv", "sound.mkv", "intact.mkv"):
             self.assertEqual(av1batch.main_video(av1batch.probe(self.root / name))["codec_name"], "av1")
 
 

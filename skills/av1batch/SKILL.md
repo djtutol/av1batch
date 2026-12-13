@@ -13,9 +13,10 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   Its original is not deleted or replaced, even with `--delete-original` (a VR original goes to `<root>_orig` unless `--delete-vr-original` is given).
   `--collect-vr` does not move such an original or its output, and `--delete-dups` does not delete them.
   With no failed file, the run ends with exit code 4 (a failure gives 3 instead).
-  Damage in copied streams (audio, subtitles) gives no such error and is not caught.
-  The GPU decoder passes over some damage the CPU decoder reports, so an original `--delete-original` deletes or replaces is decoded on the CPU, also on NVENC (log: `CPU decode (--delete-original): ...`).
-  Damage the CPU decoder does not report either (common in tests on HEVC) is still not caught, and its original is deleted.
+  Copied streams (audio, subtitles) are not decoded during the encode, so damage there gives no such error; the output check's test decode can still catch it where it reads.
+  The GPU decoder passes over some damage the CPU decoder reports, so an original `--delete-original` deletes or replaces is decoded on the CPU, also on NVENC.
+  The log says `CPU decode (--delete-original): ...` only for a file that would have been decoded on the GPU; `--encoder svt` and `--no-hwdec` decode on the CPU anyway.
+  Damage the CPU decoder does not report either (common in tests on HEVC) is still not caught: when the original is to be deleted and the file passes the other checks, the original is deleted.
 - When `auto` picks NVENC and the ffmpeg build has `libsvtav1`, a file NVENC cannot encode (a 4:2:2 or 4:4:4 source) is tried again with SVT in the same run. SVT makes such a file 4:2:0, and the log says so once it is converted (`references/setup.md`).
   That retry uses ffmpeg `-xerror`: if ffmpeg ends on an error decoding the source, the file fails and its original stays.
 - It records progress in `<root>/.av1batch/`, so a stopped run resumes where it left off.
