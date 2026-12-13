@@ -89,12 +89,11 @@ def fps(vs):
 
 
 def state_lines(path):
-    """The lines of state.tsv, split at LF (and CRLF) only, as originals.tsv is read: a file name may hold another line
-    break, such as U+2028, and str.splitlines() would cut its row there (#47). [] when there is no file."""
+    """The lines of state.tsv, split at LF, CRLF and a lone CR, as a text-mode read splits them: a file name may hold
+    another line break, such as U+2028, and str.splitlines() would cut its row there (#47). [] when there is no file."""
     if not path.exists():
         return []
-    with path.open(encoding="utf-8", newline="") as f:
-        return [line[:-1] if line.endswith("\r") else line for line in f.read().split("\n")]
+    return path.read_text(encoding="utf-8").split("\n")
 
 
 def load_state(path):
@@ -108,8 +107,23 @@ def load_state(path):
 
 def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
     ratio = f"{out_size / src_size:.3f}" if src_size and out_size else ""
+    lead = "\n" * state_unended(path)
     with path.open("a", encoding="utf-8") as f:
-        f.write(f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
+        f.write(lead + f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
+
+
+def state_unended(path):
+    """True when state.tsv ends in a row cut short (no LF or CR last): a new row then starts on a new line (#47), as
+    in originals.tsv. False when it cannot be read: the row is written as before."""
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            if not f.tell():
+                return False
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) not in (b"\n", b"\r")
+    except OSError:
+        return False
 
 
 # VR in a file or folder name, either
@@ -1905,7 +1919,8 @@ def main():
     if args.trial_dir:  # a folder run would not leave it out of its input (#47)
         ap.error("--trial-dir goes with --try FILE only; a folder run does not leave that folder out, so videos in it "
                  f"under the folder converted are converted (only folders named {TRIAL_DIR} are left out). "
-                 "Leave out --trial-dir")
+                 "Leave out --trial-dir, and before a run with --delete-original or --delete-dups move the other videos "
+                 "in that folder out of the folder converted")
     token = os.environ.pop(DETACHED_ENV, "")  # (not passed on to ffmpeg)
     # a run --detach started: it has --detach and a token of the form detach() makes. Anything else is ignored: a
     # run with --detach then starts its own background run, and one without it writes no ready file at all
@@ -2004,8 +2019,11 @@ def main():
                 os.path.join(os.path.dirname(Originals.norm(os.path.join(d, "x"))), ""))
     # this run's backup folder, and this run's --archive-dir (#47): the same tests for each
     held = [backup]
-    if args.archive_dir:
-        arch = Path(local_path(win_path(args.archive_dir)))
+    arch_win = win_path(args.archive_dir) if args.archive_dir else None
+    if arch_win and re.fullmatch(r"(\\\\[?.]\\)?[A-Za-z]:", arch_win):
+        arch_win += "\\"  # a drive root, which win_path gives as C: (the archive step writes C:\<rel>)
+    if arch_win:
+        arch = Path(local_path(arch_win))
         try:
             arch = arch.resolve()
         except (OSError, RuntimeError):  # (Python 3.8 raises for a folder it may not read): compared as given
@@ -2040,7 +2058,7 @@ def main():
         videos = [p for p in videos if p not in kept_out]
         shown = sorted(p.relative_to(root).as_posix() for p in kept_out)
         say(f"  {len(kept_out)} video file{'s' if len(kept_out) != 1 else ''} left out as kept originals, in {backup} "
-            + (f"or {win_path(args.archive_dir)} " if args.archive_dir else "")
+            + (f"or {arch_win} " if arch_win else "")
             + f"or where {work / ORIGINALS} names one: not converted, not checked for duplicates: "
             + ", ".join(shown[:3]) + (", ..." if len(shown) > 3 else ""))
     files = [p for p in videos if p.stat().st_size > MIN_BYTES]

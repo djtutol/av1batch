@@ -33,7 +33,8 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   Exception: with `--backup-dir` (or `--archive-dir`) the root itself or a folder above it, plain input under the root is not left out.
   Windows paths are compared with `\\?\C:\...`, `\\.\C:\...` and `\\?\UNC\...` taken as `C:\...` and `\\server\...`, so writing one side that way changes nothing;
   a backup folder named with a trailing space or two dots (`BK `, `BK..`, only reachable as `\\?\...`) has its videos left out;
-  given `BK `, a `BK` folder beside it is left out too. A single trailing dot (`BK.`) is compared as `BK`.
+  with the root written plainly, giving `BK` or `BK ` leaves out `BK`, `BK ` and `BK..`; with the root written `\\?\...`, giving `BK ` leaves out `BK` too, giving `BK` leaves out `BK` only.
+  A single trailing dot (`BK.`) is compared as `BK`.
   Not known as the same place: one folder written as `C:\...` and as a share of the same PC (`\\localhost\C$\...`);
   then originals in the backup folder can be converted again and deleted. Tell the user to write one folder one way only.
   A new video at a path an old record names, or a plain video in this run's backup or archive folder, is left out too:
