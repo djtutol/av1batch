@@ -5,9 +5,11 @@
 # Windows skips (the README's sh restore example). macOS is left out: its only own test path is the
 # same sh restore, and macOS minutes cost ten times Linux minutes in a private repository.
 #
-# ffmpeg: the BtbN build the README names for Linux/WSL (libsvtav1, libx264, aac) is put on each
-# runner and given to the tests through AV1BATCH_FFDIR, so the real-ffmpeg trial runs instead of
-# being skipped. The tests that still skip on a runner are listed in the job summary.
+# ffmpeg: a BtbN build (the source the README names for Linux/WSL; libsvtav1, libx264, aac) is put
+# on each runner and given to the tests through AV1BATCH_FFDIR, so the real-ffmpeg trial runs instead
+# of being skipped. FFMPEG_BRANCH picks BtbN's rolling build of one release branch rather than master;
+# BtbN keeps only the newest release branches, so when the download fails, move it to a newer one.
+# The tests that still skip on a runner are listed in the job summary.
 name: tests
 
 on:
@@ -21,6 +23,9 @@ permissions:
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FFMPEG_BRANCH: "9.1"
 
 jobs:
   test:
@@ -39,9 +44,9 @@ jobs:
           - os: ubuntu-24.04
             python: "3.8"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python }}
 
@@ -49,16 +54,17 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $name = "ffmpeg-n$env:FFMPEG_BRANCH-latest-win64-gpl-$env:FFMPEG_BRANCH"
           $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
-          Invoke-WebRequest -Uri 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip' -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$name.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
-          "AV1BATCH_FFDIR=$(Join-Path $env:RUNNER_TEMP 'ffmpeg-master-latest-win64-gpl\bin')" >> $env:GITHUB_ENV
+          "AV1BATCH_FFDIR=$(Join-Path $env:RUNNER_TEMP "$name\bin")" >> $env:GITHUB_ENV
 
       - name: Install ffmpeg (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir -p "$RUNNER_TEMP/ffmpeg"
-          curl -sSfL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+          curl -sSfL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n$FFMPEG_BRANCH-latest-linux64-gpl-$FFMPEG_BRANCH.tar.xz" \
             | tar xJ --strip-components=1 -C "$RUNNER_TEMP/ffmpeg"
           echo "AV1BATCH_FFDIR=$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_ENV"
 
