@@ -6,7 +6,7 @@ duration, audio count, size ratio) -> move original to backup dir (or delete
 with --delete-original) -> rename result to <name>.mkv (mtime preserved).
 Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
 """
-import argparse, base64, collections, hashlib, json, ntpath, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, hashlib, json, ntpath, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
 try:
     import fcntl
 except ImportError:  # Windows
@@ -29,6 +29,17 @@ HDR_TAGS = {"smpte2084", "arib-std-b67", "bt2020"}
 # ffmpeg and ffprobe write UTF-8 (JSON, file names in messages) whatever the console code page, e.g. CP949
 TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe"}
+# exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
+# 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; 130 interrupted (Ctrl+C)
+FAILED_EXIT = 3
+# set in the background copy of a run that --detach starts: a token, never a path. Once it holds the root's lock,
+# that run creates <root>/.av1batch/detach-<token>.ready (a new file only). A value of another form is ignored,
+# and a run without --detach ignores it whatever it is
+DETACHED_ENV = "AV1BATCH_DETACHED"
+DETACH_TOKEN = re.compile(r"[0-9a-f]{12}")
+# --detach waits this long for that file (the encoder test before the lock takes up to a minute per encoder)
+DETACH_START_SECS = 300
+DETACH_POLL_SECS = 0.2
 
 
 def probe(path):
@@ -84,10 +95,28 @@ def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
         f.write(f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
 
 
+# VR in a file or folder name, either
+# - VR on its own ([VR] ..., _VR_, VR/, VR180): no Latin letter or digit before it and no Latin letter after it
+#   (so 한글VR영상 is VR: Korean names often run VR into the word), or
+# - a release code: two Latin letters or more, VR, up to two more letters, then a hyphen and a digit, or two digits
+#   with no hyphen (ABCVR-123, ABCVR123, sivr00123, 13dsvr00123, ABCVRA-123); or VR, one to four letters, then
+#   the same (VRKM-123, VRKM00123).
+# DVR, driver, survival, DVR-123 or DVR2023 are not VR. Taking a file for VR only keeps its original; missing one
+# deletes it under --delete-original, so a code-like name counts.
+VR_NAME = re.compile(r"(?<![a-z0-9])vr(?![a-z])"
+                     r"|(?<![a-z])(?:[a-z]{2,}vr[a-z]{0,2}|vr[a-z]{1,4})(?:-\d|\d{2})", re.IGNORECASE)
+
+
 def is_vr(rel, vs):
-    """VR guess: 'vr' in path (ABCVR-123, [VR] ...), 2:1 side-by-side >= 3840 wide, or square >= 2160."""
+    """Why a file is taken for VR, or None: a file or folder name in its path (VR_NAME), or its picture
+    (2:1 side-by-side 3840 or more wide, or square 2160 or more)."""
+    for part in re.split(r"[\\/]", rel):
+        if VR_NAME.search(part):
+            return f"name ({part})"
     w, h = int(vs.get("width") or 0), int(vs.get("height") or 0)
-    return "vr" in rel.lower() or (w >= 3840 and w == 2 * h) or (w >= 2160 and w == h)
+    if (w >= 3840 and w == 2 * h) or (w >= 2160 and w == h):
+        return f"resolution ({w}x{h})"
+    return None
 
 
 MOVED = "moved from "  # note of a state.tsv row written for a file collect_group moved; it is not a conversion
@@ -155,7 +184,7 @@ def name_key(name):
 def vr_group(p, root):
     """VR files group by base name, across folders (part 1 of 2 / part 2 of 2); VR files without one
     group by folder. A folder of many differently named files is therefore not one group."""
-    if "vr" not in str(p.relative_to(root)).lower():
+    if not VR_NAME.search(str(p.relative_to(root))):
         return p
     code = name_key(p.stem)
     return ("name", code) if code else (str(p.parent), None)
@@ -687,7 +716,7 @@ def trial(args, src, out_dir, dry=False):
     vs = main_video(info) if info else None
     if not vs:
         say("    FAIL: cannot read a video stream (not a video, or ffprobe cannot open it)")
-        return 1
+        return FAILED_EXIT
     if vs.get("codec_name") == "av1":
         say("    already AV1: nothing to convert")
         return 0
@@ -713,12 +742,18 @@ def trial(args, src, out_dir, dry=False):
             say("\nInterrupted. Partial output removed; the original was not touched.")
             return 130
     secs = time.time() - t0
-    problem = f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists() else check_output(args, info, vs, tmp)
+    try:
+        problem = f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists() else check_output(args, info, vs, tmp)
+    except KeyboardInterrupt:  # during the output check (test decode, frame count)
+        tmp.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        say("\nInterrupted. Partial output removed; the original was not touched.")
+        return 130
     if problem:
         tmp.unlink(missing_ok=True)
         final.unlink(missing_ok=True)
         say(f"    FAIL: {problem}. The original was not touched.")
-        return 1
+        return FAILED_EXIT
     os.replace(tmp, final)  # over the empty file reserved for it above
     size, out_size = src.stat().st_size, final.stat().st_size
     say(f"    output:   {final}")
@@ -768,7 +803,12 @@ def run_ffmpeg(cmd, logfile):
                 else:
                     buf += ch
         except KeyboardInterrupt:
-            p.send_signal(signal.SIGINT)
+            # stop ffmpeg before the caller removes its partial output. Windows cannot send a child SIGINT
+            # (ValueError: Unsupported signal), so end it there; it has usually had the console's Ctrl+C already
+            if os.name == "nt":
+                p.terminate()
+            else:
+                p.send_signal(signal.SIGINT)
             p.wait()
             raise
         print()
@@ -1260,6 +1300,135 @@ class Space:
         return lines
 
 
+def lock_path(root):
+    """The lock file of real runs on root (on the local temp disk: flock on /mnt/<drive> is not reliable)."""
+    return os.path.join(tempfile.gettempdir(), f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock")
+
+
+def append_fd(path):
+    """A file descriptor that only appends to path, also when several processes write to it at once (two runs
+    started with --detach on one root). On Windows the handle has append access only: a handle a child inherits
+    would otherwise write at its own position, over what another process appended meanwhile."""
+    if os.name != "nt":
+        return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                wintypes.DWORD, wintypes.HANDLE]
+    FILE_APPEND_DATA, SYNCHRONIZE, SHARE_ALL, OPEN_ALWAYS, NORMAL = 0x4, 0x100000, 0x7, 4, 0x80
+    h = k32.CreateFileW(str(path), FILE_APPEND_DATA | SYNCHRONIZE, SHARE_ALL, None, OPEN_ALWAYS, NORMAL, None)
+    if h is None or h == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(h, os.O_APPEND)
+
+
+def detach(root):
+    """--detach: start this same command again in the background, apart from this terminal and session, with its
+    output appended to <root>/.av1batch/run.out, and wait until it says it holds the root's lock and has opened
+    its log (the ready file of the token in DETACHED_ENV), or ends. The arguments go to it as a list, never through a
+    shell, so a path with spaces stays one argument. Returns the exit code: 0 when the run holds the lock and is
+    converting (not that the conversion will succeed); the run's own code when it ended first (another run, no
+    encoder) or finished already; 1 when it did not confirm its start within DETACH_START_SECS."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    work = root / ".av1batch"
+    work.mkdir(parents=True, exist_ok=True)
+    out_path, log = work / "run.out", work / "av1batch.log"
+    while True:  # this run's header in run.out, and its ready file: never an earlier run's
+        token = secrets.token_hex(6)
+        ready = ready_path(work, token)
+        if not os.path.lexists(ready):
+            break
+    cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
+    # the run's output file is UTF-8 whatever the console code page, so file names in any language stay readable
+    env = dict(os.environ, **{DETACHED_ENV: token, "PYTHONIOENCODING": "utf-8"})
+    if os.name == "nt":
+        # its own hidden console: closing this terminal does not end it, Ctrl+C here does not reach it, and
+        # the ffmpeg it starts opens no window. Leaving this terminal's job, where the job allows it, keeps a
+        # job that ends with the terminal from ending the run too
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        tries = [{"creationflags": flags | subprocess.CREATE_BREAKAWAY_FROM_JOB}, {"creationflags": flags}]
+    else:
+        tries = [{"start_new_session": True}]  # setsid: no terminal, so closing it (SIGHUP) does not end the run
+    shown = subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
+    out = append_fd(out_path)
+    try:
+        header = f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} --detach {token}: "
+        os.write(out, f"\n{header}{shown}\n".encode())
+        for i, kw in enumerate(tries):
+            try:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env,
+                                     **kw)
+                break
+            except OSError:
+                if i == len(tries) - 1:
+                    raise
+    finally:
+        os.close(out)
+    awake = ""
+    if sys.platform == "darwin" and shutil.which("caffeinate"):
+        # keeps the Mac from idle sleep until the run ends (-w: then caffeinate ends too)
+        subprocess.Popen(["caffeinate", "-i", "-w", str(p.pid)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        awake = ", caffeinate keeps the Mac awake until it ends"
+    deadline = time.monotonic() + DETACH_START_SECS
+    while True:
+        pid = read_ready(ready)  # the run itself (behind a venv launcher too)
+        rc = p.poll()
+        if pid or rc is not None or time.monotonic() > deadline:
+            break
+        time.sleep(DETACH_POLL_SECS)
+    pid = pid or read_ready(ready)  # it may have started and finished between the two checks
+    if pid:
+        ready.unlink(missing_ok=True)  # made by the run for this token, which no file had before it started
+        if rc is None:
+            say(f"Started in the background: PID {pid}{awake}. It holds the lock on this folder and is converting; "
+                "it keeps going when this terminal or session closes.")
+        else:
+            say(f"The background run (PID {pid}) started and has already finished, exit code {rc}.")
+        say(f"    log:    {log} (this run starts at '=== run start (pid {pid})'; its last line 'Result: ...' "
+            "gives the outcome and exit code)")
+        say(f"    output: {out_path}")
+        if rc is None:
+            say(f"    stop after the current file: create {work / 'STOP'}")
+        return 0 if rc is None else rc
+    if rc is None:
+        say(f"Could not confirm that the background run started: PID {p.pid} has not taken the lock on this folder "
+            f"within {DETACH_START_SECS} s. It may still be starting or stuck; check {out_path} and {log} "
+            f"before starting it again, and end PID {p.pid} if it does not get going.")
+        return 1
+    say(f"The background run ended before it started converting, exit code {rc}. Its output ({out_path}):")
+    for line in detach_output(out_path, header)[-15:]:
+        say("    " + line)
+    return rc
+
+
+def ready_path(work, token):
+    """The ready file of a run --detach started, in the root's own state folder."""
+    return work / f"detach-{token}.ready"
+
+
+def read_ready(ready):
+    """The PID in a whole ready file ('<pid>' and a newline), else None (not there yet, or being written)."""
+    try:
+        text = ready.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return int(text) if re.fullmatch(r"\d+\n", text) else None
+
+
+def detach_output(out_path, header):
+    """The lines run.out holds after this --detach's header (found by its token, never an earlier run's), without
+    ffmpeg progress lines: a run already going on this root appends to the same file."""
+    text = out_path.read_bytes().decode("utf-8", errors="replace").replace("\r", "\n")
+    at = text.rfind(header)
+    lines = text[at:].splitlines()[1:] if at >= 0 else []
+    return [l for l in lines if l.strip() and not l.strip().startswith("frame=")]
+
+
 class Archiver:
     """Runs archive_backups in the background, one pass at a time."""
 
@@ -1325,7 +1494,14 @@ def main():
     ap.add_argument("--collect-vr", action="store_true",
                     help="when the last file of a VR group spread over several folders is done, move the group's "
                          "files into one folder (off by default: files stay where they are)")
+    ap.add_argument("--detach", action="store_true",
+                    help="start the conversion in the background, apart from this terminal and session, and return; "
+                         "prints its PID and where its log and output (<root>/.av1batch/run.out) are. "
+                         "On macOS it also keeps the machine awake until the run ends")
     args = ap.parse_args()
+    if args.detach and (args.check_encoder or args.trial or args.dry_run or args.find_dups):
+        ap.error("--detach starts a folder conversion in the background; "
+                 "leave out --check-encoder, --try, --dry-run and --find-dups")
     if args.check_encoder:
         sys.exit(check_encoders())
     if args.trial:
@@ -1344,6 +1520,14 @@ def main():
         sys.exit(trial(args, src, out_dir, dry=args.dry_run))
     if args.root is None:
         ap.error("the following arguments are required: root (or --try FILE)")
+    token = os.environ.pop(DETACHED_ENV, "")  # (not passed on to ffmpeg)
+    # a run --detach started: it has --detach and a token of the form detach() makes. Anything else is ignored: a
+    # run with --detach then starts its own background run, and one without it writes no ready file at all
+    detached = bool(args.detach and DETACH_TOKEN.fullmatch(token))
+    if args.detach and not detached:
+        if not args.root.is_dir():
+            ap.error(f"--detach: not a folder: {args.root}")
+        sys.exit(detach(args.root.resolve()))
     report_only = args.dry_run or args.find_dups
     # report-only runs go by the build's encoder list: no test encode, so they stay quick
     args.encoder, encoder_why, encoder_notes = choose_encoder(args.encoder, test=not report_only)
@@ -1368,9 +1552,7 @@ def main():
     global RUN_LOG
     if not report_only:
         # one real run per root: a second one would delete the first one's temp output as a leftover
-        # (the lock lives on the WSL disk, since flock on /mnt/<drive> is not reliable)
-        name = f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock"
-        lock = open(os.path.join(tempfile.gettempdir(), name), "w")
+        lock = open(lock_path(root), "w")
         try:
             if fcntl:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1379,11 +1561,22 @@ def main():
         except OSError:
             sys.exit(f"Another av1batch run is already working on {root}.")
         RUN_LOG = work / "av1batch.log"
-        say(f"=== run start: {' '.join(sys.argv[1:])}")
+        say(f"=== run start (pid {os.getpid()}): {' '.join(sys.argv[1:])}")
         say(f"    encoder={args.encoder} " + (f"cq={args.cq} preset 4k={args.nv_preset_4k} fhd-and-below={args.nv_preset}" if args.encoder == "nvenc" else f"crf={args.crf} preset={args.preset}")
             + f" max_ratio={args.max_ratio} skip_codec={','.join(sorted(skip_codecs)) or '-'}")
         say(f"    encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
         say(f"    backup_dir={backup}")
+        if detached:  # tell --detach this run holds the lock and has its log
+            ready = ready_path(work, token)
+            try:  # a new file only: an existing file of that name is neither written over nor removed
+                fd = os.open(ready, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+            except OSError as e:
+                say(f"    note: cannot create the --detach start signal {ready}: {e}")
+            else:
+                try:
+                    os.write(fd, f"{os.getpid()}\n".encode())  # one small write; read_ready waits for the newline
+                finally:
+                    os.close(fd)
 
     originals = Originals(work)  # only read here; written when an original moves
     if not report_only:  # a dry run must not touch the temp output of a run in progress
@@ -1409,10 +1602,12 @@ def main():
         files = [p for p in files if p not in gone]
 
     todo = []
+    earlier_fail = 0  # left out below; counted in the result line, not in the exit code
     for p in files:
         rel = p.relative_to(root).as_posix()
         s = state.get(rel)
         if s in FINAL_STATES or (s == "fail" and not args.retry_failed):
+            earlier_fail += s == "fail"
             continue
         todo.append(p)
     todo = vr_groups_first(todo, root, state)
@@ -1480,6 +1675,12 @@ def main():
         if left[k] == 0 and len(dirs) > 1:
             collect_group(root, k, dirs, state, state_path)
 
+    counts = collections.Counter()  # this run's files: done, skip, fail
+
+    def outcome(rel, status, *a):
+        append_state(state_path, rel, status, *a)
+        counts["done" if status == "done" else "fail" if status == "fail" else "skip"] += 1
+
     converted = 0
     prev = None
     for i, src in enumerate(todo, 1):
@@ -1500,25 +1701,29 @@ def main():
         vs = main_video(info) if info else None
         if not vs:
             say("    skip: cannot read video stream")
-            append_state(state_path, rel, "skip_noprobe", size)
+            outcome(rel, "skip_noprobe", size)
             continue
         if vs.get("codec_name") == "av1":
             say("    skip: already AV1")
-            append_state(state_path, rel, "skip_av1", size)
+            outcome(rel, "skip_av1", size)
             continue
         if vs.get("codec_name") in skip_codecs:
             say(f"    skip: codec {vs.get('codec_name')} excluded by --skip-codec")
+            counts["skip"] += 1
             continue
         final = src.with_suffix(".mkv")
         if final != src and final.exists():
             say(f"    skip: {final.name} already exists")
-            append_state(state_path, rel, "skip_conflict", size)
+            outcome(rel, "skip_conflict", size)
             continue
         vr = is_vr(rel, vs)
         delete = args.delete_original and (args.delete_vr_original or not vr)
+        if vr:
+            say(f"    VR by {vr}" + ("; its original is kept despite --delete-original"
+                                       if args.delete_original and not delete else ""))
         if not delete and os.path.lexists(backup / rel):  # checked again at the move; this saves the encode
-            say(f"    skip: {BACKUP_TAKEN} ({backup / rel}); move or rename it, then re-run with --retry-failed")
-            append_state(state_path, rel, "fail", size, 0, 0, BACKUP_TAKEN)
+            say(f"    FAIL: {BACKUP_TAKEN} ({backup / rel}); move or rename it, then re-run with --retry-failed")
+            outcome(rel, "fail", size, 0, 0, BACKUP_TAKEN)
             continue
         free = shutil.disk_usage(src.parent).free
         if free - size < args.min_free_gb * 1e9:
@@ -1531,7 +1736,7 @@ def main():
             est = estimate_ratio(args, src, info, vs, duration(info, vs))
             if est is not None and est > args.max_ratio + 0.05:
                 say(f"    keep original: sample estimate {est:.0%} of original")
-                append_state(state_path, rel, "skip_ratio", size, 0, 0, f"estimate {est:.3f}")
+                outcome(rel, "skip_ratio", size, 0, 0, f"estimate {est:.3f}")
                 continue
             if est is not None:
                 say(f"    sample estimate {est:.0%}")
@@ -1565,23 +1770,28 @@ def main():
         if rc != 0 or not tmp.exists():
             tmp.unlink(missing_ok=True)
             say(f"    FAIL (ffmpeg rc={rc}), see {log}")
-            append_state(state_path, rel, "fail", size, 0, secs, f"rc={rc} {tail(log)}")
+            outcome(rel, "fail", size, 0, secs, f"rc={rc} {tail(log)}")
             continue
 
         out_size = tmp.stat().st_size
-        problem = check_output(args, info, vs, tmp)
+        try:
+            problem = check_output(args, info, vs, tmp)
+        except KeyboardInterrupt:  # during the output check (test decode, frame count)
+            tmp.unlink(missing_ok=True)
+            say("\nInterrupted. Partial output removed; re-run to resume.")
+            sys.exit(130)
         d_src = duration(info, vs)
         if problem:
             tmp.unlink(missing_ok=True)
             say(f"    FAIL verify: {problem}")
-            append_state(state_path, rel, "fail", size, out_size, secs, problem)
+            outcome(rel, "fail", size, out_size, secs, problem)
             continue
 
         ratio = out_size / size
         if ratio > args.max_ratio:
             tmp.unlink(missing_ok=True)
             say(f"    keep original: output would be {ratio:.0%} of original")
-            append_state(state_path, rel, "skip_ratio", size, out_size, secs)
+            outcome(rel, "skip_ratio", size, out_size, secs)
             continue
 
         st = src.stat()
@@ -1609,7 +1819,7 @@ def main():
                 originals.lock.release()
                 tmp.unlink(missing_ok=True)
                 say(f"    FAIL: {why} ({backup / rel}); original left in place")
-                append_state(state_path, rel, "fail", size, out_size, secs, why)
+                outcome(rel, "fail", size, out_size, secs, why)
                 continue
             try:
                 tmp.rename(final)
@@ -1625,10 +1835,10 @@ def main():
                 why = f"output rename failed: {e}"
                 if restored:
                     say(f"    FAIL: {why}; original moved back to {src}")
-                    append_state(state_path, rel, "fail", size, out_size, secs, why)
+                    outcome(rel, "fail", size, out_size, secs, why)
                 else:
                     say(f"    FAIL: {why}; original kept at {backup / rel}, move it back by hand")
-                    append_state(state_path, rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
+                    outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
                 continue
         say(f"    output: {final}")
         say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
@@ -1648,7 +1858,7 @@ def main():
         # video size only: a kept original still takes its space (see the space report at the end)
         say(f"    done: {size / 1e9:.2f} -> {out_size / 1e9:.2f} GB ({ratio:.0%}), "
               f"{secs / 60:.1f} min ({speed:.2f}x realtime), video size -{(space.src - space.out) / 1e9:.1f} GB so far")
-        append_state(state_path, rel, "done", size, out_size, secs, f"out_md5={out_hash}")
+        outcome(rel, "done", size, out_size, secs, f"out_md5={out_hash}")
 
     if prev is not None:
         settle(prev)
@@ -1660,7 +1870,19 @@ def main():
         say(line)
     say(f"Finished. Video size -{(space.src - space.out) / 1e9:.1f} GB this run (not the same as free space: "
         f"see above). State: {state_path}")
+    code = FAILED_EXIT if counts["fail"] else 0
+    left = len(todo) - sum(counts.values())
+    say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
+        + (f", {left} not started" if left else "")
+        + (f" ({earlier_fail} failed in earlier runs, not retried: add --retry-failed)" if earlier_fail else "")
+        + f"; exit code {code}" + (" (see the FAIL lines above)" if code else ""))
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:  # at any other moment (probe, sample estimate, the move); a re-run resumes
+        print("\nInterrupted.", flush=True)
+        sys.exit(130)

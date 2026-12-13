@@ -81,17 +81,17 @@ Once the one-file trial looks good. `D:\Videos` stands for your folder. Nothing 
    ```
    `output:` is the converted file and `original:` is where the original went. For example `D:\Videos\sub\clip.mp4` becomes the output `D:\Videos\sub\clip.mkv`, with the original at `D:\Videos_orig\sub\clip.mp4`. Read the `Space this run` block below: while the original is kept on the same drive, free space goes *down* by the output's size.
 4. Play the output. To undo, see [Restore an original](#restore-an-original).
-5. Run the whole folder in its own window. Originals still go to `D:\Videos_orig`.
+5. Run the whole folder in the background. Originals still go to `D:\Videos_orig`.
    ```powershell
-   Start-Process python -ArgumentList 'av1batch.py','D:\Videos' `
-     -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized
+   python av1batch.py D:\Videos --detach
    ```
-   To free the space, decide yourself once you have checked the outputs: adding `'--delete-original'` to `-ArgumentList` deletes each verified original (VR originals are still kept). This cannot be undone.
+   `--detach` starts the conversion as a background process apart from the terminal and waits until that run holds the folder's lock and has opened its log (the encoder test before that can take a minute or two). Then it prints the PID and where the log (`<folder>\.av1batch\av1batch.log`) and the output file (`<folder>\.av1batch\run.out`) are, and returns 0. That 0 means the conversion is under way, not that it succeeded: the outcome is the last `Result:` line below `=== run start (pid <PID>)` with that PID in the log. The run keeps going when the terminal closes, and a path with spaces needs only one pair of quotes, as in `'D:\My Videos'`. If the run ends before it converts (another run on the folder, no encoder), it shows that output and exit code instead; if it cannot confirm the start within 5 minutes, it says `Could not confirm that the background run started` and returns 1.
+   To free the space, decide yourself once you have checked the outputs: adding `--delete-original` deletes each verified original (VR originals are still kept). This cannot be undone.
 
 - Stop after the current file: `New-Item D:\Videos\.av1batch\STOP`. Resume: run the same command again.
 - Progress: `Get-Content D:\Videos\.av1batch\av1batch.log -Tail 20 -Wait`.
 
-Linux, WSL and macOS work the same with `python3` and paths such as `/mnt/d/Videos`; detach long runs with `setsid nohup python3 av1batch.py /mnt/d/Videos > run_all.out 2>&1 &` (macOS: `nohup caffeinate -i python3 ...`). Add `--delete-original` only when you have chosen to.
+Linux, WSL and macOS work the same with `python3` and paths such as `/mnt/d/Videos`; start long runs in the background the same way, `python3 av1batch.py /mnt/d/Videos --detach` (on macOS it also keeps the Mac awake until the run ends). Add `--delete-original` only when you have chosen to.
 
 ## Restore an original
 
@@ -154,6 +154,35 @@ At the end of a run, `Space this run` counts only this run's files and keeps thr
 
 Example: 10 GB shrinks to 4 GB. The video is 6 GB smaller, but with the original kept on the same drive the drive has 4 GB *less* free (`expected -4.00 GB`). Deleting the original gives `+6.00 GB`; a backup on another drive gives `+6.00 GB` on the folder's drive and `-10.00 GB` on the backup drive. `observed` also includes anything else written to that drive meanwhile. A drive that cannot be seen from here (an archive drive not mounted in WSL) is shown as `not available`, not guessed.
 
+## Exit codes and the last line
+
+A folder run ends with one line on this run's files (on screen and as the last line of `av1batch.log`):
+
+```
+Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
+```
+
+`, N not started` is added when `--limit`, `STOP` or low free space left files undone, and `(N failed in earlier runs, not retried: add --retry-failed)` when files that failed before were left out.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | ran to the end and no file failed in this run. Skipped files, files left by a stop and earlier failures that were not retried still give 0 |
+| 1 | could not start: no usable encoder, another run on the same folder, an `--archive-dir` problem and the like. `--check-encoder` gives 1 when no encoder works |
+| 2 | wrong options or arguments |
+| 3 | ran to the end, but at least one file failed in this run (`fail` in `state.tsv`). `--try` gives 3 when it could not convert the file |
+| 130 | interrupted with Ctrl+C |
+
+`--detach` returns 0 once the background run holds the lock and is converting; a run that ends before that gives its own exit code, and a start not confirmed within 5 minutes gives 1. The conversion's outcome is the log's `Result:` line.
+
+## VR originals
+
+A file taken for VR keeps its original in `<root>_orig` even with `--delete-original`; add `--delete-vr-original` to delete those too. A file is VR by either rule:
+
+- Name: a file or folder name below the folder has `VR` standing apart, with no Latin letter or digit before it and no Latin letter after it (`[VR] title.mp4`, `title_VR_.mp4`, `VR\title.mp4`, `title VR180.mp4`; only Latin letters count, so Korean names such as `한글VR영상.mp4`, `VR한글.mp4` and `한글VR.mp4` are VR), or a release code: two Latin letters or more, `VR` and up to two more letters, then `-` and a digit or, without a hyphen, two digits or more (`ABCVR-123`, `ABCVR123`, `sivr00123`, `13dsvr00123`, `ABCVRA-123`), or `VR` and one to four letters followed the same way (`VRKM-123`, `VRKM00123`). Case does not matter. `DVR\clip.mp4`, `driver.mp4`, `survival.mp4`, `DVR-123.mp4`, `DVR2023.mp4` and `2VR.mp4` are not VR by name. Taking a file for VR by mistake only keeps its original; missing a VR file deletes its original under `--delete-original`, so code-like names count (`MyDVR-123` is VR too).
+- Resolution: 2:1 and 3840 wide or more, or square and 2160 or more.
+
+The log line `VR by name (<name>)` or `VR by resolution (<w>x<h>)` says which rule matched. The VR groups that are run back to back use the name rule only.
+
 ## Encoders
 
 - `--encoder auto` (default): at run start, a 0.5 s test encode of a generated picture. NVENC if it works, else SVT-AV1 (CPU, about 4x slower). The choice and the reason go to the log (`encoder choice:`). If neither works it stops and says what to fix.
@@ -169,5 +198,6 @@ Example: 10 GB shrinks to 4 GB. The video is 6 GB smaller, but with the original
 | `--try FILE` | - | convert only this file into a new file in an `av1batch-trial` folder beside it (`--trial-dir DIR` for another folder); the original and every other file stay as they are, no state folder is made. With `--dry-run` it writes nothing and only shows the output name it would use |
 | `--check-encoder` | off | test both encoders, show which one `auto` picks and how to fix a failure, then exit; needs no folder |
 | `--collect-vr` | off | after the last file of a VR group spread over several folders, move the group into one folder. Without it, no file changes folder |
+| `--detach` | off | start the conversion in the background, apart from the terminal and session, print its PID and where its log and output file (`<folder>/.av1batch/run.out`) are, and return. On macOS it keeps the Mac awake until the run ends. Not with `--dry-run`, `--find-dups`, `--try` or `--check-encoder` |
 
 All other options are listed in the [Korean README](README.md#옵션).

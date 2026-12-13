@@ -45,9 +45,7 @@ Long runs keep originals too unless the user has explicitly chosen to delete the
 
 `--collect-vr` moves VR files of one name spread over several folders into one folder after the group is done. It is off by default (no file changes folder); add it only when the user asks for that regrouping.
 
-A full collection takes hours to days. Start long runs detached from the terminal, and tell the user where the log is.
-- Linux / WSL / macOS: `nohup python3 <script> <root> [options] > run_all.out 2>&1 &`. On WSL or Linux, prefixing `setsid` also survives closing the terminal. On macOS, wrap the command in `caffeinate -i` so the machine does not sleep.
-- Windows (PowerShell): `Start-Process python -ArgumentList '<script>','<root>' -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized`. Append the options to `-ArgumentList` as further quoted items. Setting `$env:PYTHONUTF8=1` first keeps non-ASCII file names readable.
+A full collection takes hours to days. Start long runs in the background by adding `--detach`, the same on every system: `python3 <script> "<root>" [options] --detach`. It starts the run apart from the terminal and this session and waits until the run holds the root's lock and has opened its log (the encoder test before that can take a minute or two). Then it prints `Started in the background: PID <pid>` with the log path and the run's raw output file (`<root>/.av1batch/run.out`, UTF-8) and returns 0; on macOS the run also keeps the Mac awake until it ends. That 0 means only that the conversion is under way, not that it will succeed. If the run ends first (another run on the root, no encoder), it prints that run's output and exit code instead, and a run that already finished gives its own exit code. If the run has not confirmed its start within 5 minutes, it says `Could not confirm that the background run started` and returns 1: check `run.out` and the log before starting again. Tell the user where the log is. The final outcome is the `Result:` line after `=== run start (pid <pid>)` with that PID in the log; earlier runs' lines above it are not this run's.
 
 Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …". `--dry-run` and `--find-dups` only read, so they can run alongside a run in progress.
 
@@ -76,7 +74,7 @@ Only one real run per root is allowed. A second one exits with "Another av1batch
 
 ## Report back
 
-Report back in the user's language. Give the outcome first: files converted, failures and why. Then space, keeping these apart, from the run's `Space this run` block in the log:
+Report back in the user's language. Give the outcome first: files converted, failures and why. A folder run's last line is `Result: N converted, M skipped, K failed; exit code C` (with `, N not started` after a stop, and a count of earlier failures not retried). Exit codes: 0 no file failed in this run; 3 at least one file failed (read its `FAIL` line; `--try` gives 3 when the file could not be converted); 1 the run could not start (no encoder, another run on the root); 2 wrong arguments; 130 interrupted. Then space, keeping these apart, from the run's `Space this run` block in the log:
 - video size reduction (`video size:`, from file sizes);
 - where the originals are (`originals:` deleted, kept in the backup folder, or moved to the archive);
 - each drive's free-space change: `expected` is computed from file sizes, `observed` is measured and includes any other writes; say "not available" where the log does, and do not add numbers from earlier runs.

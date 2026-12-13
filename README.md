@@ -64,7 +64,7 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
 4. [설치 확인](#설치-확인)
 5. [처음 사용하기](#처음-사용하기)
 6. [AI CLI에서 쓰기 (Claude Code / Codex CLI)](#ai-cli에서-쓰기-claude-code--codex-cli)
-7. [동작 상세](#동작-상세) · [공간 변화 읽기](#공간-변화-읽기)
+7. [동작 상세](#동작-상세) · [공간 변화 읽기](#공간-변화-읽기) · [종료 코드](#종료-코드와-마지막-줄)
 8. [옵션](#옵션)
 9. [실측 예](#실측-예-rtx-40-시리즈-gpu-cq-38)
 10. [문제 해결](#문제-해결)
@@ -88,12 +88,12 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
    ```
    끝에 나오는 `output:` 이 변환본, `original:` 이 옮겨 둔 원본입니다. 예를 들어 `D:\Videos\sub\clip.mp4` 는 변환본 `D:\Videos\sub\clip.mkv`, 원본 `D:\Videos_orig\sub\clip.mp4` 가 됩니다. 마지막의 `Space this run` 은 [공간 변화 읽기](#공간-변화-읽기)를 보세요. 원본을 같은 드라이브에 보관하는 동안에는 여유 공간이 오히려 변환본 크기만큼 줄어듭니다.
 4. 변환본을 재생해 봅니다. 마음에 들지 않으면 원본을 되돌립니다. 아래 [원본 되돌리기](#원본-되돌리기)를 참고하세요.
-5. 괜찮으면 전체를 별도 창에서 돌립니다. 이때도 원본은 `D:\Videos_orig` 로 옮겨질 뿐 지워지지 않습니다.
+5. 괜찮으면 전체를 백그라운드로 돌립니다. 이때도 원본은 `D:\Videos_orig` 로 옮겨질 뿐 지워지지 않습니다.
    ```powershell
-   Start-Process python -ArgumentList 'av1batch.py','D:\Videos' `
-     -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized
+   python av1batch.py D:\Videos --detach
    ```
-   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요. `'--delete-original'` 을 `-ArgumentList` 에 더하면 검증을 통과한 원본을 지웁니다(VR 원본은 그래도 보존). 되돌릴 수 없습니다.
+   `--detach` 는 변환을 터미널과 떨어진 백그라운드 프로세스로 띄우고, 그 실행이 폴더의 잠금을 잡고 로그를 열 때까지 기다린 뒤(그 전의 인코더 시험에 1~2분 걸릴 수 있음) PID 와 로그(`<폴더>\.av1batch\av1batch.log`)·출력 파일(`<폴더>\.av1batch\run.out`) 위치를 보여 주고 0 으로 돌아옵니다. 이 0 은 변환이 시작됐다는 뜻이지 변환이 성공했다는 뜻이 아닙니다. 최종 결과는 로그에서 그 PID 의 `=== run start (pid <PID>)` 줄 아래 마지막 `Result:` 줄로 확인합니다. 터미널을 닫아도 계속 돌고, 경로에 공백이 있으면 `'D:\My Videos'` 처럼 따옴표로 한 번만 감싸면 됩니다. 같은 폴더의 다른 실행이 있거나 인코더가 없어 변환 전에 끝나면 그 출력과 종료 코드를 대신 보여 주고, 5분 안에 시작을 확인하지 못하면 `Could not confirm that the background run started` 와 함께 1 로 끝납니다.
+   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요. `--delete-original` 을 더하면 검증을 통과한 원본을 지웁니다(VR 원본은 그래도 보존). 되돌릴 수 없습니다.
 
 ### 원본 되돌리기
 
@@ -187,12 +187,11 @@ PowerShell 에서 진행합니다.
    # $env:AV1BATCH_FFDIR = "C:\ffmpeg\bin"               # ffmpeg 가 PATH 에 없을 때만
    python av1batch.py D:\Videos --dry-run
    ```
-6. 오래 걸리는 변환은 별도 창에서 돌립니다. 원본은 `D:\Videos_orig` 로 옮겨집니다.
+6. 오래 걸리는 변환은 백그라운드로 돌립니다(`--detach`: 터미널을 닫아도 계속 돌고, PID 와 로그 위치를 보여 준 뒤 바로 돌아옴). 원본은 `D:\Videos_orig` 로 옮겨집니다.
    ```powershell
-   Start-Process python -ArgumentList 'av1batch.py','D:\Videos' `
-     -RedirectStandardOutput run_all.out -RedirectStandardError run_all.err -WindowStyle Minimized
+   python av1batch.py D:\Videos --detach
    ```
-   - 원본을 지우려면 변환본을 확인한 뒤 `'--delete-original'` 을 `-ArgumentList` 에 직접 더합니다.
+   - 원본을 지우려면 변환본을 확인한 뒤 `--delete-original` 을 직접 더합니다.
    - 멈추려면 `New-Item D:\Videos\.av1batch\STOP` 을 실행합니다. 현재 파일까지 처리하고 멈춥니다.
    - 진행 상황은 `Get-Content D:\Videos\.av1batch\av1batch.log -Tail 20 -Wait` 로 봅니다.
 
@@ -222,8 +221,8 @@ GPU 를 쓸 때 가장 잘 시험된 환경입니다.
 5. Windows 드라이브는 `/mnt/c`, `/mnt/d` 처럼 보입니다.
    ```bash
    python3 av1batch.py /mnt/d/Videos --dry-run
-   # 오래 걸리는 변환: 터미널을 닫아도 계속 돌게 실행. 원본은 /mnt/d/Videos_orig 로 옮겨짐
-   setsid nohup python3 av1batch.py /mnt/d/Videos > run_all.out 2>&1 &
+   # 오래 걸리는 변환: 터미널을 닫아도 계속 돌게 백그라운드로 실행. 원본은 /mnt/d/Videos_orig 로 옮겨짐
+   python3 av1batch.py /mnt/d/Videos --detach
    # 원본을 지우려면 변환본을 확인한 뒤 --delete-original 을 직접 붙임
    ```
 6. VR 원본을 다른 드라이브로 옮기려면 `--archive-dir 'E:\Videos_orig'` 를 붙입니다. USB 드라이브처럼 WSL 에 마운트되지 않은 드라이브도 됩니다([원본을 다른 드라이브로 옮기기](#원본을-다른-드라이브로-옮기기---archive-dir)).
@@ -247,8 +246,8 @@ macOS 에는 NVENC 가 없으므로 자동으로 CPU 인코더(SVT)를 씁니다
    ```bash
    git clone https://github.com/djtutol/av1batch.git ~/av1batch && cd ~/av1batch
    python3 av1batch.py ~/Movies/Videos --encoder svt --dry-run
-   # 오래 걸리는 변환: 잠자기 방지(caffeinate) + 터미널 분리. 원본은 ~/Movies/Videos_orig 로 옮겨짐
-   nohup caffeinate -i python3 av1batch.py ~/Movies/Videos --encoder svt > run_all.out 2>&1 &
+   # 오래 걸리는 변환: 백그라운드로 실행. 끝날 때까지 잠자기 방지(caffeinate)도 함께. 원본은 ~/Movies/Videos_orig 로 옮겨짐
+   python3 av1batch.py ~/Movies/Videos --encoder svt --detach
    # 원본을 지우려면 변환본을 확인한 뒤 --delete-original 을 직접 붙임
    ```
 3. 원본 백업을 외장 디스크에 두려면 `--backup-dir /Volumes/<디스크>/Videos_orig` 를 붙입니다. `--archive-dir` 는 Windows 전용입니다.
@@ -466,7 +465,12 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 ### VR 원본 보존
 
-VR 로 판별한 파일은 `--delete-original` 이어도 원본을 `<root>_orig` 로 옮깁니다. 판별 기준은 경로에 `vr` 이 들어 있거나, 2:1 비율에 가로 3840 이상이거나, 2160 이상 정사각형인 경우입니다. 원본까지 지우려면 `--delete-vr-original` 을 붙입니다.
+VR 로 판별한 파일은 `--delete-original` 이어도 원본을 `<root>_orig` 로 옮깁니다. 원본까지 지우려면 `--delete-vr-original` 을 붙입니다. 판별 기준은 다음 둘 중 하나입니다.
+
+- 이름: 변환 폴더 아래 경로의 파일이나 폴더 이름에 `VR` 이 따로 떨어져 있습니다. 앞에 영문자·숫자가 없고 뒤에 영문자가 없어야 합니다(예: `[VR] 제목.mp4`, `제목_VR_.mp4`, `VR\제목.mp4`, `제목 VR180.mp4`). 영문자만 보므로 한글이 붙은 `한글VR영상.mp4`, `VR한글.mp4`, `한글VR.mp4` 도 VR 입니다(띄어 쓰지 않은 한국어 이름의 원본을 남기는 쪽). 또는 품번입니다. 영문자 두 개 이상 + `VR` + 영문자 0~2개 뒤에 `-숫자` 나, 하이픈 없이 숫자 두 자리 이상이 이어지는 이름(`ABCVR-123`, `ABCVR123`, `sivr00123`, `13dsvr00123`, `ABCVRA-123`), 그리고 `VR` + 영문자 1~4개 뒤에 같은 것이 이어지는 이름(`VRKM-123`, `VRKM00123`)입니다. 대소문자는 가리지 않습니다. `DVR\clip.mp4`, `driver.mp4`, `survival.mp4`, `DVR-123.mp4`, `DVR2023.mp4`, `2VR.mp4` 는 이름으로는 VR 이 아닙니다. VR 로 잘못 보면 원본이 남아 공간이 덜 줄 뿐이지만, VR 을 놓치면 `--delete-original` 에서 원본이 지워지므로 품번처럼 보이는 이름은 VR 로 봅니다(예: `MyDVR-123` 도 VR).
+- 해상도: 2:1 비율에 가로 3840 이상이거나, 2160 이상 정사각형입니다.
+
+로그의 `VR by name (<이름>)` 또는 `VR by resolution (<가로>x<세로>)` 줄이 어느 기준으로 판별했는지 보여 줍니다. [파일별 처리 순서](#파일별-처리-순서)의 VR 묶음은 이름 기준만 씁니다.
 
 ### 원본을 다른 드라이브로 옮기기 (`--archive-dir`)
 
@@ -505,6 +509,26 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 - 실행 중인지는 Linux/WSL/macOS 에서 `pgrep -af 'av1batch.py'`, Windows 에서 `Get-Process python` 으로 확인합니다.
   - 강제로 끝낼 때는 PID 로 종료하세요. `pkill -f` 는 그 명령을 실행한 셸까지 매칭할 수 있습니다.
 
+### 종료 코드와 마지막 줄
+
+폴더 변환은 끝에 이번 실행의 결과를 한 줄로 남깁니다(화면과 `av1batch.log` 의 마지막 줄).
+
+```
+Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
+```
+
+`--limit`·`STOP`·여유 공간 부족으로 멈춰 남은 파일이 있으면 `, N not started` 가, 이전 실행에서 실패해 이번에 다시 시도하지 않은 파일이 있으면 `(N failed in earlier runs, not retried: add --retry-failed)` 가 붙습니다.
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 끝까지 실행했고 이번 실행에서 실패한 파일이 없음. 건너뛴 파일, 멈춰서 남은 파일, 다시 시도하지 않은 이전 실패가 있어도 0 |
+| 1 | 시작하지 못함: 쓸 수 있는 인코더 없음, 같은 폴더의 다른 실행, `--archive-dir` 조건 등. `--check-encoder` 는 쓸 수 있는 인코더가 없을 때 1 |
+| 2 | 옵션이나 인자가 잘못됨 |
+| 3 | 끝까지 실행했지만 이번 실행에서 실패한 파일(`state.tsv` 의 `fail`)이 하나 이상 있음. `--try` 는 그 파일을 변환하지 못했을 때 3 |
+| 130 | Ctrl+C 로 중단 |
+
+`--detach` 는 백그라운드 실행이 잠금을 잡고 변환을 시작하면 0 으로 돌아옵니다. 변환 전에 끝난 실행은 그 실행의 종료 코드를, 시작을 5분 안에 확인하지 못하면 1 을 냅니다. 변환의 결과는 로그의 `Result:` 줄에 있습니다.
+
 ## 옵션
 
 | 옵션 | 기본값 | 설명 |
@@ -530,6 +554,7 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 | `--find-dups` | 꺼짐 | 중복 리포트만 작성 |
 | `--delete-dups` | 꺼짐 | 실행 시작 시 중복 사본 삭제 후 변환 |
 | `--collect-vr` | 꺼짐 | 여러 폴더에 흩어진 같은 이름의 VR 묶음을 처리 후 한 폴더로 옮김 |
+| `--detach` | 꺼짐 | 변환을 터미널·세션과 떨어진 백그라운드로 띄우고 PID, 로그, 출력 파일(`<폴더>/.av1batch/run.out`) 위치를 보여 준 뒤 바로 돌아옴. macOS 는 끝날 때까지 잠자기 방지. `--dry-run`·`--find-dups`·`--try`·`--check-encoder` 와는 함께 쓰지 않음 |
 
 | 환경 변수 | 설명 |
 |---|---|

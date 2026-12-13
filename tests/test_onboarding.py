@@ -78,7 +78,7 @@ class Trial(Run):
         def broken(cmd, logfile):
             Path(cmd[-1]).write_bytes(b"partial")
             return 1
-        self.assertEqual(self.main("--try", self.src, ffmpeg=broken), 1)
+        self.assertEqual(self.main("--try", self.src, ffmpeg=broken), av1batch.FAILED_EXIT)
         self.assertEqual(self.outputs(), [])
         self.assertIn("The original was not touched", self.out)
         self.assert_untouched()
@@ -113,7 +113,7 @@ class Trial(Run):
         def broken(cmd, logfile):
             Path(cmd[-1]).write_bytes(b"partial")
             return 1
-        self.assertEqual(self.main("--try", self.src, ffmpeg=broken), 1)
+        self.assertEqual(self.main("--try", self.src, ffmpeg=broken), av1batch.FAILED_EXIT)
         self.assertEqual(sibling.read_bytes(), SIBLING)
         self.assertEqual(sorted(p.name for p in self.out_dir.iterdir()),
                          ["여름 휴가 clip.av1 (2).mkv.log", "여름 휴가 clip.av1" + av1batch.TMP_SUFFIX])

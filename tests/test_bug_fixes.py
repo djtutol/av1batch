@@ -1,0 +1,433 @@
+"""Regression tests for bug issues #9 (exit code when a file fails), #10 (detached runs with spaces in the
+path) and #17 (VR taken from a 'vr' anywhere in the path), on synthetic files in a temp folder.
+
+ffmpeg/ffprobe are replaced by stubs, except in the one detached run that starts a real background process.
+Run from the repository root:  python -m unittest discover -s tests -v
+"""
+import _thread, io, os, shutil, subprocess, sys, threading, time, unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_file_loss import SRC_BYTES, state_rows  # noqa: E402
+from test_release_usability import Run  # noqa: E402
+import av1batch  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+FFMPEG = shutil.which("ffmpeg", path=os.environ.get("AV1BATCH_FFDIR"))
+
+CONV = ("--encoder", "svt", "--no-estimate", "--min-free-gb", "0")
+
+
+def fail_on(name):
+    """A stand-in ffmpeg that fails for the file called name and converts every other one."""
+    def ffmpeg(cmd, logfile):
+        src = Path(cmd[cmd.index("-i") + 1])
+        if src.name == name:
+            return 1
+        Path(cmd[-1]).write_bytes(b"\0" * 100_000)
+        return 0
+    return ffmpeg
+
+
+class ExitCode(Run):
+    """#9: a run with a failed file ends with FAILED_EXIT, and the last line counts done, skipped and failed."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.root / "good.mp4", SRC_BYTES)
+        self.write(self.root / "bad.mp4", SRC_BYTES + b"b")
+
+    def last_line(self):
+        return self.log().strip().splitlines()[-1]
+
+    def test_failed_file_gives_nonzero_exit_code(self):
+        code = self.main(self.root, *CONV, ffmpeg=fail_on("bad.mp4"))
+        self.assertEqual(code, av1batch.FAILED_EXIT)
+        self.assertNotIn(av1batch.FAILED_EXIT, (0, 1, 2, 130))  # apart from success, setup, arguments, interrupt
+        self.assertIn("Result: 1 converted, 0 skipped, 1 failed; exit code 3", self.last_line())
+        self.assertEqual(sorted(r[1] for r in state_rows(self.root)), ["done", "fail"])
+
+    def test_all_converted_exits_zero(self):
+        self.assertIsNone(self.main(self.root, *CONV))  # main() returns: exit code 0
+        self.assertIn("Result: 2 converted, 0 skipped, 0 failed; exit code 0", self.last_line())
+
+    def test_skips_are_counted_and_do_not_fail(self):
+        self.write(self.root / "good.mkv", b"taken")  # good.mp4's output name is taken: skip_conflict
+        self.assertIsNone(self.main(self.root, *CONV))
+        self.assertIn("Result: 1 converted, 1 skipped, 0 failed; exit code 0", self.last_line())
+
+    def test_earlier_failure_is_reported_but_not_retried(self):
+        self.assertEqual(self.main(self.root, *CONV, ffmpeg=fail_on("bad.mp4")), av1batch.FAILED_EXIT)
+        self.write(self.root / "new.mp4", SRC_BYTES + b"n")
+        self.assertIsNone(self.main(self.root, *CONV))
+        self.assertIn("Result: 1 converted, 0 skipped, 0 failed (1 failed in earlier runs, not retried: "
+                      "add --retry-failed); exit code 0", self.last_line())
+        self.assertIsNone(self.main(self.root, *CONV, "--retry-failed"))
+        self.assertIn("Result: 1 converted, 0 skipped, 0 failed; exit code 0", self.last_line())
+
+    def test_files_left_by_limit_are_counted_as_not_started(self):
+        self.assertIsNone(self.main(self.root, *CONV, "--limit", "1"))
+        self.assertIn("Result: 1 converted, 0 skipped, 0 failed, 1 not started; exit code 0", self.last_line())
+
+
+def interrupted_ffmpeg(cmd, logfile):
+    """A stand-in ffmpeg that leaves partial output, then gets Ctrl+C."""
+    Path(cmd[-1]).write_bytes(b"partial")
+    raise KeyboardInterrupt
+
+
+class Interrupt(Run):
+    """#20 review finding 2: Ctrl+C ends with 130 and removes the partial output, on Windows too."""
+
+    def test_run_ffmpeg_stops_a_real_child_and_passes_the_interrupt_on(self):
+        # a child that keeps writing progress, as ffmpeg does; Ctrl+C reaches only this process. Before the fix,
+        # Windows raised ValueError (Unsupported signal 2) here instead of KeyboardInterrupt, and the run ended with 1
+        script = "import sys, time\nfor i in range(600):\n    sys.stderr.write('frame=%d\\r' % i); sys.stderr.flush(); time.sleep(0.1)\n"
+        started = []
+        real_popen = subprocess.Popen
+
+        def popen(*a, **kw):
+            started.append(real_popen(*a, **kw))
+            return started[-1]
+        timer = threading.Timer(1.0, _thread.interrupt_main)
+        with mock.patch.object(av1batch.subprocess, "Popen", popen), redirect_stdout(io.StringIO()):
+            timer.start()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    av1batch.run_ffmpeg([sys.executable, "-c", script], self.tmp / "ffmpeg.log")
+            finally:
+                timer.cancel()
+        self.assertIsNotNone(started[0].poll())  # the child has ended, so its output can be removed
+
+    def test_folder_run_ends_with_130_and_removes_partial_output(self):
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        self.assertEqual(self.main(self.root, *CONV, ffmpeg=interrupted_ffmpeg), 130)
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertEqual(list(self.root.rglob("*" + av1batch.TMP_SUFFIX)), [])
+        self.assertFalse((self.root / "clip.mkv").exists())
+
+    def test_folder_run_interrupted_in_the_output_check(self):
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        with mock.patch.object(av1batch, "check_output", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.main(self.root, *CONV), 130)
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+        self.assertEqual(list(self.root.rglob("*" + av1batch.TMP_SUFFIX)), [])
+
+    def test_try_ends_with_130_and_leaves_no_reserved_file(self):
+        src = self.write(self.root / "clip.mp4", SRC_BYTES)
+        out_dir = self.root / av1batch.TRIAL_DIR
+        self.assertEqual(self.main("--try", src, ffmpeg=interrupted_ffmpeg), 130)
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
+        with mock.patch.object(av1batch, "check_output", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.main("--try", src), 130)
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir() if p.suffix == ".mkv"), [])
+        self.assertEqual(src.read_bytes(), SRC_BYTES)
+
+
+def hold(lock):
+    """Take a run's lock on this open lock file, as a run in progress holds it."""
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+class FakeChild:
+    """subprocess.Popen stand-in for the background run: keeps the command and runs nothing. polls gives what each
+    poll() returns (the last one repeats; None: still running); at poll number ready_at it creates the ready file
+    that a real run creates once it holds the root's lock."""
+
+    def __init__(self, polls=(None,), output=b"", ready_at=None, ready_pid=5555):
+        self.polls, self.output, self.ready_at, self.ready_pid, self.calls, self.n = list(polls), output, ready_at, \
+            ready_pid, [], 0
+
+    def __call__(self, cmd, **kw):
+        self.calls.append((cmd, kw))
+        out = kw.get("stdout")
+        if isinstance(out, int):
+            os.write(out, self.output)
+        elif out not in (None, subprocess.DEVNULL):
+            out.write(self.output)
+        token = kw["env"][av1batch.DETACHED_ENV]  # the run builds its ready file from the token, in its root
+        self.pid, self.ready = 4321, av1batch.ready_path(Path(cmd[2]).resolve() / ".av1batch", token)
+        return self
+
+    def poll(self):
+        if self.n == self.ready_at:
+            self.ready.write_text(f"{self.ready_pid}\n", encoding="utf-8")
+        rc = self.polls[min(self.n, len(self.polls) - 1)]
+        self.n += 1
+        return rc
+
+
+class Detach(Run):
+    """#10: --detach starts the run again in the background itself, with the folder as one argument.
+    #20 review finding 1: it reports success only once the run holds the lock, never on a timer."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "My Videos"
+        self.root.mkdir()
+
+    def detach(self, *argv, child=None, start_secs=60, env_value=None):
+        child = child or FakeChild(ready_at=0)
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]), \
+                mock.patch.object(av1batch.subprocess, "Popen", child), \
+                mock.patch.multiple(av1batch, DETACH_START_SECS=start_secs, DETACH_POLL_SECS=0), \
+                mock.patch.dict(os.environ), redirect_stdout(out):
+            os.environ.pop(av1batch.DETACHED_ENV, None)
+            if env_value is not None:
+                os.environ[av1batch.DETACHED_ENV] = env_value
+            try:
+                code = av1batch.main()
+            except SystemExit as e:
+                code = e.code
+        self.out = out.getvalue()
+        return code, child
+
+    def test_path_with_spaces_is_one_argument(self):
+        code, child = self.detach(self.root, "--delete-original", "--detach")
+        self.assertEqual(code, 0)
+        cmd, kw = child.calls[0]
+        self.assertEqual(cmd[1], str(REPO / "av1batch.py"))
+        self.assertEqual(cmd[2:], [str(self.root), "--delete-original", "--detach"])  # never split, never quoted
+        self.assertNotIn("shell", kw)
+        token = kw["env"][av1batch.DETACHED_ENV]
+        self.assertRegex(token, r"^[0-9a-f]{12}$")  # a token, never a path
+        self.assertFalse(av1batch.ready_path(self.root / ".av1batch", token).exists())  # read and removed
+        self.assertIs(kw["stdin"], subprocess.DEVNULL)
+        if os.name == "nt":
+            for flag in (subprocess.CREATE_NEW_PROCESS_GROUP, subprocess.CREATE_NO_WINDOW):
+                self.assertTrue(kw["creationflags"] & flag)
+        else:
+            self.assertTrue(kw["start_new_session"])
+        self.assertIn("Started in the background: PID 5555", self.out)  # the run's own PID, from the ready file
+        self.assertIn(str(self.root / ".av1batch" / "av1batch.log"), self.out)
+        self.assertIn(str(self.root / ".av1batch" / "run.out"), self.out)
+
+    def test_run_that_ends_at_once_reports_its_code_and_output(self):
+        code, _ = self.detach(self.root, "--detach",
+                              child=FakeChild([1], f"Another av1batch run is already working on {self.root}.\n".encode()))
+        self.assertEqual(code, 1)
+        self.assertIn("ended before it started converting, exit code 1", self.out)
+        self.assertIn("Another av1batch run is already working", self.out)
+
+    def test_run_that_fails_after_a_while_is_not_reported_as_started(self):
+        # the review's case: the run lives on past any fixed wait (an encoder test), then finds the lock taken
+        child = FakeChild([None] * 40 + [1], "Another av1batch run is already working on it.\n".encode())
+        code, _ = self.detach(self.root, "--detach", child=child)
+        self.assertEqual(code, 1)
+        self.assertNotIn("Started", self.out)
+        self.assertIn("Another av1batch run is already working", self.out)
+
+    def test_output_of_an_earlier_run_is_not_shown_as_this_one(self):
+        out = self.root / ".av1batch" / "run.out"
+        out.parent.mkdir()
+        out.write_bytes(b"\n=== 2026-01-01 00:00:00 --detach 0123456789ab: python av1batch.py x --detach\n"
+                        b"Another av1batch run is already working on x.\n")
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([1], b"No usable AV1 encoder.\n"))
+        self.assertEqual(code, 1)
+        self.assertIn("No usable AV1 encoder", self.out)
+        self.assertNotIn("Another av1batch run", self.out)
+
+    def test_no_confirmation_within_the_limit_is_not_success(self):
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([None]), start_secs=0)
+        self.assertEqual(code, 1)
+        self.assertIn("Could not confirm that the background run started", self.out)
+
+    def test_run_that_started_and_finished_returns_its_own_code(self):
+        code, _ = self.detach(self.root, "--detach", child=FakeChild([3], ready_at=0))
+        self.assertEqual(code, 3)
+        self.assertIn("started and has already finished, exit code 3", self.out)
+
+    def test_two_runs_writing_run_out_at_once_keep_every_line(self):
+        """#20 review finding 5: a second --detach on a busy root appended its header and its 'Another run' line,
+        and the first run, writing on, wrote over them (Windows: an inherited handle writes at its own position)."""
+        out = self.root / ".av1batch" / "run.out"
+        out.parent.mkdir()
+        writer = "import sys, time\nfor i in range(50):\n    print(sys.argv[1], i, flush=True); time.sleep(0.01)\n"
+        children = []
+        for name in ("first", "second"):
+            fd = av1batch.append_fd(out)
+            os.write(fd, f"=== header {name}\n".encode())
+            children.append(subprocess.Popen([sys.executable, "-c", writer, name], stdout=fd, stderr=subprocess.STDOUT))
+            os.close(fd)
+        for c in children:
+            c.wait()
+        lines = out.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 102)
+        self.assertEqual([l for l in lines if l.startswith("===")], ["=== header first", "=== header second"])
+        for name in ("first", "second"):
+            self.assertEqual(sorted(int(l.split()[1]) for l in lines if l.startswith(name + " ")), list(range(50)))
+
+    def test_background_run_creates_the_ready_file_only_once_it_holds_the_lock(self):
+        token = "0123456789ab"
+        ready = av1batch.ready_path(self.root / ".av1batch", token)
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
+            self.assertIsNone(self.main(self.root, *CONV, "--detach"))
+        self.assertEqual(ready.read_text(encoding="ascii"), f"{os.getpid()}\n")
+        ready.unlink()
+        lock = open(av1batch.lock_path(self.root.resolve()), "w")  # another run holds the root
+        self.addCleanup(lock.close)
+        hold(lock)
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
+            self.assertIn("Another av1batch run", str(self.main(self.root, *CONV, "--detach")))
+        self.assertFalse(ready.exists())
+
+    def test_path_in_the_variable_never_changes_that_file(self):
+        """#20 review round 2: the variable set to the path of an existing video (and a .tmp beside it) in a run
+        without --detach. Before, the video became the run's PID and was gone; now the variable is ignored."""
+        clip = self.write(self.root / "clip.mp4", SRC_BYTES)
+        side = self.write(self.root / "clip.mp4.tmp", b"another file")
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: str(clip)}):
+            self.assertIsNone(self.main(self.root, *CONV))
+        backup = self.root.with_name("My Videos_orig") / "clip.mp4"
+        self.assertEqual(backup.read_bytes(), SRC_BYTES)  # converted, and the original backed up whole
+        self.assertEqual(side.read_bytes(), b"another file")
+        self.assertEqual(list((self.root / ".av1batch").glob("detach-*")), [])
+
+    def test_token_without_detach_writes_nothing(self):
+        token = "0123456789ab"
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
+            self.assertIsNone(self.main(self.root, *CONV))
+        self.assertEqual(list((self.root / ".av1batch").glob("detach-*")), [])
+
+    def test_old_value_1_with_detach_leaves_files_named_1_alone(self):
+        """#20 review round 2: the old internal value '1' with --detach touched '1' and '1.tmp' in the working
+        folder. Now it is not a token: this run starts its own background run, and those files stay as they are."""
+        cwd = self.tmp / "work dir"
+        one, one_tmp = self.write(cwd / "1", b"file one"), self.write(cwd / "1.tmp", b"file one tmp")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(cwd)
+        code, child = self.detach(self.root, "--detach", env_value="1")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(child.calls), 1)  # it started a background run of its own, with a fresh token
+        self.assertRegex(child.calls[0][1]["env"][av1batch.DETACHED_ENV], r"^[0-9a-f]{12}$")
+        self.assertEqual((one.read_bytes(), one_tmp.read_bytes()), (b"file one", b"file one tmp"))
+
+    def test_existing_ready_file_is_neither_written_over_nor_removed(self):
+        token = "0123456789ab"
+        ready = self.write(av1batch.ready_path(self.root / ".av1batch", token), b"not ours")
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: token}):
+            self.assertIsNone(self.main(self.root, *CONV, "--detach"))
+        self.assertEqual(ready.read_bytes(), b"not ours")
+        self.assertIn("cannot create the --detach start signal", self.log())
+
+    def test_detach_is_only_for_a_folder_conversion(self):
+        for extra in (("--dry-run",), ("--find-dups",)):
+            with mock.patch("sys.stderr", io.StringIO()):
+                code, child = self.detach(self.root, "--detach", *extra)
+            self.assertEqual((code, child.calls), (2, []), extra)
+        with mock.patch("sys.stderr", io.StringIO()):
+            code, child = self.detach(self.tmp / "no such folder", "--detach")
+        self.assertEqual((code, child.calls), (2, []))
+        self.assertFalse((self.tmp / "no such folder").exists())
+
+    @unittest.skipUnless(FFMPEG, "needs ffmpeg (PATH or AV1BATCH_FFDIR)")
+    def test_real_lock_conflict_after_a_slow_start_is_reported(self):
+        """The review's reproduction: the root's lock is held, and the background run is slowed past the old 5 s
+        wait before it gets to the lock (a sitecustomize that sleeps only in it). --detach must return 1."""
+        site = self.tmp / "slow start"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            f"import os, time\nif os.environ.get({av1batch.DETACHED_ENV!r}):\n    time.sleep(7)\n", encoding="utf-8")
+        lock = open(av1batch.lock_path(self.root.resolve()), "w")
+        self.addCleanup(lock.close)
+        hold(lock)
+        env = {k: v for k, v in os.environ.items() if k != av1batch.DETACHED_ENV}
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(site), env.get("PYTHONPATH")]))
+        t0 = time.monotonic()
+        r = subprocess.run([sys.executable, str(REPO / "av1batch.py"), str(self.root), "--detach"],
+                           capture_output=True, timeout=300, encoding="utf-8", errors="replace", env=env)
+        self.assertGreater(time.monotonic() - t0, 7)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Started", r.stdout)
+        self.assertIn("Another av1batch run is already working", r.stdout)
+
+    @unittest.skipUnless(FFMPEG, "needs ffmpeg (PATH or AV1BATCH_FFDIR)")
+    def test_real_background_run_gets_the_folder_with_spaces(self):
+        """The script started as a user would, in a folder with spaces: the background run gets that folder."""
+        clip = self.root / "sub folder" / "a clip.mp4"
+        clip.parent.mkdir()
+        clip.write_bytes(b"\0" * 1000)  # under the 1 MB floor: nothing to convert, the run ends at once
+        r = subprocess.run([sys.executable, str(REPO / "av1batch.py"), str(self.root), "--detach"],
+                           capture_output=True, timeout=120, encoding="utf-8", errors="replace",
+                           env={k: v for k, v in os.environ.items() if k != av1batch.DETACHED_ENV})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = self.root / ".av1batch" / "av1batch.log"
+        deadline = time.monotonic() + 120
+        while not (log.exists() and "Result:" in log.read_text(encoding="utf-8")) and time.monotonic() < deadline:
+            time.sleep(0.5)
+        text = log.read_text(encoding="utf-8")
+        self.assertIn(f"backup_dir={self.root.with_name('My Videos_orig')}", text)
+        self.assertIn("0 files to process", text)
+        self.assertIn("exit code 0", text)
+        self.assertNotIn("unrecognized arguments", (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8"))
+
+
+class VrName(Run):
+    """#17: a name is VR only with VR standing apart or in a release code; resolution is unchanged."""
+
+    def test_names_with_vr_inside_a_word_are_not_vr(self):
+        for rel in ("driver.mp4", "DVR/clip.mp4", "DVR\\clip.mp4", "survival.mp4", "Survival Guide/ep1.mp4",
+                    "DVR-001.mp4", "DVR-123.mp4", "DVR123.mp4", "DVR2023.mp4", "2VR.mp4", "hevr.mp4", "vroom.mp4"):
+            self.assertIsNone(av1batch.is_vr(rel, {"width": 1920, "height": 1080}), rel)
+
+    def test_vr_names_stay_vr(self):
+        for rel, part in (("ABCVR-123.mp4", "ABCVR-123.mp4"), ("abcvr-123.mp4", "abcvr-123.mp4"),
+                          ("x/[VR] some title.mp4", "[VR] some title.mp4"), ("title_VR_.mp4", "title_VR_.mp4"),
+                          ("VR/ABC-123 part 1/ABC-123A.mp4", "VR"), ("VR\\clip.mp4", "VR"),
+                          ("title VR180.mp4", "title VR180.mp4"), ("VRKM-123.mp4", "VRKM-123.mp4"),
+                          # codes without a hyphen (#20 review finding 6): main kept these originals too
+                          ("ABCVR123.mp4", "ABCVR123.mp4"), ("sivr00123.mp4", "sivr00123.mp4"),
+                          ("13dsvr00123.mp4", "13dsvr00123.mp4"), ("ABCVRA-123.mp4", "ABCVRA-123.mp4"),
+                          ("VRKM00123.mp4", "VRKM00123.mp4")):
+            self.assertEqual(av1batch.is_vr(rel, {"width": 1920, "height": 1080}), f"name ({part})", rel)
+
+    def test_korean_letters_next_to_vr_count_as_a_boundary(self):
+        """Only Latin letters and digits join VR into a word: Korean names that run VR into the word keep their
+        original (#20 review finding 4)."""
+        for rel in ("한글VR영상.mp4", "VR한글.mp4", "한글VR.mp4", "영상/VR영상/clip.mp4"):
+            self.assertIsNotNone(av1batch.is_vr(rel, {"width": 1920, "height": 1080}), rel)
+
+    def test_resolution_rule_is_unchanged(self):
+        self.assertEqual(av1batch.is_vr("driver.mp4", {"width": 4096, "height": 2048}), "resolution (4096x2048)")
+        self.assertEqual(av1batch.is_vr("clip.mp4", {"width": 2160, "height": 2160}), "resolution (2160x2160)")
+        self.assertIsNone(av1batch.is_vr("clip.mp4", {"width": 3840, "height": 2160}))
+        self.assertIsNone(av1batch.is_vr("clip.mp4", {"width": 1920, "height": 1920}))
+
+    def test_delete_original_deletes_dvr_and_keeps_vr_with_the_reason_logged(self):
+        self.write(self.root / "DVR" / "clip.mp4", SRC_BYTES)
+        self.write(self.root / "driver.mp4", SRC_BYTES + b"d")
+        self.write(self.root / "[VR] title.mp4", SRC_BYTES + b"v")
+        self.assertEqual(self.main(self.root, *CONV, "--delete-original"), None)
+        backup = self.tmp / "Videos_orig"
+        self.assertFalse((backup / "DVR" / "clip.mp4").exists())
+        self.assertFalse((backup / "driver.mp4").exists())
+        self.assertTrue((backup / "[VR] title.mp4").is_file())
+        log = self.log()
+        self.assertIn("VR by name ([VR] title.mp4); its original is kept despite --delete-original", log)
+        self.assertEqual(log.count("VR by "), 1)
+
+    def test_code_without_hyphen_keeps_its_original_under_delete_original(self):
+        self.write(self.root / "ABCVR123.mp4", SRC_BYTES)
+        self.write(self.root / "DVR123.mp4", SRC_BYTES + b"d")
+        self.assertIsNone(self.main(self.root, *CONV, "--delete-original"))
+        backup = self.tmp / "Videos_orig"
+        self.assertTrue((backup / "ABCVR123.mp4").is_file())
+        self.assertFalse((backup / "DVR123.mp4").exists())
+        self.assertIn("VR by name (ABCVR123.mp4)", self.log())
+
+    def test_groups_use_the_same_name_rule(self):
+        root = self.root
+        self.assertEqual(av1batch.vr_group(root / "DVR" / "ABC-123A.mp4", root), root / "DVR" / "ABC-123A.mp4")
+        self.assertEqual(av1batch.vr_group(root / "VR" / "x" / "ABC-123A.mp4", root), ("name", ("abc", 123)))
+
+
+if __name__ == "__main__":
+    unittest.main()
