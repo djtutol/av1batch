@@ -865,9 +865,12 @@ class ArchiveSchedules(ArchiveOutcome):
         self.word = "CONFLICT"
         real = self.powershell
 
+        replaced = []  # once: a later archive pass of the same run must not set the new file aside too
+
         def conflict_and_replace(cmd, *a, env=None, **kw):
             r = real(cmd, *a, env=env, **kw)
-            if env and "AV1_SRC" in env:
+            if env and "AV1_SRC" in env and not replaced:
+                replaced.append(True)
                 src = Path(env["AV1_SRC"])
                 Path(str(src).split(av1batch.QUARANTINE[1])[0]).write_bytes(b"new")
             return r
