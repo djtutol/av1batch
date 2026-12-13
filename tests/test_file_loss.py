@@ -4,6 +4,7 @@ ffmpeg/ffprobe are replaced by stubs, so no real video, encoder or batch folder 
 Run from the repository root:  python -m unittest discover -s tests -v
 """
 import contextlib, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
+from stat import S_ISDIR
 from pathlib import Path
 from unittest import mock
 
@@ -1778,6 +1779,12 @@ def ext_of(p):
     return Path("\\\\?\\" + str(p))
 
 
+def reading_a_folder_number():
+    """True when os.stat is called by the script to read a folder's number (folder_stat, or main's folder_id), not by
+    pathlib or anything else: a fault put there stands for a number that cannot be read, nothing more (#52)."""
+    return sys._getframe(2).f_code.co_name in ("folder_stat", "folder_id")
+
+
 class MixedPathsLeftOver(DriveAndSharePath):
     """#52: the three losses #48 left when one PC's drive path and its share are mixed. A folder whose name ends in a
     space or dots, a junction to a folder inside the backup folder, and a folder whose file number cannot be read
@@ -1788,6 +1795,12 @@ class MixedPathsLeftOver(DriveAndSharePath):
     OTHER = BackupUnderRoot.OTHER
 
     def test_backup_folder_name_ending_in_a_space_or_dots(self):
+        probe = ext_of(self.tmp / "probe ")
+        probe.mkdir()
+        kept_long = str(probe.resolve()).startswith("\\\\?\\")
+        probe.rmdir()
+        if not kept_long:  # Python 3.8 drops \\?\ when it resolves a path: such a backup folder cannot be given (README)
+            self.skipTest("this Python drops \\\\?\\ when it resolves a path, so no backup folder named 'BK ' can be given")
         # finding 2 of PR #51's review 1: no sibling of the plain name. The first run gives the backup folder by one
         # kind of path (an extended path, as the trailing space or dots can only be given), the next run the folder
         # converted by the other kind, with the same --backup-dir or with the default backup
@@ -1861,7 +1874,8 @@ class MixedPathsLeftOver(DriveAndSharePath):
 
     def unreadable(self, folder, how):
         """os.stat made to fail (how 'denied') or give no file number ('no number') for folder by the share, in
-        both spellings; any other path, folder by its drive path included, is read as it is."""
+        both spellings, where the script reads a folder's number; any other path or reading, folder by its drive path
+        included, is read as it is."""
         real_stat = os.stat
         target = os.path.normcase(str(share_of(folder, "plain")))
 
@@ -1869,7 +1883,7 @@ class MixedPathsLeftOver(DriveAndSharePath):
             s = os.path.normcase(os.fspath(p)).rstrip("\\")
             if s.startswith("\\\\?\\unc\\"):
                 s = "\\\\" + s[8:]
-            if s == target:
+            if s == target and reading_a_folder_number():
                 if how == "denied":
                     raise PermissionError(13, "Access is denied", os.fspath(p))
                 st = real_stat(p, *a, **kw)
@@ -1924,7 +1938,8 @@ class MixedPathsLeftOver(DriveAndSharePath):
 
         def stat(p, *a, **kw):
             st = real_stat(p, *a, **kw)
-            return os.stat_result((st.st_mode, 0, st.st_dev) + tuple(st)[3:10]) if os.path.isdir(p) else st
+            return os.stat_result((st.st_mode, 0, st.st_dev) + tuple(st)[3:10]) \
+                if S_ISDIR(st.st_mode) and reading_a_folder_number() else st
         with mock.patch.object(av1batch.os, "stat", stat):
             code, out = self.convert(local, "--backup-dir", backup, "--delete-original")
         self.assertEqual(code, None, out)
