@@ -605,13 +605,18 @@ def restore_quarantined(folder, on_restore=None, recorded=None):
                     say(f"    kept {q}: {name} is taken")
 
 
-def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambda p: False):
+def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambda p: False, left_out=(), held=None):
     """Find video files with the same content and write them to <work>/duplicates.tsv.
     Two kinds: identical files under root (same size and MD5), and a file not yet converted that is
     identical to the original of one already converted (original in the backup dir or the archive).
     Kept copy: the converted one, else one under a top-level VR folder, else the shallower path.
     With delete, the other copies are deleted and logged. kept(p): p is a kept original's place (main), never
-    in a group, even as an output found from state.tsv. Returns the deleted paths."""
+    in a group, even as an output found from state.tsv. left_out: the files this run leaves out for safety (main).
+    A group with a file of the same bytes as one of them deletes nothing in this run, whatever its kind, and nor
+    does a later group with a file of such a group (#56, PR #60 review 1): a file left out takes away the group it
+    was in, and with it the copy that group kept, so another group could delete that copy instead. A file left out
+    that cannot be read keeps every file of its size; one whose size cannot be read, every file. held (a set) gets
+    each file kept so. Returns the deleted paths."""
     cache_path = work / "hash_cache.json"
     try:
         cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -664,6 +669,37 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
             win = archive + "\\" + d.replace("/", "\\")
             return cached("win:" + win, size, 0, lambda: win_md5(win))
         return None
+
+    by_held_size = None  # size of each file left out -> [(file, its MD5 once read)]; None: a size cannot be read
+
+    def guarded(p):
+        """True when p may have the bytes of a file this run leaves out for safety."""
+        nonlocal by_held_size
+        if not left_out:
+            return False
+        if by_held_size is None:
+            by_held_size = collections.defaultdict(list)
+            for q in left_out:
+                try:
+                    by_held_size[q.stat().st_size].append([q, False])
+                except OSError:
+                    by_held_size[None].append([q, False])
+        if None in by_held_size:
+            return True
+        try:
+            qs = by_held_size.get(p.stat().st_size)
+            if not qs:
+                return False
+            hp = md5(p)
+        except OSError:
+            return True
+        for q in qs:
+            if q[1] is False:
+                try:
+                    q[1] = md5(q[0])
+                except OSError:
+                    q[1] = None
+        return hp is None or any(hq in (hp, None) for _, hq in qs)
 
     rel = lambda p: p.relative_to(root).as_posix()
     keep_first = lambda p: (p.relative_to(root).parts[0].lower() != "vr", len(p.parts), rel(p))
@@ -764,10 +800,20 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
     for r, (_, where, out) in source_error_rows(state_path).items():
         if where == "source":
             stay[r], stay[out] = "original kept for errors reading the source", f"output of {r}, original kept"
-    deleted, dup_bytes, gone, kept = [], 0, set(), set()
+    deleted, dup_bytes, gone, kept, frozen = [], 0, set(), set(), set()
     for kind, h, g, check in groups:
         keep = g[0]
         if keep in gone:
+            continue
+        if frozen & set(g) or any(map(guarded, g)):  # deletes nothing in this run (left_out above)
+            frozen.update(g)
+            for p in g[1:]:
+                if same_file(keep, p) or p in gone:
+                    continue
+                rows.append((kind, h, f"{p.stat().st_size / 1e9:.2f}", rel(keep), rel(p),
+                             "kept: the same bytes as a file left out for safety"))
+                if held is not None:
+                    held.add(p)
             continue
         for p in g[1:]:
             if same_file(keep, p) or p in gone or p in kept:  # one file is never its own duplicate
@@ -2424,14 +2470,24 @@ def main():
                 and state.get(p.relative_to(root).as_posix()) not in FINAL_STATES
                 and p.relative_to(root).as_posix() not in outputs)
     files.sort(key=lambda p: p.stat().st_size, reverse=True)  # biggest savings first
+    held_dups = ()
     if args.find_dups or args.delete_dups:
         archive = win_path(args.archive_dir) if args.archive_dir else None
         # a report-only search (--find-dups, or --dry-run with --delete-dups) rewrites the report
         why = deleted_dups_in_use(root, work) if report_only else None
         if why:
             sys.exit(f"{why} Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
+        # the files this run leaves out for safety (a dry run and --find-dups: those a run that changes files would)
+        left_out = set(kept_out) | set(unsure_of) | ({p for p in videos if unsure(p, preview=True)} if report_only
+                                                     else set())
+        held_dups = set()
         gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only,
-                         lambda p: kept(p) or bool(unsure(p)))
+                         lambda p: kept(p) or bool(unsure(p)), left_out, held_dups)
+        if held_dups:
+            n = len(held_dups)
+            say(f"  dup: kept {n} cop{'y' if n == 1 else 'ies'} of files left out for safety (the same bytes: not "
+                f"deleted as {'a copy' if n == 1 else 'copies'} in this run): "
+                + ", ".join(sorted(p.relative_to(root).as_posix() for p in held_dups)[:3]) + (", ..." if n > 3 else ""))
         if args.find_dups:
             return
         files = [p for p in files if p not in gone]
@@ -2807,7 +2863,9 @@ def main():
            if k else []) \
         + ([f"{m} converted in earlier runs from a source with errors reading it, listed at the start"] if m else []) \
         + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else []) \
-        + ([f"VR collect skipped: {held_n} file{'s' if held_n != 1 else ''} left out for safety"] if collect_skip else [])
+        + ([f"VR collect skipped: {held_n} file{'s' if held_n != 1 else ''} left out for safety"] if collect_skip else []) \
+        + ([f"dup: kept {len(held_dups)} cop{'y' if len(held_dups) == 1 else 'ies'} of files left out for safety"]
+           if held_dups else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
         + (f", {left} not started" if left else "")
         + (f" ({'; '.join(notes)})" if notes else "")
