@@ -1,0 +1,2555 @@
+#!/usr/bin/env python3
+"""Batch-convert a directory tree of videos to AV1 (MKV), in place.
+
+Per file: encode to <name>.av1tmp.mkv next to the source -> verify (AV1,
+duration, audio count, size ratio) -> move original to backup dir (or delete
+with --delete-original) -> rename result to <name>.mkv (mtime preserved).
+Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
+"""
+import argparse, atexit, base64, collections, hashlib, json, ntpath, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+try:
+    import _winapi  # Windows: end_child waits for a process handle itself
+except ImportError:
+    _winapi = None
+from pathlib import Path
+
+# ffmpeg/ffprobe from the folder in $AV1BATCH_FFDIR, else from PATH
+FFDIR = os.environ.get("AV1BATCH_FFDIR")
+FFMPEG, FFPROBE = (shutil.which(n, path=FFDIR) or n for n in ("ffmpeg", "ffprobe"))
+VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm"}
+HWDEC_CODECS = {"h264", "hevc", "vp9", "av1", "mpeg2video"}
+TMP_SUFFIX = ".av1tmp.mkv"
+TRIAL_DIR = "av1batch-trial"  # --try outputs; a folder run leaves these folders out
+# an ffmpeg whose frame count stops moving this long (a hung read or GPU driver) is killed;
+# the sample-encode, test-decode and frame-count runs get it as a plain timeout
+STALL_SECS = 600
+# transfer/primaries of HDR and wide-gamut video; losing them makes the picture look flat
+HDR_TAGS = {"smpte2084", "arib-std-b67", "bt2020"}
+# ffmpeg and ffprobe write UTF-8 (JSON, file names in messages) whatever the console code page, e.g. CP949
+TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
+FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe"}
+# a folder run leaves out video files of this many bytes or less, and says how many (--try takes any size)
+MIN_BYTES = 1_000_000
+# exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
+# 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; SOURCE_ERRORS_EXIT finished with no failed
+# file, but a file was converted from a source that gave errors while it was read (source_errors): its original is
+# kept, even with --delete-original; 130 interrupted (Ctrl+C)
+FAILED_EXIT = 3
+SOURCE_ERRORS_EXIT = 4
+# set in the background copy of a run that --detach starts: a token, never a path. Once it holds the root's lock,
+# that run creates <root>/.av1batch/detach-<token>.ready (a new file only). A value of another form is ignored,
+# and a run without --detach ignores it whatever it is
+DETACHED_ENV = "AV1BATCH_DETACHED"
+DETACH_TOKEN = re.compile(r"[0-9a-f]{12}")
+# --detach waits this long for that file (the encoder test before the lock takes up to a minute per encoder)
+DETACH_START_SECS = 300
+DETACH_POLL_SECS = 0.2
+
+
+def probe(path):
+    r = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
+                       capture_output=True, **TEXT)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout or "")
+    except json.JSONDecodeError:
+        return None
+
+
+def main_video(info):
+    for s in info.get("streams", []):
+        if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic"):
+            return s
+    return None
+
+
+def duration(info, vs):
+    for v in (info.get("format", {}).get("duration"), vs.get("duration") if vs else None):
+        try:
+            if v is not None and float(v) > 0:
+                return float(v)
+        except ValueError:
+            pass
+    return None
+
+
+def fps(vs):
+    try:
+        n, d = vs.get("avg_frame_rate", "0/0").split("/")
+        f = float(n) / float(d)
+        return f if 1 <= f <= 240 else 30.0
+    except (ValueError, ZeroDivisionError):
+        return 30.0
+
+
+def state_lines(path):
+    """The lines of state.tsv, split at LF, CRLF and a lone CR, as a text-mode read splits them: a file name may hold
+    another line break, such as U+2028, and str.splitlines() would cut its row there (#47). [] when there is no file."""
+    if not path.exists():
+        return []
+    return path.read_text(encoding="utf-8").split("\n")
+
+
+def load_state(path):
+    st = {}
+    for line in state_lines(path):
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            st[parts[0]] = parts[1]
+    return st
+
+
+def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
+    ratio = f"{out_size / src_size:.3f}" if src_size and out_size else ""
+    lead = "\n" * state_unended(path)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(lead + f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
+
+
+def state_unended(path):
+    """True when state.tsv ends in a row cut short (no LF or CR last): a new row then starts on a new line (#47), as
+    in originals.tsv. Also True when its end cannot be read (another program holds it without read sharing or locks
+    its last byte, or even its size cannot be read): the row may follow a name cut short, and an empty line after a
+    whole row is skipped by every reader. False when there is no file or it is empty: the row is written as before."""
+    try:
+        if not path.stat().st_size:
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        with path.open("rb") as f:
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) not in (b"\n", b"\r")
+    except OSError:
+        return True
+
+
+# VR in a file or folder name, either
+# - VR on its own ([VR] ..., _VR_, VR/, VR180): no Latin letter or digit before it and no Latin letter after it
+#   (so 한글VR영상 is VR: Korean names often run VR into the word), or
+# - a release code: two Latin letters or more, VR, up to two more letters, then a hyphen and a digit, or two digits
+#   with no hyphen (ABCVR-123, ABCVR123, sivr00123, 13dsvr00123, ABCVRA-123); or VR, one to four letters, then
+#   the same (VRKM-123, VRKM00123).
+# DVR, driver, survival, DVR-123 or DVR2023 are not VR. Taking a file for VR only keeps its original; missing one
+# deletes it under --delete-original, so a code-like name counts.
+VR_NAME = re.compile(r"(?<![a-z0-9])vr(?![a-z])"
+                     r"|(?<![a-z])(?:[a-z]{2,}vr[a-z]{0,2}|vr[a-z]{1,4})(?:-\d|\d{2})", re.IGNORECASE)
+
+
+def is_vr(rel, vs):
+    """Why a file is taken for VR, or None: a file or folder name in its path (VR_NAME), or its picture
+    (2:1 side-by-side 3840 or more wide, or square 2160 or more)."""
+    for part in re.split(r"[\\/]", rel):
+        if VR_NAME.search(part):
+            return f"name ({part})"
+    w, h = int(vs.get("width") or 0), int(vs.get("height") or 0)
+    if (w >= 3840 and w == 2 * h) or (w >= 2160 and w == h):
+        return f"resolution ({w}x{h})"
+    return None
+
+
+MOVED = "moved from "  # note of a state.tsv row written for a file collect_group moved; it is not a conversion
+
+# where each converted file's original went: rel, deleted|backup|archive|source (left at its own path), path, size,
+# mtime_ns (may be empty)
+ORIGINALS = "originals.tsv"
+
+
+class Originals:
+    """originals.tsv of one root: the last row for a rel says where its original is. A later step (the archive
+    step, or setting a backup aside) advances a record only for the very backup file the record names: same
+    path, size and modification time. A backup of another root sharing the backup folder, or a file that
+    replaced it, is never taken for this root's original. Hold .lock from moving an original into the backup
+    until its record is written, so an archive pass already running cannot record its move first."""
+
+    def __init__(self, work):
+        self.path = work / ORIGINALS
+        self.lock = threading.RLock()
+        self.held = {}  # normalised backup path -> (rel, size, mtime_ns) of originals recorded there
+        # normalised path of every 'backup' row (#44) and 'archive' row (#47), any row, whatever its size and mtime
+        self.kept = set()
+        last = {}
+        try:  # rows end at LF (CRLF) only: a file name may hold other line breaks, such as U+2028 (#44)
+            with self.path.open(encoding="utf-8", newline="") as f:
+                text = f.read()
+        except FileNotFoundError:  # no record yet. Any other error stops the run (main), never an empty record
+            text = ""
+        self.unended = bool(text) and not text.endswith("\n")  # a row cut short: the next row starts on a new line
+        for line in text.split("\n"):
+            f = (line[:-1] if line.endswith("\r") else line).split("\t")
+            if len(f) >= 3 and f[1] in ("backup", "archive") and f[2]:
+                path = self.local(f[1], f[2])
+                self.kept.add(self.norm(path))
+                for tag in QUARANTINE:  # a set-aside name: the name it gets back is kept out too
+                    head, sep, token = path.rpartition(tag)
+                    if sep and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and not head.endswith(("\\", "/")):
+                        self.kept.add(self.norm(head))
+            if len(f) >= 4:
+                last[f[0]] = f
+        for rel, f in last.items():
+            if f[1] == "backup" and len(f) >= 5 and f[3].isdigit() and f[4].isdigit():
+                self.held[self.norm(f[2])] = (rel, int(f[3]), int(f[4]))
+
+    @staticmethod
+    def norm(path):
+        """path as compared, never as opened. Windows: \\\\?\\C:\\x, \\\\.\\C:\\x and \\\\?\\UNC\\srv\\x are compared
+        as C:\\x and \\\\srv\\x (#44). The rest is read as a plain path (os.path.abspath): a trailing dot or space of
+        the last name is dropped, and of a folder name inside the path a single trailing dot ('BK.' is read as 'BK'),
+        while a trailing space or two dots there are kept ('BK ', 'BK..'). So a folder given as the last name must be
+        compared as main() does (folder_keys), not by this alone. Not the same place as a share of the same disk
+        (\\\\localhost\\C$\\x for C:\\x): main() finds that by the folder's file number (folder_id, named_in: #48)."""
+        p = os.path.normcase(os.path.abspath(str(path)))
+        m = os.name == "nt" and p.startswith("\\\\") and re.match(r"\\\\\?\\unc\\|\\\\[?.]\\(?=[a-z]:)", p)
+        return os.path.normcase(os.path.abspath("\\\\" * m.group().endswith("unc\\") + p[m.end():])) if m else p
+
+    def record(self, rel, where, path, size, mtime_ns=""):
+        with self.lock:
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write("\n" * self.unended + "\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n")
+            self.unended = False
+            if where == "backup":
+                self.held[self.norm(path)] = (rel, size, mtime_ns)
+            if where in ("backup", "archive"):
+                self.kept.add(self.norm(self.local(where, path)))
+
+    @staticmethod
+    def local(where, path):
+        """The path of a row: an 'archive' row's, a Windows path, as this system sees it (WSL: /mnt/<drive>/...)."""
+        return str(local_path(path) if where == "archive" else path)
+
+    def moved(self, src, where, dst, size, mtime_ns):
+        """The backup file src (size, mtime_ns as read before it moved) is now at dst: 'archive' or a 'backup'
+        under another name. Returns the rel whose record advanced, or None if src was not one of ours."""
+        with self.lock:
+            k = self.norm(src)
+            h = self.held.get(k)
+            if not h or h[1:] != (size, mtime_ns):
+                return None
+            del self.held[k]
+            self.record(h[0], where, dst, size, mtime_ns)
+            return h[0]
+
+    def holds(self, path):
+        """True when a record says an original is in the backup at path."""
+        return self.norm(path) in self.held
+
+    def named(self, path):
+        """True when any record has named path as where an original was kept in the backup or archived to (by path
+        alone: a later row, a size or a modification time that no longer match do not take it back). Such a file is
+        never a source."""
+        return self.norm(path) in self.kept
+
+    def named_real(self, real):
+        """True when a recorded path, junctions and links in its folder resolved, is the normalised real path real.
+        Only the records of that file name are resolved, each folder once. The real paths of a name are those of its
+        first lookup: rows record() adds later in the same run are not seen (the CLI picks its sources once, before
+        converting)."""
+        self.index()
+        name = os.path.basename(real)
+        if name not in self.real_named:  # the real paths of one file name, made once
+            for d in self.by_name.get(name, ()):
+                if d not in self.real_dirs:
+                    try:
+                        self.real_dirs[d] = os.path.realpath(d)
+                    except (OSError, ValueError):
+                        self.real_dirs[d] = d
+            self.real_named[name] = {self.norm(os.path.join(self.real_dirs[d], name))
+                                     for d in self.by_name.get(name, ())}
+        return real in self.real_named[name]
+
+    def index(self):
+        """The recorded folders of each file name, made at the first lookup (named_real, named_in)."""
+        if not hasattr(self, "by_name"):
+            self.by_name, self.real_dirs, self.real_named = collections.defaultdict(list), {}, {}
+            self.dir_ids, self.named_ids = {}, {}
+            for k in self.kept:
+                self.by_name[os.path.basename(k)].append(os.path.dirname(k))
+
+    def named_in(self, folder, name):
+        """True when a record names a file called name (a normalised name) in a folder whose folder_id is folder: the
+        same folder by its file number, also by another spelling that norm and realpath leave apart, such as
+        \\\\localhost\\C$\\x for C:\\x (#48). The folder and the name are compared, not the file's own number, so a hard
+        link under another name or in another folder is not found. Only the records of that file name are looked up,
+        each folder once; as with named_real, the folders of a name are those of its first lookup."""
+        self.index()
+        if name not in self.named_ids:
+            for d in self.by_name.get(name, ()):
+                if d not in self.dir_ids:
+                    self.dir_ids[d] = folder_id(d)
+            self.named_ids[name] = {self.dir_ids[d] for d in self.by_name.get(name, ())} - {None}
+        return folder in self.named_ids[name]
+
+
+def folder_id(d):
+    """(st_dev, st_ino) of the folder at d, links and junctions followed: the same number by any path to it, a share
+    of this PC's disk included (#48). None when it cannot be read (missing, no access, an unreachable share) or its
+    file system gives no file number (0): such a folder is never taken for another."""
+    try:
+        st = os.stat(d)
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+# Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
+NAME_KEY = re.compile(r"(?<![a-z])([a-z]{2,})[-_ ]?(\d{2,5})(?!\d)", re.I)
+
+
+def name_key(name):
+    m = NAME_KEY.search(name)
+    return (m.group(1).lower(), int(m.group(2))) if m else None
+
+
+def vr_group(p, root):
+    """VR files group by base name, across folders (part 1 of 2 / part 2 of 2); VR files without one
+    group by folder. A folder of many differently named files is therefore not one group."""
+    if not VR_NAME.search(str(p.relative_to(root))):
+        return p
+    code = name_key(p.stem)
+    return ("name", code) if code else (str(p.parent), None)
+
+
+def natural(p):
+    """Name order with numbers compared as numbers: part2 before part10."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.name)]
+
+
+def vr_groups_first(files, root, state):
+    """Keep biggest-first order, but run the files of one VR group back to back
+    (name order, e.g. A, B, C), starting where its biggest file would be.
+    Groups with a part already converted in an earlier run come first, so they get finished."""
+    started = {vr_group(root / rel, root) for rel, s in state.items() if s == "done"}
+    groups = {}
+    for p in files:
+        groups.setdefault(vr_group(p, root), []).append(p)
+    order = [k for k in groups if k in started] + [k for k in groups if k not in started]
+    return [p for k in order for p in sorted(groups[k], key=natural)]
+
+
+def collect_group(root, key, dirs, state, state_path, kept_here=None):
+    """Move the video files of one VR group spread over several folders into one folder: a folder whose
+    name has the base name, holding the most of its files (ties: the folder of the first part).
+    A name already taken in the target is left where it is, and so are the files of kept_here (rel -> output rel):
+    an original kept at its own path for errors reading the source, and its output, which state.tsv and
+    originals.tsv know at that path only. Emptied folders are removed."""
+    stay = {r: "original kept at its own path (errors reading the source)" for r in kept_here or {}}
+    stay.update({o: f"output of {r}, whose original is kept at its own path" for r, o in (kept_here or {}).items()})
+    files = sorted((p for d in dirs if d.is_dir() for p in d.iterdir()
+                    if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.endswith(TMP_SUFFIX)
+                    and vr_group(p, root) == key), key=natural)
+    folders = {p.parent for p in files}
+    if len(folders) < 2:
+        return
+    target = max(folders, key=lambda d: (name_key(d.name) == key[1], sum(p.parent == d for p in files),
+                                         d == files[0].parent))
+    moved = 0
+    for p in files:
+        dst = target / p.name
+        if p.parent == target:
+            continue
+        if p.relative_to(root).as_posix() in stay:
+            say(f"    collect: {p.relative_to(root)} left in place: {stay[p.relative_to(root).as_posix()]}")
+            continue
+        if dst.exists():
+            say(f"    collect: {p.relative_to(root)} left in place, {p.name} already in target folder")
+            continue
+        p.rename(dst)  # same drive: a rename
+        rel, new_rel = p.relative_to(root).as_posix(), dst.relative_to(root).as_posix()
+        if rel in state:  # keep its result, so a moved skip/fail is not tried again. A move, not a conversion:
+            # readers leave rows noted MOVED out of conversion totals (the row at rel keeps the sizes)
+            state[new_rel] = state[rel]
+            append_state(state_path, new_rel, state[rel], dst.stat().st_size, 0, 0, f"{MOVED}{rel}")
+        moved += 1
+    for d in folders - {target}:
+        try:
+            d.rmdir()  # only succeeds when empty
+        except OSError:
+            pass
+    if moved:
+        say(f"    collect: {moved} file(s) of {key[1][0].upper()}-{key[1][1]:03d} -> {target.relative_to(root)}")
+
+
+# MD5 of a file on a Windows drive that WSL may not have mounted (the archive drive)
+HASH_PS = r"""
+$ErrorActionPreference = 'Stop'
+if (-not [IO.File]::Exists($env:AV1_SRC)) { 'MISSING'; exit }
+(Get-FileHash -LiteralPath $env:AV1_SRC -Algorithm MD5).Hash
+"""
+
+
+def md5_file(p):
+    h = hashlib.md5()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(8 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def win_md5(winpath):
+    enc = base64.b64encode(HASH_PS.encode("utf-16-le")).decode()
+    env = {**os.environ, "AV1_SRC": winpath, "WSLENV": "AV1_SRC"}
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                           env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=3 * 3600)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout.decode(errors="replace").split()
+    return out[-1].lower() if out and len(out[-1]) == 32 else None
+
+
+def same_file(a, b):
+    """True when paths a and b name the same file (also through case, links or another spelling)."""
+    if a == b:
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def file_id(st):
+    """Identity of a file from its stat: the same file object (NTFS/exFAT file ID, inode) unchanged."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+QUARANTINE = (".av1del-", ".av1arch-")  # name suffixes of files set aside while they are checked
+
+
+def remove_verified(path, expect, also=None):
+    """Delete path only if it is still the file that was checked (file_id expect) and also() holds.
+    The file is first renamed to a name nobody else uses, so what is checked is what gets deleted,
+    even if path is swapped meanwhile. Otherwise it goes back unchanged. Returns True when deleted."""
+    q = path.with_name(f"{path.name}{QUARANTINE[0]}{os.getpid()}-{secrets.token_hex(4)}")
+    try:
+        os.rename(path, q)
+    except FileNotFoundError:
+        return False
+    try:
+        ok = file_id(os.stat(q)) == expect and (also is None or also())
+        if ok:
+            try:
+                q.unlink()
+            except PermissionError:
+                os.chmod(q, 0o666)  # Windows refuses to delete a read-only file
+                q.unlink()
+            return True
+    except OSError:
+        pass
+    if not move_to_backup(q, path):  # no-replace: a file put at path meanwhile is kept too
+        say(f"    kept {q}: {path} was taken meanwhile")
+    return False
+
+
+def restore_quarantined(folder, on_restore=None, recorded=None):
+    """Give files left set aside by an interrupted run (or by an archive conflict) their names back, never
+    over another file. on_restore(old, new, size, mtime_ns) is told of each one, so a record naming the
+    set-aside name can follow the file. recorded(path) says whether a record names the set-aside file at path:
+    of files set aside from one name (two archive passes took it, and a new file came each time), such a file
+    gets the name back first, whatever order the folder lists them in (#23)."""
+    found = folder.rglob("*.av1*-*") if folder.is_dir() else []
+    if recorded:
+        found = sorted(found, key=lambda q: not recorded(q))  # stable: the others keep the folder's order
+    for q in found:
+        for tag in QUARANTINE:
+            name, sep, token = q.name.rpartition(tag)
+            if sep and name and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and q.is_file():
+                st = q.stat()
+                if move_to_backup(q, q.with_name(name)):
+                    if on_restore:
+                        on_restore(q, q.with_name(name), st.st_size, st.st_mtime_ns)
+                    say(f"    restored {q.with_name(name)} (set aside by an interrupted run)")
+                else:
+                    say(f"    kept {q}: {name} is taken")
+
+
+def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambda p: False):
+    """Find video files with the same content and write them to <work>/duplicates.tsv.
+    Two kinds: identical files under root (same size and MD5), and a file not yet converted that is
+    identical to the original of one already converted (original in the backup dir or the archive).
+    Kept copy: the converted one, else one under a top-level VR folder, else the shallower path.
+    With delete, the other copies are deleted and logged. kept(p): p is a kept original's place (main), never
+    in a group, even as an output found from state.tsv. Returns the deleted paths."""
+    cache_path = work / "hash_cache.json"
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+
+    def cached(key, size, mtime, fn):
+        c = cache.get(key)
+        if not c or c[0] != size or c[1] != mtime:
+            h = fn()
+            if h is None:
+                return None
+            c = cache[key] = [size, mtime, h]
+            cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        return c[2]
+
+    ids = {}  # path -> file_id when it was hashed or chosen: a delete must find that same file
+
+    def md5(p):
+        st = p.stat()
+        ids[p] = file_id(st)
+        return cached(str(p), st.st_size, int(st.st_mtime), lambda: md5_file(p))
+
+    def fresh_md5(p):
+        """MD5 read from p's bytes now, never from the cache (whose entry a file of the same name, size
+        and mtime would reuse): the ground for a delete. None if unreadable or changed while read."""
+        try:
+            before = file_id(p.stat())
+            h = md5_file(p)
+            if file_id(p.stat()) != before:
+                return None
+        except OSError:
+            return None
+        ids[p] = before  # remove_verified then deletes only this file, as it was read
+        return h
+
+    def fresh_orig_md5(d):
+        """fresh_md5 of the original of converted file d (backup dir, else read in the archive)."""
+        orig = backup / d
+        if orig.is_file():
+            return fresh_md5(orig)
+        return win_md5(archive + "\\" + d.replace("/", "\\")) if archive else None
+
+    def orig_md5(d, size):
+        """MD5 of the original of converted file d, from the backup dir or the archive."""
+        orig = backup / d
+        if orig.is_file():
+            return md5(orig)
+        if archive:
+            win = archive + "\\" + d.replace("/", "\\")
+            return cached("win:" + win, size, 0, lambda: win_md5(win))
+        return None
+
+    rel = lambda p: p.relative_to(root).as_posix()
+    keep_first = lambda p: (p.relative_to(root).parts[0].lower() != "vr", len(p.parts), rel(p))
+    # groups: (kind, md5, [keep, *remove], check); check(keep, p) re-reads the files a delete of p
+    # relies on and tells whether they still show p is a duplicate (the md5s above may be cached)
+    rows, groups = [], []
+    by_size = collections.defaultdict(list)
+    for p in files:
+        by_size[p.stat().st_size].append(p)
+    for ps in by_size.values():
+        if len(ps) < 2:
+            continue
+        by_md5 = collections.defaultdict(list)
+        for p in ps:
+            by_md5[md5(p)].append(p)
+        for h, g in by_md5.items():
+            if len(g) > 1:
+                groups.append(("same", h, sorted(g, key=keep_first),
+                               lambda keep, p, h=h: fresh_md5(p) == h and fresh_md5(keep) == h))
+        if len(by_md5) > 1:  # same name and size but other bytes: maybe a damaged copy, left to a person
+            for name in {p.name for p in ps}:
+                g = sorted((p for p in ps if p.name == name), key=keep_first)
+                for p in g[1:]:
+                    rows.append(("unconfirmed", "", f"{p.stat().st_size / 1e9:.2f}", rel(g[0]), rel(p),
+                                 "same name and size, content differs"))
+
+    # converted sources: state.tsv keeps their size; the output may have been moved by collect
+    # (rows written before out_md5 was recorded have none: their outputs are only found in place)
+    done, out_size, out_md5, status = {}, {}, {}, {}
+    for line in state_lines(state_path):
+        f = line.split("\t")
+        if len(f) >= 3:
+            status[f[0]] = f[1]
+            if f[1] == "done":
+                done[f[0]] = int(f[2] or 0)
+                out_size[f[0]] = int(f[3]) if len(f) > 3 and f[3].isdigit() else 0
+                m = re.search(r"\bout_md5=([0-9a-f]{32})\b", f[6]) if len(f) > 6 else None
+                out_md5[f[0]] = m.group(1) if m else None
+    by_name = collections.defaultdict(list)
+    for p in files:
+        by_name[p.name].append(p)
+    for p in files:
+        if status.get(rel(p)) == "done":
+            continue
+        size = p.stat().st_size
+        for d, dsize in done.items():
+            if d == rel(p) or Path(d).name != p.name or dsize != size:
+                continue
+            out = root / Path(d).with_suffix(".mkv")
+            # the output may have been moved (collect): a file elsewhere counts as it only with the bytes
+            # state.tsv recorded for it (out_md5). Name, size or codec prove nothing: an unrelated video,
+            # or p itself, could match them. A file in place must match out_md5 too, when there is one.
+            proven = lambda o: (not same_file(o, p) and out_md5[d] and o.stat().st_size == out_size[d]
+                                and md5(o) == out_md5[d])
+            outs = ([out] if not out_md5[d] or proven(out) else []) if out.is_file() \
+                else [o for o in by_name.get(out.name, []) if proven(o)]
+            h = orig_md5(d, size)
+            if h and len(outs) == 1 and h == md5(p):
+                # p is a copy of d's original; the output kept must be d's (out_md5), when that is known
+                groups.append(("converted", h, [outs[0], p], lambda keep, p, h=h, d=d: (
+                    fresh_md5(p) == h and fresh_orig_md5(d) == h
+                    and (not out_md5[d] or fresh_md5(keep) == out_md5[d]))))
+            else:
+                why = "original not found" if not h else "content differs" if h != md5(p) else "output not found"
+                rows.append(("unconfirmed", h or "", f"{size / 1e9:.2f}", d, rel(p), why))
+
+    # converted twice: outputs differ in their MKV header, so compare the originals
+    twins = collections.defaultdict(list)
+    for d, dsize in done.items():
+        twins[(Path(d).name, dsize)].append(d)
+    grouped = {p for _, _, g, _ in groups for p in g}
+    for (name, dsize), ds in twins.items():
+        if len(ds) < 2:
+            continue
+        by_md5, src_of = collections.defaultdict(list), {}
+        for d in ds:
+            out = root / Path(d).with_suffix(".mkv")
+            h = orig_md5(d, dsize)
+            if h and out.is_file() and not kept(out):  # an output in a kept place: not compared, not deleted (#44)
+                by_md5[h].append(out)
+                src_of[out] = d
+        # equal originals say only that the two conversions began alike: each output must also still be
+        # the bytes its run recorded (out_md5), read now; without that record nothing is deleted for it
+        is_output = lambda o, d: bool(out_md5[d]) and fresh_md5(o) == out_md5[d]
+        for h, g in by_md5.items():
+            if len(g) > 1 and not grouped & set(g):
+                groups.append(("converted", h, sorted(g, key=keep_first), lambda keep, p, h=h, src_of=src_of: (
+                    fresh_orig_md5(src_of[p]) == h and fresh_orig_md5(src_of[keep]) == h
+                    and is_output(p, src_of[p]) and is_output(keep, src_of[keep]))))
+
+    confirmed = {rel(p) for _, _, g, _ in groups for p in g}
+    rows = [r for r in rows if r[4] not in confirmed]
+
+    # a path met in several groups is listed for removal once at most, and a file listed for removal is
+    # never another group's keeper (nor the other way round): no double delete, no copy left keepless
+    # an original kept at its own path for errors reading the source, and its output: never deleted as a duplicate
+    stay = {}
+    for r, (_, where, out) in source_error_rows(state_path).items():
+        if where == "source":
+            stay[r], stay[out] = "original kept for errors reading the source", f"output of {r}, original kept"
+    deleted, dup_bytes, gone, kept = [], 0, set(), set()
+    for kind, h, g, check in groups:
+        keep = g[0]
+        if keep in gone:
+            continue
+        for p in g[1:]:
+            if same_file(keep, p) or p in gone or p in kept:  # one file is never its own duplicate
+                continue
+            if rel(p) in stay:
+                rows.append((kind, h, f"{p.stat().st_size / 1e9:.2f}", rel(keep), rel(p), f"kept: {stay[rel(p)]}"))
+                say(f"    dup: kept {rel(p)} (same as {rel(keep)}): {stay[rel(p)]}")
+                continue
+            gone.add(p)
+            kept.add(keep)
+            result = "kept (report only)"
+            size = p.stat().st_size
+            dup_bytes += size
+            for f in (keep, p):
+                ids.setdefault(f, file_id(f.stat()))
+            # deleted only if p is still the file checked, and keep still the file it was compared with
+            keep_same = lambda: file_id(os.stat(keep)) == ids[keep]
+            if delete and not check(keep, p):  # read again now; a failed or differing read deletes nothing
+                result = "kept: not confirmed by reading the files again"
+                say(f"    dup: kept {rel(p)}, reading it and {rel(keep)} again did not confirm a duplicate")
+            elif delete and not remove_verified(p, ids[p], also=keep_same):
+                result = "kept: changed since it was checked"
+                say(f"    dup: kept {rel(p)}, it or {rel(keep)} changed since it was checked")
+            elif delete:
+                deleted.append(p)
+                append_state(state_path, rel(p), "dup_deleted", size, 0, 0, f"same as {rel(keep)}")
+                for d in p.parents:  # drop emptied folders, up to root
+                    if d == root or any(d.iterdir()):
+                        break
+                    d.rmdir()
+                result = "deleted"
+                say(f"    dup: deleted {rel(p)} (same as {rel(keep)})")
+            rows.append((kind, h, f"{size / 1e9:.2f}", rel(keep), rel(p), result))
+    with (work / "duplicates.tsv").open("w", encoding="utf-8") as f:
+        f.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} kind\tmd5\tsize_gb\tkeep\tduplicate\tresult\n")
+        for r in rows:
+            f.write("\t".join(r) + "\n")
+    n = len(gone)
+    say(f"duplicates: {n} file(s), {dup_bytes / 1e9:.1f} GB" + (f", {len(deleted)} deleted" if delete else "")
+        + (f", {sum(r[0] == 'unconfirmed' for r in rows)} unconfirmed" if any(r[0] == "unconfirmed" for r in rows) else "")
+        + f" -> {work / 'duplicates.tsv'}")
+    return deleted
+
+
+def nv_preset(args, vs):
+    """4K and above (long side >= 2560) use the faster preset; FHD and below the other."""
+    long_side = max(int(vs.get("width") or 0), int(vs.get("height") or 0))
+    return args.nv_preset_4k if long_side >= 2560 else args.nv_preset
+
+
+def extract_covers(src, info, work):
+    """Cover pictures (attached_pic streams) as files in work, for -attach: MKV keeps a cover only
+    as an attachment, and cannot hold BMP. JPEG/PNG are copied, other formats become PNG.
+    Returns [(path, mimetype, filename)]; a cover that fails to extract is left out, and the
+    attachment count check then fails the file."""
+    covers = []
+    for s in info["streams"]:
+        if not (s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic")):
+            continue
+        ext, codec = {"mjpeg": (".jpg", "copy"), "png": (".png", "copy")}.get(s.get("codec_name"), (".png", "png"))
+        path = work / f"cover{len(covers)}{ext}"
+        try:
+            r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", str(src),
+                                "-map", f"0:{s['index']}", "-c", codec, "-frames:v", "1", "-update", "1", str(path)],
+                               capture_output=True, timeout=STALL_SECS)
+        except subprocess.TimeoutExpired:
+            continue
+        if r.returncode == 0 and path.exists():
+            name = s.get("tags", {}).get("filename") or f"cover{len(covers) or ''}{ext}"
+            covers.append((path, "image/jpeg" if ext == ".jpg" else "image/png", name))
+    return covers
+
+
+def build_cmd(args, src, tmp, info, vs, sample_at=None, covers=(), strict=False):
+    """Full conversion command, or with sample_at: 20 s video-only sample to stdout. With strict, ffmpeg stops
+    with an error at the first error decoding the source (-xerror) instead of leaving the broken part out."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", "error"] + (["-xerror"] if strict else [])
+    cmd += ["-stats", "-stats_period", "5"] if sample_at is None else ["-ss", f"{sample_at:.1f}", "-t", "20"]
+    if args.encoder == "nvenc" and vs.get("codec_name") in HWDEC_CODECS and not args.no_hwdec:
+        cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    if src.suffix.lower() in {".avi", ".wmv", ".flv"}:
+        cmd += ["-fflags", "+genpts"]
+    cmd += ["-i", str(src), "-map", f"0:{vs['index']}"]
+    if sample_at is None:
+        cmd += ["-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-map_metadata", "0", "-map_chapters", "0"]
+    gop = str(round(fps(vs) * 5))  # keyframe every ~5 s for seeking
+    if args.encoder == "nvenc":
+        cmd += ["-c:v", "av1_nvenc", "-preset", nv_preset(args, vs), "-tune", "hq", "-rc", "vbr", "-cq", str(args.cq),
+                "-b:v", "0", "-multipass", "disabled", "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1",
+                "-g", gop]
+    else:
+        cmd += ["-c:v", "libsvtav1", "-preset", str(args.preset), "-crf", str(args.crf), "-g", gop]
+    # keep the source's timestamps: the default encoder time base is 1/<frame rate in the stream
+    # header>, and a 29.97 fps file whose header says 29 lost every 30th frame to rounding
+    cmd += ["-enc_time_base:v", "demux"]
+    if sample_at is not None:
+        return cmd + ["-an", "-sn", "-f", "matroska", "-"]
+    cmd += ["-c:a", "copy", "-c:s", "copy"]
+    subs = [s for s in info["streams"] if s.get("codec_type") == "subtitle"]
+    for i, s in enumerate(subs):
+        if s.get("codec_name") == "mov_text":  # MKV cannot hold mov_text
+            cmd += [f"-c:s:{i}", "srt"]
+    n_att = sum(1 for s in info["streams"] if s.get("codec_type") == "attachment")
+    for i, (path, mime, name) in enumerate(covers):  # after the source's own attachments
+        cmd += ["-attach", str(path), f"-metadata:s:t:{n_att + i}", f"mimetype={mime}",
+                f"-metadata:s:t:{n_att + i}", f"filename={name}"]
+    cmd += ["-max_muxing_queue_size", "4096", str(tmp)]
+    return cmd
+
+
+def strict_check_cmd(src, vs):
+    """Decode the source's video stream once more on the CPU, all of it, with -err_detect explode, writing nothing: run
+    before an original is deleted or replaced, when the encode gave no error reading the source. The stricter decoder
+    reports damage the encode's decode passes over without a line (common in HEVC, #37). In the encode itself it would
+    drop each frame it reports from the output (#37), so it runs apart from it. ffmpeg can still exit 0 after such
+    errors: count the lines (source_errors), not only the exit code."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-stats", "-stats_period", "5",
+           "-err_detect", "explode"]
+    if src.suffix.lower() in {".avi", ".wmv", ".flv"}:  # read as the encode reads it (build_cmd)
+        cmd += ["-fflags", "+genpts"]
+    # 4 decode threads: the check is not an encode, and the CPU is then free for other work
+    return cmd + ["-threads", "4", "-i", str(src), "-map", f"0:{vs['index']}", "-f", "null", "-"]
+
+
+def estimate_ratio(args, src, info, vs, dur):
+    """Encode 3 x 20 s video-only samples; predict output/original size ratio."""
+    if not dur or dur < 300:
+        return None
+    try:
+        total_br = float(info["format"]["bit_rate"])
+    except (KeyError, ValueError):
+        return None
+    audio_br = sum(float(s.get("bit_rate", 0) or 0) for s in info["streams"] if s.get("codec_type") == "audio")
+    enc_bytes = 0
+    for pos in (0.25, 0.5, 0.75):
+        cmd = build_cmd(args, src, "-", info, vs, sample_at=dur * pos)
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=STALL_SECS)
+        except subprocess.TimeoutExpired:
+            return None
+        if r.returncode != 0:
+            return None
+        enc_bytes += len(r.stdout)
+    return (enc_bytes * 8 / 60 + audio_br) / total_br
+
+
+def packet_count(path, vindex):
+    try:  # reads the whole file: allow 20 MB/s on top of the usual limit
+        r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", str(vindex), "-count_packets",
+                            "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+                           capture_output=True, **TEXT, timeout=STALL_SECS + Path(path).stat().st_size / 20e6)
+    except subprocess.TimeoutExpired:
+        return None
+    try:
+        return int(r.stdout.strip().split(",")[0])
+    except ValueError:
+        return None
+
+
+def decode_errors(path, dur, hwdec):
+    """Decode 10 s at start, middle and end (video + audio); return first error text or None."""
+    for pos in (0.0, dur * 0.5, max(0.0, dur - 12)):
+        try:
+            r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", *(["-hwaccel", "cuda"] if hwdec else []),
+                                "-ss", f"{pos:.1f}", "-t", "10", "-i", str(path), "-map", "0:v:0", "-map", "0:a?",
+                                "-f", "null", "-"], capture_output=True, **TEXT, timeout=STALL_SECS)
+        except subprocess.TimeoutExpired:
+            return f"decode at {pos:.0f}s: no result in {STALL_SECS // 60} min"
+        # "[null @" lines are timestamp notes from the discard muxer, not decode errors
+        errs = [l for l in r.stderr.splitlines() if l.strip() and not l.startswith("[null @")]
+        if r.returncode != 0 or errs:
+            return f"decode at {pos:.0f}s: rc={r.returncode} {' | '.join(errs)[:200]}"
+    return None
+
+
+# lines of an encode log that are not about reading the source: the encoder and the output side, and SVT-AV1's
+# settings, which it prints as Svt[info] lines whatever ffmpeg's log level
+NOT_SOURCE = ("frame=", "Svt[", "[libsvtav1 @", "[av1_nvenc @", "[out#", "[vost#", "[enc:", "Last message repeated",
+              "av1batch:")
+# the timestamp note the discard muxer of the strict check (strict_check_cmd) writes after the decoder has dropped
+# a frame: this exact line only, so any other "[null @" line still counts
+NULL_MUXER_DTS = re.compile(r"\[null @ (0x)?[0-9a-fA-F]+\] Application provided invalid, non monotonically increasing "
+                            r"dts to muxer in stream \d+: \S+ >= \S+")
+# what ffmpeg (n9.1, RTX 4060) writes when the GPU cannot decode a sound 10-bit H.264 source, which it then decodes on
+# the CPU, all of it: these exact lines only, so any other line of the h264 decoder still counts
+HWDEC_FALLBACK = re.compile(r"\[h264 @ (0x)?[0-9a-fA-F]+\] (Hardware is lacking required capabilities"
+                            r"|Failed setup for format (cuda|cuarray): hwaccel initialisation returned error\.)")
+# str(log) -> [error lines, the first, True once ffmpeg's stderr was read to its end]: what run_ffmpeg read from
+# ffmpeg for the last encode written to that log, so the check does not depend on opening the log again.
+# One process-wide record per log path: only one encode at a time is supported (the files of a run are converted one
+# after another). Two encodes to the same log at once, from two threads, would read each other's record (#35)
+SOURCE_ERRORS = {}
+
+
+def count_source_error(seen, line):
+    """Count line (one line of ffmpeg's stderr, stripped) in seen (see SOURCE_ERRORS) if it is about reading the
+    source: a demuxer or decoder error, such as a damaged packet or a file that ends early."""
+    if line and not line.startswith(NOT_SOURCE) and not HWDEC_FALLBACK.fullmatch(line) \
+            and not NULL_MUXER_DTS.fullmatch(line):
+        seen[0] += 1
+        seen[1] = seen[1] or line[:200]
+
+
+def source_errors(log):
+    """(count, first, checked) for the last encode run_ffmpeg wrote to log (at -loglevel error): the lines ffmpeg wrote
+    while reading or decoding the source (count_source_error). Such an encode leaves the broken part out and still
+    exits 0, and the output checks pass it when the source gives no frame count (MKV). Streams copied as they are
+    (audio, subtitles) are not decoded, so damage there gives no line. checked is False when there is no record of
+    that encode or its stderr was not read to its end: whether the source gave errors is then not known (count holds
+    the lines read before)."""
+    seen = SOURCE_ERRORS.get(str(log))
+    return (seen[0], seen[1], seen[2]) if seen else (0, "", False)
+
+
+def source_errors_note(n, first, log, checked=True, check_rc=None):
+    """The note for an output made from a source that gave errors while it was read, or whose encode could not be
+    checked for them (source_errors). check_rc: the exit code of a strict check (strict_check_cmd) whose messages
+    were all read, with no error line, when it was not 0."""
+    if not n:
+        why = (f"the strict check ended with exit code {check_rc} and no error line" if check_rc
+               else "ffmpeg's messages were not all read")
+        return (f"note: errors reading the source could not be checked ({why}; log: "
+                f"{log}). The output may be missing parts of the source; play it before deleting the original")
+    return (f"note: errors reading the source: ffmpeg reported {'at least ' if not checked else ''}{n} "
+            f"line{'s' if n != 1 else ''} (first: {first}; log: {log}). The output may be missing parts of the source; "
+            "play it before deleting the original")
+
+
+# the state.tsv note of a conversion from a source that gave errors while it was read, after out_md5: where the
+# original is (left at its own path, or the backup as usual) and the output, last since a path may hold spaces
+SOURCE_ERRORS_ROW = re.compile(r"\bsource_errors=(\d+|unchecked) original=(source|backup) output=(.+)$")
+
+
+def source_error_rows(state_path):
+    """rel -> (error lines, 'source' or 'backup', output rel) of each file whose last state.tsv row is a conversion
+    from a source that gave errors while it was read (error lines None: they could not be checked)."""
+    rows = {}
+    for line in state_lines(state_path):
+        f = line.split("\t")
+        if len(f) >= 2:
+            m = SOURCE_ERRORS_ROW.search(f[6]) if f[1] == "done" and len(f) > 6 else None
+            n = None if m and m.group(1) == "unchecked" else int(m.group(1)) if m else None
+            rows[f[0]] = (n, m.group(2), m.group(3)) if m else None
+    return {rel: r for rel, r in rows.items() if r}
+
+
+def log_file(logs, rel, suffix=".log"):
+    """The log of rel's file in folder logs: rel with each / as __, cut from the front so that it fits, with suffix,
+    in a file name. File names are capped at 255 bytes, and Korean takes 3 bytes per char in UTF-8. The .log keeps
+    the name it has always had (the progress pane opens it by that name). A name that a longer suffix (.check.log)
+    has to cut further ends with a short hash of rel instead, so two such names do not meet."""
+    body = rel.replace("/", "__")[-150:].encode()[-251:].decode(errors="ignore")
+    room = 255 - len(suffix.encode())
+    if len(body.encode()) > room:
+        tag = "~" + hashlib.md5(rel.encode()).hexdigest()[:8]
+        body = body.encode()[len(body.encode()) - room + len(tag):].decode(errors="ignore") + tag
+    return Path(logs) / (body + suffix)
+
+
+def kept_output_path(src):
+    """A free name beside src for the output of a source whose original stays at its own path and has the output's
+    name (an MKV): <stem>.av1.mkv, then <stem>.av1 (2).mkv and so on, as --try names its outputs (trial_names). It is
+    created empty (O_EXCL), so no file is written over. None when the first 999 names are all taken."""
+    for n in range(1, 1000):
+        p = trial_names(src.parent, src, n)[0]
+        try:
+            os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return p
+        except FileExistsError:
+            continue
+    return None
+
+
+def check_output(args, info, vs, tmp):
+    """Why the encoded tmp does not match the source, or None if it does."""
+    oinfo = probe(tmp)
+    ovs = main_video(oinfo) if oinfo else None
+    d_src, d_out = duration(info, vs), duration(oinfo, ovs) if ovs else None
+    n_of = lambda inf, t: sum(1 for s in inf["streams"] if s.get("codec_type") == t)
+    n_pics = lambda inf: sum(1 for s in inf["streams"] if s.get("disposition", {}).get("attached_pic"))
+    deep = lambda s: any(b in s.get("pix_fmt", "") for b in ("10", "12"))  # more than 8 bits
+    problem = None
+    if not ovs or ovs.get("codec_name") != "av1":
+        problem = "output has no AV1 video"
+    elif d_src and (not d_out or abs(d_out - d_src) > max(1.0, d_src * 0.005)):
+        problem = f"duration mismatch src={d_src:.1f}s out={d_out or 0:.1f}s"
+    elif n_of(oinfo, "audio") != n_of(info, "audio"):
+        problem = "audio stream count differs"
+    elif n_of(oinfo, "subtitle") != n_of(info, "subtitle"):
+        problem = "subtitle stream count differs"
+    elif n_of(oinfo, "attachment") + n_pics(oinfo) != n_of(info, "attachment") + n_pics(info):
+        problem = "attachment/cover count differs"
+    elif deep(vs) and not deep(ovs):
+        problem = f"bit depth lost: {vs.get('pix_fmt')} -> {ovs.get('pix_fmt')}"
+    elif any(vs.get(k) in HDR_TAGS and ovs.get(k) != vs.get(k) for k in ("color_transfer", "color_primaries")):
+        problem = (f"HDR colour tags lost: {vs.get('color_transfer')}/{vs.get('color_primaries')}"
+                   f" -> {ovs.get('color_transfer')}/{ovs.get('color_primaries')}")
+    else:
+        src_frames = int(vs["nb_frames"]) if str(vs.get("nb_frames", "")).isdigit() else None
+        out_frames = packet_count(tmp, ovs["index"]) if src_frames else None
+        if src_frames and (not out_frames or abs(out_frames - src_frames) > max(2, src_frames * 0.01)):
+            problem = f"frame count mismatch src={src_frames} out={out_frames}"
+        else:
+            problem = decode_errors(tmp, d_out or d_src or 0, args.encoder == "nvenc" and not args.no_hwdec)
+    return problem
+
+
+def trial_names(out_dir, src, n):
+    """Output, temp output and log of the n-th try: <stem>.av1.mkv, then <stem>.av1 (2).mkv and so on."""
+    final = out_dir / (src.stem + (".av1" if n == 1 else f".av1 ({n})") + ".mkv")
+    return final, final.with_name(final.stem + TMP_SUFFIX), final.with_name(final.name + ".log")
+
+
+def trial_reserve(out_dir, src, create=True):
+    """The first n whose output, temp output and log are all free, each created empty (O_EXCL) so that
+    nothing else can take them and no existing file is ever written over. With create=False, only
+    the names that would be used. Never the source itself."""
+    for n in range(1, 1000):
+        names = trial_names(out_dir, src, n)
+        if not create:
+            if not any(os.path.lexists(p) for p in names) and src not in names:
+                return names
+            continue
+        made = []
+        try:
+            for p in names:
+                os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                made.append(p)
+            return names
+        except FileExistsError:
+            for p in made:  # only the empty files this attempt created
+                p.unlink(missing_ok=True)
+    raise SystemExit(f"No free output name for {src.stem} in {out_dir}; clear out old trial outputs.")
+
+
+def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
+    """Convert just this one file to a new file in out_dir. The source is only read: it is not moved,
+    renamed or deleted, and nothing else in its folder is looked at. With dry, only say what would be
+    done, writing nothing. With fallback, an encode that fails is tried again with that encoder, stopping at
+    the first error decoding the source. With no_svt, a failed encode says what to do to get SVT.
+    Returns the exit code."""
+    say(f"Trial of one file{' (dry run: nothing is written)' if dry else ''}: {src}")
+    say(f"    encoder={args.encoder}, original stays where it is, output goes to {out_dir}")
+    info = probe(src)
+    vs = main_video(info) if info else None
+    if not vs:
+        say("    FAIL: cannot read a video stream (not a video, or ffprobe cannot open it)")
+        return FAILED_EXIT
+    if vs.get("codec_name") == "av1":
+        say("    already AV1: nothing to convert")
+        return 0
+    amount = lambda n: f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
+    say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, {amount(src.stat().st_size)}")
+    if dry:
+        say(f"    would write: {trial_reserve(out_dir, src, create=False)[0]}")
+        return 0
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="av1batch-covers-") as covers_dir:
+        # before the output names are reserved: Ctrl+C here leaves none of them behind, and a re-run gets the
+        # first name (#21). The covers go with this temp folder
+        try:
+            covers = extract_covers(src, info, Path(covers_dir))
+        except KeyboardInterrupt:
+            say("\nInterrupted. No output was written; the original was not touched.")
+            return 130
+        final, tmp, log = trial_reserve(out_dir, src)
+        t0 = time.time()
+        try:
+            rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
+            if rc != 0 and "-hwaccel" in build_cmd(args, src, tmp, info, vs):
+                say(f"    ffmpeg rc={rc} with GPU decode, retrying with CPU decode")
+                args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
+                rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers), log)
+            if rc != 0 and fallback:  # the same log: a --try writes no file but the three it reserved
+                say(f"    ffmpeg rc={rc} with av1_nvenc; retrying with libsvtav1 (CPU, {STRICT_NOTE}), "
+                    f"svt preset {args.preset}")
+                args = argparse.Namespace(**{**vars(args), "encoder": fallback})
+                rc = run_ffmpeg(build_cmd(args, src, tmp, info, vs, covers=covers, strict=True), log)
+        except KeyboardInterrupt:
+            tmp.unlink(missing_ok=True)
+            final.unlink(missing_ok=True)
+            say("\nInterrupted. Partial output removed; the original was not touched.")
+            return 130
+    secs = time.time() - t0
+    try:
+        problem = f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists() else check_output(args, info, vs, tmp)
+    except KeyboardInterrupt:  # during the output check (test decode, frame count)
+        tmp.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        say("\nInterrupted. Partial output removed; the original was not touched.")
+        return 130
+    if problem:
+        tmp.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        say(f"    FAIL: {problem}. The original was not touched.")
+        if no_svt and rc != 0:
+            say(f"    {NO_SVT_HINT}: run --try again with --encoder svt")
+        return FAILED_EXIT
+    os.replace(tmp, final)  # over the empty file reserved for it above
+    size, out_size = src.stat().st_size, final.stat().st_size
+    say(f"    output:   {final}")
+    say(f"    original: {src} (unchanged)")
+    say(f"    size: {amount(size)} -> {amount(out_size)} ({out_size / size:.0%} of the original), "
+        f"{secs / 60:.1f} min")
+    if args.encoder == "svt" and chroma_note(vs):
+        say(f"    {chroma_note(vs)}")
+    if out_size / size > args.max_ratio:
+        say(f"    note: above --max-ratio {args.max_ratio}; a folder run would keep this original as it is")
+    n_err, first_err, checked = source_errors(log)
+    flagged = n_err > 0 or not checked  # a folder run would keep this original, even with --delete-original
+    if flagged:
+        say(f"    {source_errors_note(n_err, first_err, log, checked)}")
+    say("Play the output and compare. Nothing else was changed; delete the output when you are done with it.")
+    return SOURCE_ERRORS_EXIT if flagged else 0
+
+
+def end_child(p, end):
+    """End child p with end() and wait until it has ended, so the caller removes its output only then. A Ctrl+C
+    meanwhile asks for kill instead (on Windows terminate is a kill already: the end asked for is not asked again) and
+    the wait goes on; the Ctrl+C is passed on once it has ended. An end() that fails (the child had ended, or refuses)
+    leaves it to the wait, which has no time limit (#42). On Windows the wait is for the process handle itself: when a
+    kill is refused while the process is ending, Popen takes the exit code it already has, and wait() then returns
+    while the process still holds its files open."""
+    interrupted, asked = None, None
+    while True:
+        try:
+            if end != asked:
+                try:
+                    end()
+                except OSError:
+                    pass
+                asked = end
+            rc = p.wait()
+            handle = getattr(p, "_handle", None)  # Popen's own; without it, the wait above is all there is
+            if _winapi and handle is not None:
+                try:
+                    _winapi.WaitForSingleObject(int(handle), _winapi.INFINITE)
+                except (OSError, ValueError):  # a handle already closed: the process had ended
+                    pass
+            break
+        except KeyboardInterrupt as e:
+            interrupted = e
+            if os.name != "nt":
+                end = p.kill
+    if interrupted:
+        raise interrupted
+    return rc
+
+
+def run_ffmpeg(cmd, logfile):
+    """Run ffmpeg, mirror its stats line on the terminal, keep stderr in logfile.
+    Kill it when its frame count has not moved for STALL_SECS. When reading its stderr fails, it is ended too and the
+    encode counts as failed: the exit code returned is never 0 then (#35). Writing the log or the terminal failing is
+    not that: ffmpeg is ended and the error goes on, as before #35 (#42)."""
+    seen = SOURCE_ERRORS[str(logfile)] = [0, "", False]  # filled from the stderr read below
+    with open(logfile, "wb") as log:
+        log.write((" ".join(cmd) + "\n\n").encode())
+        p = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+        progress = {"frame": None, "at": time.monotonic()}
+        stalled = threading.Event()
+
+        def watch():
+            while p.poll() is None:
+                if time.monotonic() - progress["at"] > STALL_SECS:
+                    stalled.set()
+                    p.kill()
+                    return
+                time.sleep(5)
+
+        threading.Thread(target=watch, daemon=True).start()
+        buf = b""
+        try:
+            while True:
+                try:
+                    ch = p.stderr.read(1)
+                except OSError as e:
+                    # the encode cannot be checked, nor its progress watched: end ffmpeg, and fail this attempt
+                    # whatever ffmpeg gave. The caller then removes the temp output and keeps the original, as for
+                    # any failed encode
+                    rc = end_child(p, p.kill)
+                    msg = f"reading ffmpeg's messages failed ({e}); ffmpeg ended, the encode counts as failed"
+                    try:
+                        log.write(f"\nav1batch: {msg}\n".encode())
+                    except OSError:
+                        pass
+                    print()
+                    say(f"    {msg}")
+                    return rc or 1
+                if not ch:
+                    break
+                log.write(ch)
+                if ch in b"\r\n":
+                    log.flush()  # the progress pane reads this log while ffmpeg runs
+                    line = buf.decode(errors="replace").strip()
+                    count_source_error(seen, line)
+                    m = re.match(r"frame=\s*(\d+)", line)
+                    if m and m.group(1) != progress["frame"]:
+                        progress.update(frame=m.group(1), at=time.monotonic())
+                    if line.startswith("frame=") or "time=" in line:
+                        print("\r    " + line[:110].ljust(110), end="", flush=True)
+                    buf = b""
+                else:
+                    buf += ch
+            count_source_error(seen, buf.decode(errors="replace").strip())  # a last line with no line end
+            seen[2] = True
+        except KeyboardInterrupt:
+            # stop ffmpeg before the caller removes its partial output. Windows cannot send a child SIGINT
+            # (ValueError: Unsupported signal), so end it there; it has usually had the console's Ctrl+C already
+            end_child(p, p.terminate if os.name == "nt" else lambda: p.send_signal(signal.SIGINT))
+            raise
+        except OSError:  # writing the log or the terminal: not ffmpeg's fault, the error goes on once it has ended
+            end_child(p, p.kill)
+            raise
+        print()
+        rc = p.wait()
+        if stalled.is_set():
+            msg = f"no new frame for {STALL_SECS // 60} min, ffmpeg killed"
+            log.write(f"\nav1batch: {msg}\n".encode())
+            say(f"    {msg}")
+        return rc
+
+
+def tail(path, n=5):
+    try:
+        lines = Path(path).read_text(errors="replace").replace("\r", "\n").splitlines()
+        return " | ".join(l for l in lines if l.strip() and not l.startswith("frame="))[-300:]
+    except OSError:
+        return ""
+
+
+RUN_LOG = None
+SAY_LOCK = threading.Lock()
+
+
+def say(msg=""):
+    """Print to terminal and append a timestamped copy to <root>/.av1batch/av1batch.log."""
+    with SAY_LOCK:
+        print(msg, flush=True)
+        if RUN_LOG:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            with RUN_LOG.open("a", encoding="utf-8") as f:
+                for line in str(msg).strip("\n").splitlines() or [""]:
+                    f.write(f"{ts} {line}\n")
+
+
+def win_path(p):
+    """'/mnt/d/a/b' -> 'D:\\a\\b'; a Windows path is returned as is."""
+    s = str(p)
+    if s.startswith("/mnt/") and len(s) > 6 and s[6:7] in ("/", ""):
+        return s[5].upper() + ":\\" + s[7:].replace("/", "\\")
+    return s.rstrip("\\/")
+
+
+def local_path(winpath):
+    """A Windows path as this system sees it: as is on Windows, 'D:\\a' -> '/mnt/d/a' elsewhere."""
+    if os.name == "nt":
+        return Path(winpath)
+    m = re.match(r"([A-Za-z]):[\\/]*(.*)", str(winpath))
+    return Path(f"/mnt/{m.group(1).lower()}", *re.split(r"[\\/]+", m.group(2))) if m \
+        else Path(str(winpath).replace("\\", "/"))
+
+
+def same_location(backup, archive):
+    """True when the backup dir and the archive dir (a Windows path) are one folder: the archive step
+    would then find each backup 'already there' and delete it. Catches other spellings (case, '/' or
+    '\\', trailing separator, '..', WSL's /mnt/d for D:) and, when the folders exist, links and junctions."""
+    norm = lambda p: ntpath.normpath(win_path(p)).rstrip("\\").casefold()
+    if norm(backup) == norm(archive):
+        return True
+    try:
+        return os.path.samefile(backup, local_path(archive))
+    except (OSError, ValueError):
+        return False
+
+
+# Runs in Windows: the archive drive need not be mounted in WSL, and the copy goes at native speed.
+# AV1_SRC is the backup file under a name only this run uses (archive_backups sets it aside first).
+# It is held open throughout, so nobody can change, rename or delete it. Copies to a new part file
+# while hashing, checks the archived copy by reading it back (MD5), and deletes the source only while
+# it holds that copy open, so the copy cannot be removed or swapped (e.g. for a junction) meanwhile.
+# An existing archive file counts only with the same bytes. Prints one status word.
+ARCHIVE_PS = r"""
+$ErrorActionPreference = 'Stop'
+$srcPath = $env:AV1_SRC; $dst = $env:AV1_DST; $part = $dst + '.av1part-' + $env:AV1_TOKEN
+function Hook($at) { if ($env:AV1_TEST_HOOK) { & ([scriptblock]::Create($env:AV1_TEST_HOOK)) $at } }
+function Md5($fs) { [void]$fs.Seek(0, 'Begin'); $m = [Security.Cryptography.MD5]::Create()
+    try { [BitConverter]::ToString($m.ComputeHash($fs)) } finally { $m.Dispose() } }
+# share 'None' cannot be granted while the source is open: $p is then the source itself (junction,
+# hard link, other spelling) or held open by another program; either way it is left alone
+function OpenOnly($p) { try { [IO.File]::Open($p, 'Open', 'Read', 'None') } catch [IO.IOException] { $null } }
+function Archive {
+    if ([IO.File]::Exists($dst)) {
+        $d = OpenOnly $dst
+        if (-not $d) { return 'SELF' }
+        try {
+            if ($d.Length -ne $s.Length -or (Md5 $d) -ne (Md5 $s)) { return 'CONFLICT' }
+            Hook 'before-delete'
+            $s.Close(); [IO.File]::Delete($srcPath); return 'SAME'
+        } finally { $d.Close() }
+    }
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($dst))
+    if ($drive.AvailableFreeSpace -lt $s.Length + 20GB) { return 'NOSPACE' }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
+    $p = [IO.File]::Open($part, 'CreateNew', 'Write', 'None')
+    $m = [Security.Cryptography.MD5]::Create(); $buf = New-Object byte[] (8MB)
+    try {
+        while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) { [void]$m.TransformBlock($buf, 0, $n, $null, 0); $p.Write($buf, 0, $n) }
+        [void]$m.TransformFinalBlock($buf, 0, 0); $h = [BitConverter]::ToString($m.Hash); $p.Flush($true)
+    } catch { $p.Close(); [IO.File]::Delete($part); throw } finally { $p.Close(); $m.Dispose() }
+    [IO.File]::SetLastWriteTimeUtc($part, [IO.File]::GetLastWriteTimeUtc($srcPath))
+    Hook 'before-move'
+    try { [IO.File]::Move($part, $dst) } catch [IO.IOException] { [IO.File]::Delete($part); return 'CONFLICT' }
+    $d = OpenOnly $dst
+    if (-not $d) { return 'BUSY' }
+    try {
+        if ((Md5 $d) -ne $h) { return 'BADCOPY' }
+        Hook 'before-delete'
+        $s.Close(); [IO.File]::Delete($srcPath); return 'OK'
+    } finally { $d.Close() }
+}
+$s = [IO.File]::Open($srcPath, 'Open', 'Read', 'Read')
+try { Archive } finally { $s.Close() }
+"""
+
+
+def archive_backups(backup, archive, on_done=None, guard=None):
+    """Move every file under the backup dir to the same relative path under archive (a Windows path).
+    The backup copy is deleted only after the archived copy is in place with the same bytes (MD5).
+    on_done(path, word, dst, size, mtime_ns) is called for each backup file at path that did not stay there,
+    with size and mtime_ns as read before the move: word 'OK' (copied to the archive at dst), 'SAME' (the
+    archive at dst already held these bytes, nothing new was written there) or 'RENAMED' (kept in the backup,
+    but under the name dst, because a new file took its name meanwhile) or 'RESTORED' (a file an earlier pass
+    had left under another name got its own name dst back, before this pass). guard, a lock, is held while a backup
+    file is picked up: the run holds it from moving an original into the backup until it has recorded it."""
+    if same_location(backup, archive):  # each backup would be its own archived copy, then deleted
+        say(f"    archive: skipped, {archive} is the backup folder {backup} itself; backups kept")
+        return
+    restore_quarantined(backup, on_done and (lambda old, new, size, mtime_ns:
+                                             on_done(old, "RESTORED", new, size, mtime_ns)))
+    files = sorted(p for p in backup.rglob("*") if p.is_file()
+                   and not any(t in p.name for t in QUARANTINE)) if backup.is_dir() else []
+    enc = base64.b64encode(ARCHIVE_PS.encode("utf-16-le")).decode()
+    for p in files:
+        rel = p.relative_to(backup).as_posix()
+        dst = archive + "\\" + rel.replace("/", "\\")
+        if same_file(p, local_path(dst)):  # e.g. a junction in the archive leading back into the backup
+            say(f"    archive: kept on backup disk, {rel}: the archive path is this backup file itself")
+            continue
+        # set aside under a name only this run uses: what PowerShell checks is what it deletes, and a
+        # file put at p meanwhile is a new one, never deleted
+        token = secrets.token_hex(4)
+        q = p.with_name(f"{p.name}{QUARANTINE[1]}{token}")
+        try:
+            with guard or threading.Lock():
+                st = p.stat()
+                size, mtime_ns = st.st_size, st.st_mtime_ns
+                os.rename(p, q)
+        except OSError as e:
+            say(f"    archive: kept on backup disk, {rel}: {e}")
+            continue
+        env = {**os.environ, "AV1_SRC": win_path(q), "AV1_DST": dst, "AV1_TOKEN": token,
+               "WSLENV": "AV1_SRC:AV1_DST:AV1_TOKEN:AV1_TEST_HOOK"}
+        try:
+            # a copy and a read-back at 10 MB/s plus 10 min; a PowerShell that hangs is given up on
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                               env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                               timeout=600 + 2 * size / 10e6)
+            out = r.stdout.decode(errors="replace").split()
+            word, err = (out[-1] if out else ""), r.stderr.decode(errors="replace").strip()[-200:]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            word, err = "ERROR", str(e)
+        if word in ("OK", "SAME") and not q.exists():
+            try:
+                for d in p.parents:  # drop emptied folders, up to the backup root
+                    if d == backup or any(d.iterdir()):
+                        break
+                    d.rmdir()
+            except OSError:
+                pass
+            say(f"    archive: {rel} -> {dst}" + (" (already there)" if word == "SAME" else ""))
+            if on_done:
+                on_done(p, word, dst, size, mtime_ns)
+            continue
+        if q.exists() and not move_to_backup(q, p):  # back under its name, never over a new file at p
+            say(f"    archive: {rel} kept as {q.name}: a new file is at {p.name}")
+            if on_done:
+                on_done(p, "RENAMED", q, size, mtime_ns)
+        why = {"CONFLICT": "a different file with this name is already there",
+               "SELF": "the archive path is this backup file itself (or is held open by another program)",
+               "BUSY": "the archived copy is held open by another program",
+               "NOSPACE": "not enough free space", "BADCOPY": "archived copy differs from the backup"}.get(word, err)
+        say(f"    archive: kept on backup disk, {rel}: {why}")
+
+
+BACKUP_TAKEN = "a file is already at the backup path"
+
+
+def move_to_backup(src, dst):
+    """Move original src to backup path dst. Never replaces a file already there (an earlier backup
+    with the same relative path): returns False and leaves both files as they are."""
+    # Not shutil.move: it replaces an existing dst (on Windows by falling back to a copy), and a check
+    # before it leaves a window for another process (another root sharing the backup folder) to write
+    # there. Each step below fails by itself when dst exists, however late dst appeared.
+    # src is removed only through remove_verified: what was linked or copied is what gets removed,
+    # and only while dst still is that link or copy. Raises OSError when it cannot tell (both kept).
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            os.rename(src, dst)  # on Windows a rename never replaces
+            return True
+        src_id = file_id(os.stat(src))
+        os.link(src, dst)  # elsewhere rename does replace; a hard link does not
+    except FileExistsError:
+        return False
+    except OSError:  # another volume, or no hard links on this file system: copy below
+        pass
+    else:
+        linked = lambda: file_id(os.stat(dst))[:2] == src_id[:2]
+        if not remove_verified(src, src_id, also=linked):
+            if linked():
+                remove_verified(dst, file_id(os.stat(dst)))  # the extra name just made; src is unchanged
+            raise OSError(f"{src} changed while it was being moved to the backup; left in place")
+        return True
+    try:
+        fo = open(dst, "xb")  # exclusive create: fails if anything is at dst
+    except FileExistsError:
+        return False
+    made = file_id(os.fstat(fo.fileno()))[:2]  # the file this call created (volume, file ID)
+    is_made = lambda: file_id(os.stat(dst))[:2] == made
+    try:
+        with fo:
+            with open(src, "rb") as fi:
+                src_id = file_id(os.fstat(fi.fileno()))
+                shutil.copyfileobj(fi, fo, 8 << 20)
+            fo.flush()
+            # fo stays open: on Windows nobody can replace dst meanwhile (no delete sharing)
+            shutil.copystat(src, dst)
+            if not is_made():
+                raise OSError(f"{dst} was replaced while the backup copy was made; {src} left in place")
+            if os.fstat(fo.fileno()).st_size != src_id[2]:
+                raise OSError(f"backup copy of {src} is incomplete")
+        if not remove_verified(src, src_id, also=is_made):
+            raise OSError(f"{src} or its backup copy changed meanwhile; both left in place")
+    except BaseException:
+        try:  # remove only the copy this call made, never a file put at dst since
+            st = os.stat(dst)
+            if file_id(st)[:2] == made:
+                remove_verified(dst, file_id(st))
+        except OSError:
+            pass
+        raise
+    return True
+
+
+ENCODERS = {"nvenc": "av1_nvenc", "svt": "libsvtav1"}
+# a short real encode of a generated test picture: no video file is read. 320x240 is above the
+# smallest size every encoder takes. A build can list av1_nvenc while the driver or GPU cannot run it.
+PROBE_ARGS = {"nvenc": ["-c:v", "av1_nvenc", "-preset", "p1"], "svt": ["-c:v", "libsvtav1", "-preset", "12"]}
+PROBE_TIMEOUT = 60
+FIX_NVENC = ("update the NVIDIA driver (AV1 NVENC needs an RTX 40 series or newer GPU), "
+             "or use the CPU encoder with --encoder svt")
+FIX_NONE = ("install an ffmpeg build with libsvtav1 (Windows: winget install -e --id Gyan.FFmpeg; "
+            "Linux/WSL: BtbN FFmpeg-Builds; macOS: brew install ffmpeg) and point AV1BATCH_FFDIR at its folder "
+            "if it is not on PATH; for NVENC also update the NVIDIA driver. Check again with --check-encoder")
+
+
+def ffmpeg_list(kind):
+    """ffmpeg's '-encoders' or '-decoders' listing; '' when ffmpeg cannot be run."""
+    try:
+        return subprocess.run([FFMPEG, "-hide_banner", kind], capture_output=True, **TEXT).stdout or ""
+    except OSError:
+        return ""
+
+
+def probe_encoder(name):
+    """(True, '') when a 0.5 s test encode with this encoder works, else (False, the reason)."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi",
+           "-i", "testsrc2=size=320x240:rate=30:duration=0.5", *PROBE_ARGS[name], "-f", "null", "-"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, **TEXT, timeout=PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False, f"test encode gave no result in {PROBE_TIMEOUT} s"
+    except OSError as e:
+        return False, f"cannot run {FFMPEG}: {e}"
+    if r.returncode == 0:
+        return True, ""
+    lines = [l.strip() for l in (r.stderr or "").splitlines() if l.strip()]
+    return False, (" | ".join(lines[-2:]) or f"ffmpeg rc={r.returncode}")[:200]
+
+
+def choose_encoder(choice, test=True):
+    """Pick the encoder: (name, reason, notes). An explicit choice is kept as given (only checked to be in
+    the ffmpeg build, as before). 'auto' test-encodes NVENC, and SVT only if NVENC fails; with test=False
+    (report-only commands) it goes by the build's encoder list, without encoding. Exits with what to do
+    when no usable encoder is found."""
+    listed = ffmpeg_list("-encoders")
+    has = {k: f" {v} " in listed for k, v in ENCODERS.items()}
+    if choice != "auto":
+        if not has[choice]:  # else every file would be recorded as failed
+            sys.exit(f"{FFMPEG} has no {ENCODERS[choice]} encoder; point AV1BATCH_FFDIR at a build that has it.")
+        return choice, "--encoder " + choice + " as given (not test-encoded)", []
+    if not listed:
+        sys.exit(f"Cannot run {FFMPEG}. Fix: {FIX_NONE}.")
+    notes = []
+    for name in ("nvenc", "svt"):
+        if not has[name]:
+            notes.append(f"{ENCODERS[name]}: not in this ffmpeg build")
+            continue
+        if not test:
+            return name, f"auto: {ENCODERS[name]} is in the ffmpeg build (not test-encoded in a report-only run)", notes
+        ok, why = probe_encoder(name)
+        if ok:
+            return name, f"auto: {ENCODERS[name]} test encode OK", notes
+        notes.append(f"{ENCODERS[name]}: test encode failed: {why}")
+    sys.exit("No usable AV1 encoder.\n  " + "\n  ".join(notes) + f"\nFix: {FIX_NONE}.")
+
+
+def fallback_encoder(asked, chosen):
+    """'svt' when auto picked NVENC and the build has libsvtav1: a file whose NVENC encode ends with an ffmpeg error
+    (av1_nvenc on an RTX 4060 refuses 4:2:2 and 4:4:4 sources) is then tried again with SVT. None otherwise:
+    an encoder given with --encoder is used as given."""
+    if asked == "auto" and chosen == "nvenc" and f" {ENCODERS['svt']} " in ffmpeg_list("-encoders"):
+        return "svt"
+    return None
+
+
+FALLBACK_NOTE = "a file NVENC cannot encode is tried again with libsvtav1 (CPU)"
+# the fallback encode is strict (build_cmd strict=True): a source with decode errors fails instead of becoming a
+# shorter output that the checks may pass (they count frames only when the source header gives a frame count)
+STRICT_NOTE = "stops at the first decode error in the source"
+# a failed NVENC encode in a run where auto picked NVENC but the build has no libsvtav1 to try instead
+NO_SVT_HINT = ("this ffmpeg build has no libsvtav1, so the file was not tried with SVT. Check with --check-encoder, "
+               "point AV1BATCH_FFDIR at a build with libsvtav1")
+
+
+def chroma_note(vs):
+    """The note for a source that is not 4:2:0 that SVT has converted, or None. libsvtav1 takes only yuv420p and
+    yuv420p10le, so ffmpeg turns a 4:2:2 or 4:4:4 source into 4:2:0: the output keeps less colour detail.
+    Said only once the output is there (done, or a --try output). No note: a gray source, an unknown format."""
+    pix = vs.get("pix_fmt") or ""
+    if not pix or "420" in pix or pix.startswith(("nv12", "nv21", "p010", "p016", "gray")):
+        return None
+    return (f"note: source pixel format {pix} is not 4:2:0; libsvtav1 encodes 4:2:0 only, "
+            "so the output has less colour detail than the source")
+
+
+def check_encoders():
+    """--check-encoder: test both encoders, say which one a run picks and why, and what to do."""
+    listed = ffmpeg_list("-encoders")
+    print(f"ffmpeg: {FFMPEG}" + ("" if listed else "  (cannot be run)"))
+    works = {}
+    for name, enc in ENCODERS.items():
+        if f" {enc} " not in listed:
+            works[name], msg = False, "not in this ffmpeg build"
+        else:
+            works[name], why = probe_encoder(name)
+            msg = "test encode OK" if works[name] else f"test encode failed: {why}"
+        print(f"  {enc:<10} ({'--encoder ' + name}): {msg}")
+    dav1d = " libdav1d " in ffmpeg_list("-decoders")
+    print(f"  libdav1d   (AV1 decoder used to check outputs): {'present' if dav1d else 'missing'}")
+    if works["nvenc"]:
+        print("auto picks: nvenc (NVIDIA GPU)")
+    elif works["svt"]:
+        print("auto picks: svt (CPU, about 4x slower than NVENC)")
+        if f" {ENCODERS['nvenc']} " in listed:
+            print(f"  for NVENC: {FIX_NVENC}")
+    else:
+        print(f"No usable AV1 encoder. Fix: {FIX_NONE}.")
+    if not dav1d:
+        print("  without libdav1d the output check may fail to decode AV1; use a full ffmpeg build")
+    return 0 if works["nvenc"] or works["svt"] else 1
+
+
+def volume_of(path):
+    """(volume id, free bytes) of the drive holding path, or its nearest existing parent when path does
+    not exist yet; None when it cannot be read (an unmounted drive, a lookup error) or path is None."""
+    if path is None:
+        return None
+    p = Path(path)
+    for q in (p, *p.parents):
+        try:
+            if q.exists():
+                return os.stat(q).st_dev, shutil.disk_usage(q).free
+        except OSError:
+            return None
+    return None
+
+
+def dev_of(path):
+    """(volume id, the existing folder it was read from) for path or its nearest existing parent, following
+    links and junctions, so a folder mounted from another drive reports that drive; None if unreadable."""
+    p = Path(path)
+    for q in (p, *p.parents):
+        try:
+            if q.exists():
+                return os.stat(q).st_dev, q
+        except OSError:
+            return None
+    return None
+
+
+def drive_visible(path):
+    """True when the drive of path (a local_path of a Windows path) is itself reachable here. In WSL an
+    unmounted E: has no /mnt/e mount, and measuring a parent folder would measure another disk."""
+    drive = Path(path.anchor) if os.name == "nt" else Path(*path.parts[:3])
+    return drive.is_dir() and (os.name == "nt" or os.path.ismount(drive))
+
+
+class Space:
+    """What one run did to disk space, kept apart: the logical video reduction (sum of original minus output
+    size), where the originals went, the free-space change expected on each drive from those sizes, and the
+    change observed there (free space at start and end, which also counts any other writes meanwhile).
+    Each path that takes part (the folder of every source and its output, every backup path, the archive) is
+    charged to its own volume, so a folder mounted from another drive (a junction) counts on that drive, and
+    a drive holding several of them counts once. A volume that cannot be read keeps a line of its own,
+    marked not available. Only this run's files are counted, never earlier runs' rows in state.tsv."""
+
+    def __init__(self, places, archive=None):
+        """places: (label, path) pairs whose drives are sampled now, before anything is moved."""
+        self.vols = collections.OrderedDict()  # key -> {"labels", "path", "start"}
+        self.lock = threading.Lock()
+        self.expect = collections.defaultdict(int)
+        self.files = self.src = self.out = self.deleted = self.archived = self.already = self.in_place = 0
+        self.backed = {}  # rel -> (size, volume key of its backup path)
+        self.archive = archive
+        for label, path in places:
+            self.key(path, label)
+        self.archive_key = None
+        if archive:
+            arch = local_path(archive)
+            self.archive_key = self.key(arch, archive) if drive_visible(arch) else self.unknown(archive)
+
+    def unknown(self, label):
+        k = ("?", label)
+        self.vols.setdefault(k, {"labels": [label], "path": None, "start": None})
+        return k
+
+    def key(self, path, label=None, late=False):
+        """Volume key of path (or its nearest existing parent): the volume id, ('?', label) if unreadable.
+        late: first seen after something was written there, so its start free space is not known."""
+        named, label = label is not None, label or str(path)  # only named places add to a drive's label
+        found = dev_of(path)
+        if found is None:
+            return self.unknown(label)
+        dev, q = found
+        v = self.vols.get(dev)
+        if v is None:
+            free = None if late else volume_of(q)
+            self.vols[dev] = {"labels": [label], "path": q, "start": free[1] if free else None}
+        elif named and label not in v["labels"] and len(v["labels"]) < 3:
+            v["labels"].append(label)
+        return dev
+
+    def converted(self, rel, final, size, out_size, backup_path=None, in_place=False):
+        """final: the output, in the source's folder. backup_path: where the original went (None: deleted).
+        in_place: the original stayed at its own path, beside the output."""
+        with self.lock:
+            self.files += 1
+            self.src += size
+            self.out += out_size
+            self.expect[self.key(final.parent)] += size - out_size  # the original left, the output came
+            if in_place:
+                self.expect[self.key(final.parent)] -= size
+                self.in_place += size
+            elif backup_path is None:
+                self.deleted += size
+            else:
+                k = self.key(backup_path)
+                self.expect[k] -= size
+                self.backed[rel] = (size, k)
+
+    def archive_key_of(self, dst):
+        """Volume of an archive destination (a Windows path): a folder inside the archive may be mounted from
+        another drive. Unknown when this system cannot see the archive drive."""
+        arch = local_path(dst)
+        return self.key(arch, late=True) if drive_visible(arch) else self.archive_key or self.unknown(self.archive)
+
+    def archived_one(self, rel, word, dst=None):
+        """The archive step moved the backup of rel on: 'OK' wrote it to the archive at dst, 'SAME' found it
+        there (nothing new written)."""
+        with self.lock:
+            if rel not in self.backed:  # a backup from an earlier run: not this run's to count
+                return
+            size, k = self.backed.pop(rel)
+            self.expect[k] += size
+            if word == "OK":
+                self.archived += size
+                self.expect[self.archive_key_of(dst) if dst else self.archive_key] -= size
+            else:
+                self.already += size
+
+    def report(self, root, backup):
+        """Lines for the end of the run; call after the archive step has finished."""
+        g = lambda b: f"{b / 1e9:.2f} GB"
+        sg = lambda b: ("+" if b >= 0 else "-") + g(abs(b))
+        lines = [f"Space this run ({self.files} file(s) converted; only this run's files are counted):",
+                 f"  video size: {g(self.src)} -> {g(self.out)} ({g(self.src - self.out)} smaller; from file sizes)"]
+        root_key = self.key(root, str(root))
+        where = []
+        if self.deleted:
+            where.append(f"{g(self.deleted)} deleted")
+        kept = sum(sz for sz, _ in self.backed.values())
+        if kept:
+            # a drive that cannot be read is unknown, never taken as "another drive"
+            unknown = lambda k: isinstance(k, tuple) or isinstance(root_key, tuple)
+            same = sum(sz for sz, k in self.backed.values() if not unknown(k) and k == root_key)
+            unk = sum(sz for sz, k in self.backed.values() if unknown(k))
+            other = kept - same - unk
+            if same == kept:
+                tail = " (same drive as the folder: this space is still used)"
+            else:
+                parts = [f"{g(same)} on the folder's drive" if same else "",
+                         f"{g(other)} on another drive" if other else "",
+                         f"{g(unk)} on a drive that could not be identified" if unk else ""]
+                tail = " (" + ", ".join(x for x in parts if x) + ")"
+            where.append(f"{g(kept)} kept in {backup}" + tail)
+        if self.in_place:
+            where.append(f"{g(self.in_place)} left in place (errors reading the source)")
+        if self.archived:
+            where.append(f"{g(self.archived)} moved on to {self.archive}")
+        if self.already:
+            where.append(f"{g(self.already)} already in {self.archive} (only the backup copy was removed)")
+        lines.append("  originals: " + ("; ".join(where) or "none"))
+        for k, v in self.vols.items():
+            e = self.expect.get(k, 0)
+            name = "drive of " + " and ".join(v["labels"])
+            end = volume_of(v["path"]) if v["path"] is not None else None
+            if v["start"] is None or end is None:
+                lines.append(f"  {name}: expected {sg(e)} free from file sizes; observed: not available "
+                             "(drive not reachable from here)")
+                continue
+            t, st = end[1], v["start"]
+            lines.append(f"  {name}: expected {sg(e)} free from file sizes, observed {t / 1e9:.1f} GB free "
+                         f"(was {st / 1e9:.1f} GB, {sg(t - st)}; includes any other writes to that drive)")
+        return lines
+
+
+def lock_path(root):
+    """The lock file of real runs on root (on the local temp disk: flock on /mnt/<drive> is not reliable)."""
+    return os.path.join(tempfile.gettempdir(), f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock")
+
+
+def deleted_dups_in_use(root, work):
+    """Why a report-only search must not write over <work>/duplicates.tsv now, or None. It must not when the report
+    lists copies deleted (a row of six fields or more whose last one is 'deleted', a --delete-dups report) and another
+    run holds the root's lock: that run goes on (#29). Nor when the report is there but cannot be read, or the lock
+    cannot be tested: the report is kept rather than lost (#40), and said apart from the lock being held (#42). Rows
+    are the report's lines as they are in the file, split at LF only, as bytes: a name with another line separator
+    (U+2028) or bytes that are not UTF-8 stay in their row. The lock is taken and let go at once to test it (a run
+    starting in that instant would find it taken), and only when the report lists a deleted copy. Checked once, when
+    the search starts."""
+    report = work / "duplicates.tsv"
+    try:
+        data = report.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"{report} cannot be read ({e}): it is not written over. Make it readable, or move it aside, then " \
+               "search again."
+    rows = (line.rstrip(b"\r").split(b"\t") for line in data.split(b"\n") if not line.startswith(b"#"))
+    if not any(len(f) >= 6 and f[-1].strip() == b"deleted" for f in rows):
+        return None
+    unchecked = lambda e: (f"{report} lists deleted duplicate copies (--delete-dups), and whether another av1batch run "
+                           f"is working on {root} cannot be checked ({e}): it is not written over. Search again when "
+                           f"no run is working on it, or move the report aside.")
+    try:
+        lock = open(lock_path(root), "a")  # "a": the run's lock file is never emptied or written
+    except OSError as e:
+        return unchecked(e)
+    with lock:
+        try:  # an error other than the lock being held (#42): opening, seeking, letting go, all end in one line
+            lock.seek(0)  # the byte a run locks (msvcrt locks from the current position)
+            try:
+                if fcntl:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except (BlockingIOError, PermissionError):  # held: flock says EWOULDBLOCK, msvcrt EACCES
+                return (f"Another av1batch run is working on {root}, and {report} lists deleted duplicate copies "
+                        "(--delete-dups): it is not written over. Search again when that run has ended.")
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            else:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError as e:
+            return unchecked(e)
+    return None
+
+
+def append_fd(path):
+    """A file descriptor that only appends to path, also when several processes write to it at once (two runs
+    started with --detach on one root). On Windows the handle has append access only: a handle a child inherits
+    would otherwise write at its own position, over what another process appended meanwhile."""
+    if os.name != "nt":
+        return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                wintypes.DWORD, wintypes.HANDLE]
+    FILE_APPEND_DATA, SYNCHRONIZE, SHARE_ALL, OPEN_ALWAYS, NORMAL = 0x4, 0x100000, 0x7, 4, 0x80
+    h = k32.CreateFileW(str(path), FILE_APPEND_DATA | SYNCHRONIZE, SHARE_ALL, None, OPEN_ALWAYS, NORMAL, None)
+    if h is None or h == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(h, os.O_APPEND)
+
+
+def detach(root):
+    """--detach: start this same command again in the background, apart from this terminal and session, with its
+    output appended to <root>/.av1batch/run.out, and wait until it says it holds the root's lock and has opened
+    its log (the ready file of the token in DETACHED_ENV), or ends. The arguments go to it as a list, never through a
+    shell, so a path with spaces stays one argument. Returns the exit code: 0 when the run holds the lock and is
+    converting (not that the conversion will succeed); the run's own code when it ended first (another run, no
+    encoder) or finished already; 1 when it did not confirm its start within DETACH_START_SECS."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    work = root / ".av1batch"
+    work.mkdir(parents=True, exist_ok=True)
+    out_path, log = work / "run.out", work / "av1batch.log"
+    while True:  # this run's header in run.out, and its ready file: never an earlier run's
+        token = secrets.token_hex(6)
+        ready = ready_path(work, token)
+        if not os.path.lexists(ready):
+            break
+    cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
+    # the run's output file is UTF-8 whatever the console code page, so file names in any language stay readable
+    env = dict(os.environ, **{DETACHED_ENV: token, "PYTHONIOENCODING": "utf-8"})
+    if os.name == "nt":
+        # its own hidden console: closing this terminal does not end it, Ctrl+C here does not reach it, and
+        # the ffmpeg it starts opens no window. Leaving this terminal's job, where the job allows it, keeps a
+        # job that ends with the terminal from ending the run too
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        tries = [{"creationflags": flags | subprocess.CREATE_BREAKAWAY_FROM_JOB}, {"creationflags": flags}]
+    else:
+        tries = [{"start_new_session": True}]  # setsid: no terminal, so closing it (SIGHUP) does not end the run
+    shown = subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
+    out = append_fd(out_path)
+    try:
+        header = f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} --detach {token}: "
+        os.write(out, f"\n{header}{shown}\n".encode())
+        for i, kw in enumerate(tries):
+            try:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env,
+                                     **kw)
+                break
+            except OSError:
+                if i == len(tries) - 1:
+                    raise
+    finally:
+        os.close(out)
+    awake = ""
+    if sys.platform == "darwin" and shutil.which("caffeinate"):
+        # keeps the Mac from idle sleep until the run ends (-w: then caffeinate ends too)
+        subprocess.Popen(["caffeinate", "-i", "-w", str(p.pid)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        awake = ", caffeinate keeps the Mac awake until it ends"
+    deadline = time.monotonic() + DETACH_START_SECS
+    while True:
+        pid = read_ready(ready)  # the run itself (behind a venv launcher too)
+        rc = p.poll()
+        if pid or rc is not None or time.monotonic() > deadline:
+            break
+        time.sleep(DETACH_POLL_SECS)
+    pid = pid or read_ready(ready)  # it may have started and finished between the two checks
+    if pid:
+        ready.unlink(missing_ok=True)  # made by the run for this token, which no file had before it started
+        if rc is None:
+            say(f"Started in the background: PID {pid}{awake}. It holds the lock on this folder and is converting; "
+                "it keeps going when this terminal or session closes.")
+        else:
+            say(f"The background run (PID {pid}) started and has already finished, exit code {rc}.")
+        say(f"    log:    {log} (this run starts at '=== run start (pid {pid})'; its last line 'Result: ...' "
+            "gives the outcome and exit code)")
+        say(f"    output: {out_path}")
+        if rc is None:
+            say(f"    stop after the current file: create {work / 'STOP'}")
+        return 0 if rc is None else rc
+    if rc is None:
+        say(f"Could not confirm that the background run started: PID {p.pid} has not taken the lock on this folder "
+            f"within {DETACH_START_SECS} s. It may still be starting or stuck; check {out_path} and {log} "
+            f"before starting it again, and end PID {p.pid} if it does not get going.")
+        return 1
+    say(f"The background run ended before it started converting, exit code {rc}. Its output ({out_path}):")
+    lines = detach_output(out_path, header, token)
+    for line in lines[-15:]:
+        say("    " + line)
+    if not lines:
+        say("    (no line of this run found in it; read the file itself)")
+    return rc
+
+
+def ready_path(work, token):
+    """The ready file of a run --detach started, in the root's own state folder."""
+    return work / f"detach-{token}.ready"
+
+
+def read_ready(ready):
+    """The PID in a whole ready file ('<pid>' and a newline), else None (not there yet, or being written)."""
+    try:
+        text = ready.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return int(text) if re.fullmatch(r"\d+\n", text) else None
+
+
+def detach_output(out_path, header, token):
+    """The lines this --detach's run wrote to run.out after its header (found by its token, never an earlier run's),
+    without ffmpeg progress lines. Other runs on this root append to the same file, also after this header (#22): a
+    line of this run is one that starts with its token's tag (Tagged writes whole lines only), and only what follows
+    the tag is its own. The tag elsewhere in a line, as in another run's path, does not count (#40)."""
+    text = out_path.read_bytes().decode("utf-8", errors="replace")
+    at, tag = text.rfind(header), f"[{token}] "
+    lines = []
+    for line in text[at:].split("\n")[1:] if at >= 0 else []:
+        if line.startswith(tag):
+            lines += [l for l in line[len(tag):].split("\r") if l.strip() and not l.strip().startswith("frame=")]
+    return lines
+
+
+class Tagged:
+    """sys.stdout or sys.stderr of a run --detach started, whose output goes to the run.out that other runs on the
+    same root append to as well (#22). Each of its lines starts with '[<token>] ' and goes out whole, in one write,
+    so --detach can tell this run's lines from theirs (detach_output). A line not yet ended waits for its end (#40: a
+    piece of it written at a flush could be cut by another run's line), so ffmpeg's progress line, which ends when
+    the encode does, usually reaches run.out then (a line of this run ended first takes it out with it); one still
+    not ended when the run exits goes out ended with a line end."""
+
+    def __init__(self, stream, token):
+        self.stream, self.tag, self.buf, self.lock = stream, f"[{token}] ", "", threading.RLock()
+        atexit.register(self.end_line)
+
+    def write(self, s):
+        with self.lock:
+            if s.startswith("\r"):  # ffmpeg's progress (run_ffmpeg): it replaces the one just before it, if any (#42)
+                self.buf = re.sub(r"\r    [^\r\n]{110}\Z", "", self.buf)
+            self.buf += s
+            if "\n" in s:
+                self.flush()
+        return len(s)
+
+    def flush(self):
+        with self.lock:
+            lines, end, self.buf = self.buf.rpartition("\n")
+            if end:
+                self.stream.write("".join(self.tag + line + "\n" for line in lines.split("\n")))
+            self.stream.flush()
+
+    def end_line(self):
+        with self.lock:
+            if self.buf:
+                self.write("\n")
+
+    def __getattr__(self, name):  # encoding, reconfigure, fileno, ... of the stream itself
+        return getattr(self.stream, name)
+
+
+class Archiver:
+    """Runs archive_backups in the background, one pass at a time."""
+
+    def __init__(self, backup, archive, on_done=None, guard=None):
+        self.backup, self.archive, self.on_done, self.guard, self.thread = backup, archive, on_done, guard, None
+
+    def start(self):
+        if not self.archive:
+            return
+        self.wait()
+        self.thread = threading.Thread(target=archive_backups, args=(self.backup, self.archive, self.on_done, self.guard),
+                                       daemon=True)
+        self.thread.start()
+
+    def wait(self):
+        if self.thread:
+            self.thread.join()
+            self.thread = None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("root", type=Path, nargs="?")
+    ap.add_argument("--try", dest="trial", type=Path, metavar="FILE",
+                    help="convert only this one file into a new file, by default in a '%s' folder beside it; "
+                         "the original and every other file stay as they are, no state folder is made" % TRIAL_DIR)
+    ap.add_argument("--trial-dir", type=Path, metavar="DIR", help="with --try: where the output goes")
+    ap.add_argument("--encoder", choices=["auto", "nvenc", "svt"], default="auto",
+                    help="auto (default): NVENC if a short test encode works, else SVT (CPU); "
+                         "nvenc or svt: use that one as given, without test or fallback")
+    ap.add_argument("--check-encoder", action="store_true",
+                    help="test-encode a generated picture with NVENC and SVT, say which one a run would use "
+                         "and what to fix, then exit (no folder needed)")
+    ap.add_argument("--cq", type=int, default=38, help="av1_nvenc quality (lower=better/bigger, default 38)")
+    ap.add_argument("--nv-preset-4k", choices=[f"p{i}" for i in range(1, 8)], default="p1",
+                    help="av1_nvenc preset for sources with long side >= 2560 (default p1, p1=fastest)")
+    ap.add_argument("--nv-preset", choices=[f"p{i}" for i in range(1, 8)], default="p2",
+                    help="av1_nvenc preset for smaller sources, FHD and below (default p2)")
+    ap.add_argument("--crf", type=int, default=30, help="libsvtav1 quality (default 30)")
+    ap.add_argument("--preset", type=int, default=6, help="libsvtav1 preset (default 6; 8 is ~2x faster)")
+    ap.add_argument("--max-ratio", type=float, default=0.85,
+                    help="keep original if output/original size is above this (default 0.85)")
+    ap.add_argument("--backup-dir", type=Path, help="where originals go (default: <root>_orig)")
+    ap.add_argument("--delete-original", action="store_true",
+                    help="delete originals instead of moving them (an original to delete is decoded on the CPU, also with "
+                         "nvenc, and if that gives no error, once more with -err_detect explode; it is kept if either "
+                         "gives errors. Damage that gives no error line in either is not caught: README)")
+    ap.add_argument("--delete-vr-original", action="store_true",
+                    help="with --delete-original, delete VR originals too (default: VR originals are moved to backup)")
+    ap.add_argument("--archive-dir", metavar="WINPATH",
+                    help="move backed-up originals on to this Windows folder (e.g. 'E:\\Videos_orig'), "
+                         "in the background while the next file encodes")
+    ap.add_argument("--min-free-gb", type=float, default=30, help="stop when free space would drop below this")
+    ap.add_argument("--limit", type=int, default=0, help="stop after converting N files (skips don't count)")
+    ap.add_argument("--retry-failed", action="store_true")
+    ap.add_argument("--no-hwdec", action="store_true", help="decode on CPU even with nvenc")
+    ap.add_argument("--skip-codec", action="append", metavar="CODEC",
+                    help="leave sources in this codec untouched (default: hevc; 'none' converts all; "
+                         "repeatable or comma-separated)")
+    ap.add_argument("--no-estimate", action="store_true", help="skip the 3x20s sample size estimate")
+    ap.add_argument("--dry-run", action="store_true", help="list what would be converted, change nothing")
+    ap.add_argument("--find-dups", action="store_true",
+                    help="only write the duplicate report (<root>/.av1batch/duplicates.tsv), change nothing")
+    ap.add_argument("--delete-dups", action="store_true",
+                    help="at run start, delete duplicate copies (one copy is kept) and log them")
+    ap.add_argument("--collect-vr", action="store_true",
+                    help="when the last file of a VR group spread over several folders is done, move the group's "
+                         "files into one folder (off by default: files stay where they are)")
+    ap.add_argument("--detach", action="store_true",
+                    help="start the conversion in the background, apart from this terminal and session, and return; "
+                         "prints its PID and where its log and output (<root>/.av1batch/run.out) are. "
+                         "On macOS it also keeps the machine awake until the run ends")
+    args = ap.parse_args()
+    if args.detach and (args.check_encoder or args.trial or args.dry_run or args.find_dups):
+        ap.error("--detach starts a folder conversion in the background; "
+                 "leave out --check-encoder, --try, --dry-run and --find-dups")
+    if args.check_encoder:
+        sys.exit(check_encoders())
+    if args.trial:
+        if args.root is not None:
+            ap.error("--try takes one file; leave out the folder")
+        src = args.trial.resolve()
+        if not src.is_file():
+            ap.error(f"--try: not a file: {args.trial}")
+        out_dir = (args.trial_dir or src.parent / TRIAL_DIR).resolve()
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="replace")
+        # a dry run only reads: the encoder list, no test encode
+        asked = args.encoder
+        args.encoder, why, notes = choose_encoder(args.encoder, test=not args.dry_run)
+        fallback = fallback_encoder(asked, args.encoder)
+        say(f"encoder choice: {why}" + "".join(f"; {n}" for n in notes) + (f"; {FALLBACK_NOTE}" if fallback else ""))
+        no_svt = asked == "auto" and args.encoder == "nvenc" and not fallback
+        sys.exit(trial(args, src, out_dir, dry=args.dry_run, fallback=fallback, no_svt=no_svt))
+    if args.root is None:
+        ap.error("the following arguments are required: root (or --try FILE)")
+    if args.trial_dir:  # a folder run would not leave it out of its input (#47)
+        ap.error("--trial-dir goes with --try FILE only; a folder run does not leave that folder out, so videos in it "
+                 f"under the folder converted are converted (only folders named {TRIAL_DIR} are left out). "
+                 "Leave out --trial-dir, and before a run with --delete-original or --delete-dups move the other videos "
+                 "in that folder out of the folder converted")
+    token = os.environ.pop(DETACHED_ENV, "")  # (not passed on to ffmpeg)
+    # a run --detach started: it has --detach and a token of the form detach() makes. Anything else is ignored: a
+    # run with --detach then starts its own background run, and one without it writes no ready file at all
+    detached = bool(args.detach and DETACH_TOKEN.fullmatch(token))
+    if detached:  # its lines in run.out, which other runs on this root append to as well, carry its token (#22)
+        sys.stdout, sys.stderr = Tagged(sys.stdout, token), Tagged(sys.stderr, token)
+    if args.detach and not detached:
+        if not args.root.is_dir():
+            ap.error(f"--detach: not a folder: {args.root}")
+        sys.exit(detach(args.root.resolve()))
+    report_only = args.dry_run or args.find_dups
+    # report-only runs go by the build's encoder list: no test encode, so they stay quick
+    asked = args.encoder
+    args.encoder, encoder_why, encoder_notes = choose_encoder(args.encoder, test=not report_only)
+    fallback = fallback_encoder(asked, args.encoder)
+    no_svt = asked == "auto" and args.encoder == "nvenc" and not fallback
+    if fallback:
+        encoder_notes.append(FALLBACK_NOTE)
+    if args.archive_dir and not shutil.which("powershell.exe"):
+        sys.exit("--archive-dir needs Windows PowerShell (Windows or WSL); use --backup-dir on other systems.")
+    for stream in (sys.stdout, sys.stderr):  # file names in any language, even on a cp949/cp1252 console
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
+    skip_codecs = {c.strip().lower() for v in (args.skip_codec or ["hevc"]) for c in v.split(",") if c.strip()}
+    skip_codecs.discard("none")
+    root = args.root.resolve()
+    backup = (args.backup_dir or root.with_name(root.name + "_orig")).resolve()
+    if args.archive_dir and same_location(backup, args.archive_dir):
+        sys.exit(f"--archive-dir {args.archive_dir} is the backup folder {backup} itself; the archive step would "
+                 "delete the only copy of each original. Give --archive-dir another folder, or leave it out.")
+    work = root / ".av1batch"
+    if not args.dry_run or args.find_dups or args.delete_dups:  # a plain dry run creates no state folder
+        (work / "logs").mkdir(parents=True, exist_ok=True)
+    state_path = work / "state.tsv"
+    state = load_state(state_path)
+    global RUN_LOG
+    if not report_only:
+        # one real run per root: a second one would delete the first one's temp output as a leftover
+        lock = open(lock_path(root), "w")
+        try:
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            sys.exit(f"Another av1batch run is already working on {root}.")
+        RUN_LOG = work / "av1batch.log"
+        say(f"=== run start (pid {os.getpid()}): {' '.join(sys.argv[1:])}")
+        say(f"    encoder={args.encoder} " + (f"cq={args.cq} preset 4k={args.nv_preset_4k} fhd-and-below={args.nv_preset}" if args.encoder == "nvenc" else f"crf={args.crf} preset={args.preset}")
+            + f" max_ratio={args.max_ratio} skip_codec={','.join(sorted(skip_codecs)) or '-'}")
+        say(f"    encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
+        say(f"    backup_dir={backup}")
+        if detached:  # tell --detach this run holds the lock and has its log
+            ready = ready_path(work, token)
+            try:  # a new file only: an existing file of that name is neither written over nor removed
+                fd = os.open(ready, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+            except OSError as e:
+                say(f"    note: cannot create the --detach start signal {ready}: {e}")
+            else:
+                try:
+                    os.write(fd, f"{os.getpid()}\n".encode())  # one small write; read_ready waits for the newline
+                finally:
+                    os.close(fd)
+
+    try:
+        originals = Originals(work)  # only read here; written when an original moves
+    except (OSError, UnicodeDecodeError) as e:  # it may name originals kept under root: going on could delete them (#44)
+        sys.exit(f"Cannot read {work / ORIGINALS} ({e}); no video, {state_path.name} or {ORIGINALS} was changed. "
+                 "Close what holds it, fix its permissions, or make it UTF-8 text, then run again.")
+    if not report_only:  # a dry run must not touch the temp output of a run in progress
+        for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run (a --try run's are its own)
+            if TRIAL_DIR not in t.relative_to(root).parts[:-1]:
+                t.unlink(missing_ok=True)
+        # files an interrupted run had set aside to check before deleting, and originals an archive conflict
+        # left under another name: the record of where an original is follows it to its name
+        restored = lambda old, new, size, mtime_ns: originals.moved(old, "backup", new, size, mtime_ns)
+        restore_quarantined(root, restored, originals.holds)  # a backup folder under root is restored here (#43)
+        restore_quarantined(backup, restored, originals.holds)
+
+    videos = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
+              and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
+              and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]]
+    # originals kept under root: in this run's backup folder or --archive-dir, or where originals.tsv names one (an
+    # earlier run's backup folder, or where the archive step moved one: #47). Not sources, so --delete-original never
+    # converts and deletes one, and not duplicates (#44)
+    # Also by real path: a junction or link to the backup folder or to a recorded original is the same file, and a
+    # path that cannot be resolved is left out too (each folder resolved once)
+    # compared by Originals.norm: a path given as \\?\C:\... and one given as C:\... are the same place
+
+    def folder_keys(d):
+        """d's keys: d read as the last name of a path ('BK ' read as 'bk'), and d read as the folder of a file in it,
+        as the files under d are read ('bk '). Each test below is made with both, and with 059cf30's test by path
+        parts: a file any of them finds is left out (#44)."""
+        return (os.path.join(Originals.norm(d), ""),
+                os.path.join(os.path.dirname(Originals.norm(os.path.join(d, "x"))), ""))
+    # this run's backup folder, and this run's --archive-dir (#47): the same tests for each
+    held = [backup]
+    arch_win = win_path(args.archive_dir) if args.archive_dir else None
+    if arch_win and re.fullmatch(r"(\\\\[?.]\\)?[A-Za-z]:", arch_win):
+        arch_win += "\\"  # a drive root, which win_path gives as C: (the archive step writes C:\<rel>)
+    if arch_win:
+        arch = Path(local_path(arch_win))
+        try:
+            arch = arch.resolve()
+        except (OSError, RuntimeError):  # (Python 3.8 raises for a folder it may not read): compared as given
+            pass
+        held.append(arch)
+    in_held = [h for h in held if root in h.parents]
+    inside_keys = tuple(kb for h in held for kr, kb in zip(folder_keys(root), folder_keys(h))
+                        if len(kb) > len(kr) and kb.startswith(kr))
+    # (real root, real backup) each way; --backup-dir root or above it: what root holds is input
+    real_keys = [k for h in held for k in zip(folder_keys(os.path.realpath(root)), folder_keys(os.path.realpath(h)))]
+    real_dirs = {}
+
+    def real(p):
+        try:
+            if p.is_symlink():
+                return Originals.norm(os.path.realpath(p))
+            if p.parent not in real_dirs:
+                real_dirs[p.parent] = os.path.realpath(p.parent)
+            return Originals.norm(os.path.join(real_dirs[p.parent], p.name))
+        except (OSError, ValueError):
+            return None
+    # and by the file number of a folder (#48): the same folder by a path the tests above read apart, such as a share
+    # of this PC's disk (\\localhost\C$\x) for C:\x. A folder under root that is this run's backup or archive folder,
+    # and a file whose folder a record names with its name. Each folder read once; a folder that cannot be read, or
+    # whose file system gives no number, is only compared by the tests above
+    held_ids = {i for i in map(folder_id, held) if i}
+    dir_ids = {}
+
+    def dir_id(d):
+        if d not in dir_ids:
+            dir_ids[d] = folder_id(d)
+        return dir_ids[d]
+
+    def same_folder(p):
+        i = dir_id(p.parent)
+        if i and originals.named_in(i, os.path.basename(Originals.norm(p))):
+            return True
+        for d in p.parents:  # root and above: what root holds is input, as for real_keys
+            if d == root:
+                return False
+            if dir_id(d) in held_ids:
+                return True
+        return False
+
+    def kept(p):
+        if (any(h in p.parents for h in in_held) or (inside_keys and Originals.norm(p).startswith(inside_keys))
+                or originals.named(p)):
+            return True
+        r = real(p)
+        return (r is None or r in originals.kept or originals.named_real(r)
+                or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys)
+                or same_folder(p))
+    kept_out = {p for p in videos if kept(p)}
+    if kept_out:
+        videos = [p for p in videos if p not in kept_out]
+        shown = sorted(p.relative_to(root).as_posix() for p in kept_out)
+        say(f"  {len(kept_out)} video file{'s' if len(kept_out) != 1 else ''} left out as kept originals, in {backup} "
+            + (f"or {arch_win} " if arch_win else "")
+            + f"or where {work / ORIGINALS} names one: not converted, not checked for duplicates: "
+            + ", ".join(shown[:3]) + (", ..." if len(shown) > 3 else ""))
+    files = [p for p in videos if p.stat().st_size > MIN_BYTES]
+    # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
+    # handled, and the output of a conversion it records as done (a small source makes a small output)
+    outputs = {Path(rel).with_suffix(".mkv").as_posix() for rel, s in state.items() if s == "done"}
+    earlier_errors = source_error_rows(state_path)  # their output may have another name (kept_output_path)
+    outputs |= {out for _, _, out in earlier_errors.values()}
+    small = sum(1 for p in videos if p.stat().st_size <= MIN_BYTES
+                and state.get(p.relative_to(root).as_posix()) not in FINAL_STATES
+                and p.relative_to(root).as_posix() not in outputs)
+    files.sort(key=lambda p: p.stat().st_size, reverse=True)  # biggest savings first
+    if args.find_dups or args.delete_dups:
+        archive = win_path(args.archive_dir) if args.archive_dir else None
+        # a report-only search (--find-dups, or --dry-run with --delete-dups) rewrites the report
+        why = deleted_dups_in_use(root, work) if report_only else None
+        if why:
+            sys.exit(f"{why} Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
+        gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only, kept)
+        if args.find_dups:
+            return
+        files = [p for p in files if p not in gone]
+
+    todo = []
+    earlier_fail = 0  # left out below; counted in the result line, not in the exit code
+    for p in files:
+        rel = p.relative_to(root).as_posix()
+        s = state.get(rel)
+        if s in FINAL_STATES or (s == "fail" and not args.retry_failed):
+            earlier_fail += s == "fail"
+            continue
+        todo.append(p)
+    todo = vr_groups_first(todo, root, state)
+    total_gb = sum(p.stat().st_size for p in todo) / 1e9
+    if args.dry_run and args.limit:
+        todo = todo[:args.limit]
+    archive = win_path(args.archive_dir) if args.archive_dir else None
+    say(f"{len(todo)} files to process ({total_gb:.0f} GB), encoder={args.encoder}, "
+          f"originals -> {'DELETE' if args.delete_original else backup}"
+          + (f" -> {archive}" if archive else ""))
+    if small:
+        say(f"  {small} video file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out: "
+            "not converted or listed (--try FILE converts one)")
+    if earlier_errors:  # said again on every run, so the note is not lost with an earlier run's output
+        say(f"  {len(earlier_errors)} file{'s' if len(earlier_errors) != 1 else ''} converted in earlier runs from a "
+            "source with errors reading it; play each output before deleting its original:")
+        for rel, (n_err, where, out) in earlier_errors.items():  # where the files were left, as found now
+            found = lambda r: (root / r).is_file()
+            say(f"    {out}{'' if found(out) else ' (not found at this recorded path)'}: "
+                + ("errors reading the source not checked" if n_err is None
+                   else f"{n_err} error line{'s' if n_err != 1 else ''}") + "; original "
+                + ((f"kept at {rel}" if found(rel) else f"not found at its recorded path {rel}") if where == "source"
+                   else f"{rel} kept as a backup (see {ORIGINALS})"))
+    if args.dry_run:
+        say(f"  encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
+        if not args.delete_original or not args.delete_vr_original:
+            rv, bv = volume_of(root), volume_of(backup)
+            if rv and bv and rv[0] == bv[0] and not archive:
+                say(f"  note: {backup} is on the same drive as {root}. Kept originals stay there, so free space"
+                    " drops by each output's size until you delete or move them.")
+        spread = collections.defaultdict(set)
+        for p in files:
+            k = vr_group(p, root)
+            if isinstance(k, tuple) and k[0] == "name":
+                spread[k].add(p.parent)
+        if any(len(d) > 1 for d in spread.values()):
+            say("  VR files of one name in several folders stay where they are"
+                + (" (--collect-vr: gathered into one folder)" if args.collect_vr else " (add --collect-vr to gather them)"))
+        for p in todo:
+            say(f"  {p.stat().st_size / 1e9:7.2f} GB  {p.relative_to(root)}")
+        return
+
+    # free space before anything moves, the archive step included: every folder a source sits in (one may be
+    # a junction to another drive) and every backup path, each sampled once per volume
+    # (a folder inside the archive may also be mounted from another drive)
+    arch_dirs = [(None, local_path(archive + "\\" + p.relative_to(root).as_posix().replace("/", "\\")).parent)
+                 for p in todo] if archive and drive_visible(local_path(archive)) else []
+    space = Space([(str(root), root), (str(backup), backup)]
+                  + [(None, d) for d in sorted({p.parent for p in todo})]
+                  + [(None, d) for d in sorted({(backup / p.relative_to(root)).parent for p in todo})]
+                  + sorted(set(arch_dirs)), archive)
+
+    def archived(path, word, dst, size, mtime_ns):  # the archive step's outcome, from its thread
+        kept = word in ("RENAMED", "RESTORED")  # still in the backup folder, under the name dst
+        rel = originals.moved(path, "backup" if kept else "archive", dst, size, mtime_ns)
+        if rel and not kept:
+            space.archived_one(rel, word, dst)
+    archiver = Archiver(backup, archive, archived, originals.lock)
+    archiver.start()  # backups left from earlier runs
+
+    # VR groups over several folders are gathered into one once their last file has been handled
+    name_dirs = collections.defaultdict(set)
+    for p in files:
+        k = vr_group(p, root)
+        if isinstance(k, tuple) and k[0] == "name":
+            name_dirs[k].add(p.parent)
+    left = collections.Counter(vr_group(p, root) for p in todo)
+
+    def settle(p):
+        k = vr_group(p, root)
+        left[k] -= 1
+        if left[k] == 0 and k in name_dirs:
+            collect_group(root, k, name_dirs[k], state, state_path, kept_here)
+
+    # originals kept at their own path for errors reading the source (earlier runs and this one): not collected
+    kept_here = {r: out for r, (_, where, out) in earlier_errors.items() if where == "source"}
+    if not args.collect_vr:  # opt-in: by default no file is moved to another folder
+        name_dirs.clear()
+    for k, dirs in name_dirs.items():  # groups finished in earlier runs
+        if left[k] == 0 and len(dirs) > 1:
+            collect_group(root, k, dirs, state, state_path, kept_here)
+
+    counts = collections.Counter()  # this run's files: done, skip, fail
+
+    def outcome(rel, status, *a):
+        append_state(state_path, rel, status, *a)
+        counts["done" if status == "done" else "fail" if status == "fail" else "skip"] += 1
+
+    converted = 0
+    source_errors_done = 0  # this run's files converted from a source that gave errors while it was read
+    unchecked_done = 0  # this run's files converted whose encode could not be checked for such errors
+    prev = None
+    for i, src in enumerate(todo, 1):
+        if prev is not None:  # the file before has been handled, whatever its outcome
+            settle(prev)
+            prev = None
+        if args.limit and converted >= args.limit:
+            break
+        if (work / "STOP").exists():
+            (work / "STOP").unlink()
+            say(f"\nStopping: {work / 'STOP'} found.")
+            break
+        prev = src
+        rel = src.relative_to(root).as_posix()  # "/" on every OS: state.tsv keys
+        size = src.stat().st_size
+        say(f"[{i}/{len(todo)}] {rel} ({size / 1e9:.2f} GB)")
+        info = probe(src)
+        vs = main_video(info) if info else None
+        if not vs:
+            say("    skip: cannot read video stream")
+            outcome(rel, "skip_noprobe", size)
+            continue
+        if vs.get("codec_name") == "av1":
+            say("    skip: already AV1")
+            outcome(rel, "skip_av1", size)
+            continue
+        if vs.get("codec_name") in skip_codecs:
+            say(f"    skip: codec {vs.get('codec_name')} excluded by --skip-codec")
+            counts["skip"] += 1
+            continue
+        final = src.with_suffix(".mkv")
+        if final != src and final.exists():
+            say(f"    skip: {final.name} already exists")
+            outcome(rel, "skip_conflict", size)
+            continue
+        vr = is_vr(rel, vs)
+        delete = args.delete_original and (args.delete_vr_original or not vr)
+        if vr:
+            say(f"    VR by {vr}" + ("; its original is kept despite --delete-original"
+                                       if args.delete_original and not delete else ""))
+        if not delete and os.path.lexists(backup / rel):  # checked again at the move; this saves the encode
+            say(f"    FAIL: {BACKUP_TAKEN} ({backup / rel}); move or rename it, then re-run with --retry-failed")
+            outcome(rel, "fail", size, 0, 0, BACKUP_TAKEN)
+            continue
+        free = shutil.disk_usage(src.parent).free
+        if free - size < args.min_free_gb * 1e9:
+            say(f"\nStopping: only {free / 1e9:.0f} GB free on target disk "
+                  f"(need {size / 1e9:.1f} GB + {args.min_free_gb:.0f} GB margin). "
+                  f"Clear {backup} or use --delete-original, then re-run.")
+            break
+
+        if not args.no_estimate:
+            est = estimate_ratio(args, src, info, vs, duration(info, vs))
+            if est is not None and est > args.max_ratio + 0.05:
+                say(f"    keep original: sample estimate {est:.0%} of original")
+                outcome(rel, "skip_ratio", size, 0, 0, f"estimate {est:.3f}")
+                continue
+            if est is not None:
+                say(f"    sample estimate {est:.0%}")
+
+        tmp = src.with_name(src.stem + TMP_SUFFIX)
+        # an original this run deletes or replaces: decoded on the CPU, whose decoder reports damage that the GPU
+        # decoder passes over without a line (#34); such lines keep the original (source_errors)
+        enc_args = args
+        if delete and "-hwaccel" in build_cmd(args, src, tmp, info, vs):
+            enc_args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
+            say("    CPU decode (--delete-original): the GPU decoder passes over some damage")
+        if args.encoder == "nvenc":
+            say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, preset {nv_preset(args, vs)}")
+        else:
+            say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, svt preset {args.preset}")
+
+        log = log_file(work / "logs", rel)
+        t0 = time.time()
+        covers = extract_covers(src, info, work)
+        file_args, used_log = args, log  # the encoder settings and the log of the last attempt
+        try:
+            rc = run_ffmpeg(build_cmd(enc_args, src, tmp, info, vs, covers=covers), log)
+            used_hwdec = "-hwaccel" in build_cmd(enc_args, src, tmp, info, vs)
+            if rc != 0 and used_hwdec:
+                say(f"    ffmpeg rc={rc} with GPU decode, retrying with CPU decode")
+                cpu_args = argparse.Namespace(**{**vars(args), "no_hwdec": True})
+                used_log = log_file(work / "logs", rel, ".cpu.log")
+                rc = run_ffmpeg(build_cmd(cpu_args, src, tmp, info, vs, covers=covers), used_log)
+            if rc != 0 and fallback:
+                # "svt preset N" as the line above has it for a file started with SVT: the progress pane reads it
+                say(f"    ffmpeg rc={rc} with av1_nvenc (see {used_log.name}); "
+                    f"retrying with libsvtav1 (CPU, {STRICT_NOTE}), svt preset {args.preset}")
+                file_args = argparse.Namespace(**{**vars(args), "encoder": fallback})
+                used_log = log_file(work / "logs", rel, ".svt.log")
+                rc = run_ffmpeg(build_cmd(file_args, src, tmp, info, vs, covers=covers, strict=True), used_log)
+        except KeyboardInterrupt:
+            tmp.unlink(missing_ok=True)
+            say("\nInterrupted. Partial output removed; re-run to resume.")
+            sys.exit(130)
+        secs = time.time() - t0
+        for path, _, _ in covers:
+            path.unlink(missing_ok=True)
+
+        if rc != 0 or not tmp.exists():
+            tmp.unlink(missing_ok=True)
+            say(f"    FAIL (ffmpeg rc={rc}), see {used_log}")
+            if no_svt and rc != 0:
+                say(f"    {NO_SVT_HINT}, then re-run with --retry-failed --encoder svt")
+            outcome(rel, "fail", size, 0, secs, f"rc={rc} {tail(used_log)}")
+            continue
+
+        out_size = tmp.stat().st_size
+        try:
+            problem = check_output(file_args, info, vs, tmp)
+        except KeyboardInterrupt:  # during the output check (test decode, frame count)
+            tmp.unlink(missing_ok=True)
+            say("\nInterrupted. Partial output removed; re-run to resume.")
+            sys.exit(130)
+        d_src = duration(info, vs)
+        if problem:
+            tmp.unlink(missing_ok=True)
+            say(f"    FAIL verify: {problem}")
+            outcome(rel, "fail", size, out_size, secs, problem)
+            continue
+
+        ratio = out_size / size
+        if ratio > args.max_ratio:
+            tmp.unlink(missing_ok=True)
+            say(f"    keep original: output would be {ratio:.0%} of original")
+            outcome(rel, "skip_ratio", size, out_size, secs)
+            continue
+
+        # errors reading the source: the output may lack part of it, so its original is neither deleted nor replaced
+        # (or the encode could not be checked for them): it stays at its own path despite --delete-original
+        n_err, first_err, checked = source_errors(used_log)
+        err_log, check_rc, check_secs = used_log, None, None
+        if delete and not n_err and checked:
+            # an original to delete or replace, from an encode with no error reading the source: decoded once more
+            # with -err_detect explode (#37). Its error lines, or a check that did not end with exit code 0 and all of
+            # ffmpeg's messages read, keep the original as the encode's own errors do
+            err_log = log_file(work / "logs", rel, ".check.log")
+            say("    strict check (--delete-original): decoding the video once more on the CPU (-err_detect explode)")
+            t1 = time.time()
+            try:
+                check_rc = run_ffmpeg(strict_check_cmd(src, vs), err_log)
+            except KeyboardInterrupt:
+                tmp.unlink(missing_ok=True)
+                say("\nInterrupted. Partial output removed; re-run to resume.")
+                sys.exit(130)
+            # its time apart from the encode's: secs, and the speed from it, stay the encode's own
+            check_secs = time.time() - t1
+            n_err, first_err, checked = source_errors(err_log)
+            say(f"    strict check: {check_secs:.1f} s, exit code {check_rc}, {n_err} error line"
+                f"{'s' if n_err != 1 else ''}{'' if checked else ' (messages not all read)'}")
+            if checked and check_rc != 0 and not n_err:
+                checked = False  # failed without an error line: not known to be sound
+            else:
+                check_rc = None  # the note tells only that case apart from messages not all read
+        st = src.stat()
+        os.utime(tmp, (st.st_atime, st.st_mtime))
+        # the output's bytes, so --delete-dups can later tell it from another file of its name and size
+        out_hash = md5_file(tmp)
+        flagged = n_err > 0 or not checked
+        why_kept = "errors reading the source" + ("" if n_err else " could not be checked")
+        keep = delete and flagged
+        if keep and final == src:  # an MKV source: the output must not take its name
+            final = kept_output_path(src)
+            if final is None:  # the temp output is a leftover that the next run removes
+                say(f"    FAIL: no free output name beside {src} (its original is kept: {why_kept})")
+                outcome(rel, "fail", size, out_size, secs, f"no free output name; {why_kept}")
+                continue
+        if delete:
+            # commit the output first, so a crash here never loses both files
+            os.replace(tmp, final)
+            if final != src and not keep:
+                try:
+                    src.unlink()
+                except PermissionError:
+                    os.chmod(src, 0o666)  # Windows refuses to delete a read-only file
+                    src.unlink()
+        else:
+            # held until the backup is recorded below: an archive pass already running cannot pick the file up
+            # (and record its move) before the record of the move into the backup is written
+            originals.lock.acquire()
+            try:
+                why = None if move_to_backup(src, backup / rel) else BACKUP_TAKEN
+            except OSError as e:
+                why = f"backup move failed: {e}"
+            if why:
+                originals.lock.release()
+                tmp.unlink(missing_ok=True)
+                say(f"    FAIL: {why} ({backup / rel}); original left in place")
+                outcome(rel, "fail", size, out_size, secs, why)
+                continue
+            try:
+                tmp.rename(final)
+            except OSError as e:
+                # the original is already in the backup: put it back, so a retry finds it where it was
+                # (a re-run deletes the leftover temp output anyway)
+                tmp.unlink(missing_ok=True)
+                try:
+                    restored = move_to_backup(backup / rel, src)
+                except OSError:
+                    restored = False
+                originals.lock.release()
+                why = f"output rename failed: {e}"
+                if restored:
+                    say(f"    FAIL: {why}; original moved back to {src}")
+                    outcome(rel, "fail", size, out_size, secs, why)
+                else:
+                    say(f"    FAIL: {why}; original kept at {backup / rel}, move it back by hand")
+                    outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
+                continue
+        say(f"    output: {final}")
+        if keep:
+            say(f"    original: kept at {src} (not deleted despite --delete-original: {why_kept})")
+            kept_here[rel] = final.relative_to(root).as_posix()
+        else:
+            say(f"    original: {'deleted' if delete else backup / rel}" + (" (VR, kept)" if vr and not delete else ""))
+        space.converted(rel, final, size, out_size, None if delete else backup / rel, in_place=keep)
+        if keep:
+            originals.record(rel, "source", src, size)
+        elif delete:
+            originals.record(rel, "deleted", "", size)
+        else:
+            try:
+                kept_mtime = os.stat(backup / rel).st_mtime_ns  # the archive pass cannot have taken it yet
+            except OSError:
+                kept_mtime = ""  # unreadable: no later step can match it, the record stays as written
+            originals.record(rel, "backup", backup / rel, size, kept_mtime)
+            originals.lock.release()
+            archiver.start()  # moves this backup on while the next file encodes
+        converted += 1
+        speed = (d_src or 0) / secs if secs else 0
+        # video size only: a kept original still takes its space (see the space report at the end)
+        say(f"    done: {size / 1e9:.2f} -> {out_size / 1e9:.2f} GB ({ratio:.0%}), "
+              f"{secs / 60:.1f} min ({speed:.2f}x realtime), video size -{(space.src - space.out) / 1e9:.1f} GB so far")
+        if file_args.encoder == "svt" and chroma_note(vs):  # only now: a skip or a failure keeps the original as it was
+            say(f"    {chroma_note(vs)}")
+        # check_secs before source_errors: SOURCE_ERRORS_ROW wants output= last
+        note = f"out_md5={out_hash}" + (f" check_secs={check_secs:.1f}" if check_secs is not None else "")
+        if flagged:
+            say(f"    {source_errors_note(n_err, first_err, err_log, checked, check_rc)}")
+            source_errors_done += n_err > 0
+            unchecked_done += not n_err
+            note += (f" source_errors={n_err or 'unchecked'} original={'source' if keep else 'backup'} "
+                     f"output={final.relative_to(root).as_posix()}")
+        outcome(rel, "done", size, out_size, secs, note)
+
+    if prev is not None:
+        settle(prev)
+    if archiver.thread:
+        say(f"Waiting for the move to {archive} to finish...")
+        archiver.wait()
+    say("")
+    for line in space.report(root, backup):
+        say(line)
+    say(f"Finished. Video size -{(space.src - space.out) / 1e9:.1f} GB this run (not the same as free space: "
+        f"see above). State: {state_path}")
+    code = FAILED_EXIT if counts["fail"] else SOURCE_ERRORS_EXIT if source_errors_done or unchecked_done else 0
+    left = len(todo) - sum(counts.values())
+    n, k, m = source_errors_done, unchecked_done, len(earlier_errors)
+    notes = ([f"{earlier_fail} failed in earlier runs, not retried: add --retry-failed"] if earlier_fail else []) \
+        + ([f"{n} converted from a source with errors reading it, original{'s' if n != 1 else ''} kept"] if n else []) \
+        + ([f"{k} converted without a check for errors reading the source, original{'s' if k != 1 else ''} kept"]
+           if k else []) \
+        + ([f"{m} converted in earlier runs from a source with errors reading it, listed at the start"] if m else []) \
+        + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else [])
+    say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
+        + (f", {left} not started" if left else "")
+        + (f" ({'; '.join(notes)})" if notes else "")
+        + f"; exit code {code}" + (" (see the FAIL lines above)" if code == FAILED_EXIT
+                                   else " (see the 'errors reading the source' notes above)" if code else ""))
+    if code:
+        sys.exit(code)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:  # at any other moment (probe, sample estimate, the move); a re-run resumes
+        print("\nInterrupted.", flush=True)
+        sys.exit(130)
