@@ -38,8 +38,8 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   a junction straight to a folder inside the backup or archive folder, also with a drive path and a share mixed and no record row: the folders above its real location are compared by number, up to the root).
   It says so at its start (`N video file(s) left out as kept originals, ...: <first names>`).
   Such a file is not converted, not deleted by `--delete-original`, never chosen as a copy to delete by `--find-dups` or `--delete-dups`,
-  and not moved by `--collect-vr` (`collect: <file> left in place: ...`; the target folder of the rest of its group is chosen as before,
-  and a group whose target holds only such files is not gathered: `collect: <name> not gathered: ...`)
+  and not moved by `--collect-vr`: a VR group with such a file is not gathered at all (`collect: <name> not gathered: ...`),
+  as gathering the rest could pick another target folder and move other files
   (nor an output `state.tsv` finds in such a place for a file converted twice).
   Exception: with `--backup-dir` (or `--archive-dir`) the root itself or a folder above it, plain input under the root is not left out.
   Windows paths are compared with `\\?\C:\...`, `\\.\C:\...` and `\\?\UNC\...` taken as `C:\...` and `\\server\...`, so writing one side that way changes nothing;
@@ -50,11 +50,13 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   with the root written plainly, giving `BK` or `BK ` leaves out `BK`, `BK ` and `BK..`; with the root written `\\?\...`, giving `BK ` leaves out `BK` too, giving `BK` leaves out `BK` only.
   A single trailing dot (`BK.`) is compared as `BK`.
   One folder written as `C:\...` and as a share of the same PC (`\\localhost\C$\...`) is found by the folder's file number (checked with
-  `\\localhost\C$`); a folder whose number cannot be read gets the path tests only, except in a run that deletes:
-  `--delete-original` and `--delete-dups` leave out a video whose folder cannot be told by number from the backup or archive folder or a recorded
+  `\\localhost\C$`); a folder whose number cannot be read gets the path tests only, except in a run that changes files
+  (a run that backs up, `--delete-original`, `--delete-dups`), which leaves out a video whose folder cannot be told by number from the backup or archive folder or a recorded
   folder of its name (one side unreadable, one volume numbered by one path and 0 by the other, or 0 on both when one is read by a drive path and
-  the other by a share), and say so in one line (`N video file(s) left out: cannot tell whether its folder is <folder>, where originals are kept: ...`,
-  with `or N other folder(s)` when there are more); `--dry-run` and `--find-dups` do not show it. `--collect-vr` does not move such a video either, in any run.
+  the other by a share), and says so in one line (`N video file(s) left out: cannot tell whether its folder is <folder>, where originals are kept: ...`,
+  with `or N other folder(s) (one named for each file)` when there are more: one folder counted for each video); `--dry-run` and `--find-dups` do not show it.
+  `--collect-vr` does not gather the VR group of such a video. A share folder that is not found is missing only if the share's root answers when asked again;
+  a network path or share name error (WinError 53, 67) always counts as unreadable.
   If this run's backup or archive folder cannot be read, every video in the subfolders of the root may be left out this way (videos directly in the root
   are compared with the record only): tell the user that the run then converts next to nothing, and to write the paths one way and run again.
   A missing folder, another volume, and folders read by one kind of path with no numbers on either side are told apart by path, as before.

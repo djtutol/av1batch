@@ -1,0 +1,208 @@
+"""PR #55 review 2: the invariant of #52's fix, over combinations instead of one case at a time.
+
+    The fix never deletes or moves a file that main (f934484, before #52) did not delete or move.
+
+Each combination builds one synthetic tree twice and runs main()'s two versions on it in this process: main's script as
+it was (tests/reference/av1batch_f934484.py, byte for byte) and the script now. No ffmpeg: every file is skipped by
+--skip-codec h264, so what a version would convert (and, with --delete-original, delete) is the list it picks to
+process (vr_groups_first's result), and what it deletes or moves (--delete-dups, --collect-vr) is read from the tree.
+The fix's list must be within main's, and the files it took away from their paths within main's.
+
+Axes: how root, --backup-dir and the paths originals.tsv records are written (drive C:\\, its \\\\?\\ form, this PC's
+administrative share \\\\localhost\\C$, its \\\\?\\UNC form; drive only where the share does not reach the temp
+folder), no folder numbers (st_ino 0), the share failing (from the first reading, after two readings, with a network
+error number, only at the recorded folders, or no access there), a record or none, the backup folder (inside root,
+outside it, a missing one, the default) and the options. A fixed seed picks CI's sample; AV1BATCH_INVARIANT_N picks
+more (all: every combination). A violation names its combination.
+"""
+import contextlib, hashlib, importlib.util, io, itertools, os, random, re, shutil, sys, tempfile, unittest
+from pathlib import Path
+from stat import S_ISDIR
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from test_file_loss import av1batch, fake_probe, fake_run, reading_a_folder_number, share_of, share_reaches  # noqa
+
+REFERENCE = HERE / "reference" / "av1batch_f934484.py"  # main's script before #52, unchanged
+
+
+def load_reference():
+    spec = importlib.util.spec_from_file_location("av1batch_f934484", REFERENCE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+FORMS = ("drive", "ext", "share", "longshare")
+FAULTS = ("none", "down", "after2", "after2-53", "folders", "denied")
+BACKUPS = ("inside", "outside", "missing", "default")
+OPTIONS = (("--delete-original",), ("--delete-dups",), ("--delete-original", "--delete-vr-original"),
+           ("--collect-vr",), ("--collect-vr", "--delete-dups"), ())
+P = "ABC-123-p{}.mp4"
+# VR group ABC-123: (the part recorded in VR\A beside part 3, the parts in VR\B). The second is review 2's finding 2,
+# where VR\A and VR\B hold two each once the recorded part is kept
+LAYOUTS = {"rec5": (5, (1, 2, 4)), "rec1": (1, (2, 4))}
+
+
+def spell(p, form):
+    """p (a drive path) as written in one form."""
+    if form == "ext":
+        return Path("\\\\?\\" + str(p))
+    if form in ("share", "longshare"):
+        return share_of(p, "long" if form == "longshare" else "plain")
+    return Path(p)
+
+
+def norm_share(p):
+    """A share path as compared (\\\\server\\share\\x, case folded), or None for any other path."""
+    s = os.path.normcase(os.fspath(p)).rstrip("\\")
+    if s.startswith("\\\\?\\unc\\"):
+        s = "\\\\" + s[8:]
+    return s if re.match(r"\\\\[^?.\\][^\\]*\\[^\\]+", s) else None
+
+
+def blob(tag, n=3000):
+    """Distinct bytes for one file, above the floor the runs here use (MIN_BYTES 1000)."""
+    return (hashlib.sha256(tag.encode()).digest() * (n // 32 + 1))[:n]
+
+
+class Combo:
+    def __init__(self, layout, root_form, backup_form, ledger_form, zero, fault, ledger, backup, options):
+        self.layout, self.root_form, self.backup_form, self.ledger_form = layout, root_form, backup_form, ledger_form
+        self.zero, self.fault, self.ledger, self.backup, self.options = zero, fault, ledger, backup, options
+
+    def __str__(self):
+        return (f"vr={self.layout} root={self.root_form} backup-dir={self.backup_form}({self.backup}) records={self.ledger_form}"
+                f"{'' if self.ledger else '(none)'} zero={self.zero} fault={self.fault} "
+                f"options={' '.join(self.options) or '(backup run)'}")
+
+    def build(self, base):
+        """The tree, as an earlier run with the backup folder V\\BK and one with V\\VR\\A would have left it."""
+        v = base / "V"
+        rec, in_b = LAYOUTS[self.layout]
+        files = {"a.mp4": "a", "x.mp4": "orig-a", "BK/a.mp4": "orig-a", "sub/b.mp4": "b", "VR/other.mp4": "orig-part",
+                 "VR/A/" + P.format(rec): "orig-part", "VR/A/" + P.format(3): "p3"}
+        files.update({"VR/B/" + P.format(n): f"p{n}" for n in in_b})
+        for rel, tag in files.items():
+            (v / rel).parent.mkdir(parents=True, exist_ok=True)
+            (v / rel).write_bytes(blob(tag))
+        if self.ledger:
+            (v / ".av1batch").mkdir()
+            rows = [("a.mp4", v / "BK" / "a.mp4"), (P.format(rec), v / "VR" / "A" / P.format(rec))]
+            (v / ".av1batch" / "originals.tsv").write_text(
+                "".join(f"{rel}\tbackup\t{spell(p, self.ledger_form)}\t{p.stat().st_size}\t{p.stat().st_mtime_ns}\n"
+                        for rel, p in rows), encoding="utf-8")
+        if self.backup == "outside":
+            (base / "OUT").mkdir()
+        argv = [spell(v, self.root_form)]
+        if self.backup != "default":
+            argv += ["--backup-dir", spell(v / "BK" if self.backup == "inside" else base / "OUT", self.backup_form)]
+        return v, argv + ["--skip-codec", "h264", *self.options]
+
+    def stat(self, recorded):
+        """os.stat with this combination's faults, where the script reads a folder's number only."""
+        real_stat, reads = os.stat, [0]
+        recorded = {norm_share(spell(p, "share")) for p in recorded}
+
+        def stat(p, *a, **kw):
+            if reading_a_folder_number():
+                s = norm_share(p)
+                if s and self.fault != "none":
+                    down = {"down": True, "folders": s in recorded, "denied": s in recorded}.get(self.fault)
+                    if down is None:  # after2, after2-53: the first two readings by the share answer
+                        reads[0] += 1
+                        down = reads[0] > 2
+                    if down:
+                        if self.fault == "denied":
+                            raise PermissionError(13, "Access is denied", os.fspath(p))
+                        if self.fault == "after2-53":
+                            raise OSError(0, "The network path was not found", os.fspath(p), 53)
+                        raise FileNotFoundError(2, "The system cannot find the path specified", os.fspath(p))
+                st = real_stat(p, *a, **kw)
+                if self.zero and S_ISDIR(st.st_mode):
+                    st = os.stat_result((st.st_mode, 0, st.st_dev) + tuple(st)[3:10])
+                return st
+            return real_stat(p, *a, **kw)
+        return stat
+
+
+def snapshot(base):
+    """rel path -> SHA-256 of every file under base (links not followed), the script's own folder left out."""
+    out = {}
+    for d, dirs, names in os.walk(base):
+        dirs[:] = [n for n in dirs if n != ".av1batch" and not os.path.islink(os.path.join(d, n))]
+        for n in names:
+            p = os.path.join(d, n)
+            with open(p, "rb") as f:
+                out[os.path.relpath(p, base).replace(os.sep, "/")] = hashlib.sha256(f.read()).hexdigest()
+    return out
+
+
+def run(mod, combo, base):
+    """(paths picked to process, paths taken away or changed) of one version on a fresh tree at base."""
+    v, argv = combo.build(base)
+    before = snapshot(base)
+    picked = []
+    real_first = mod.vr_groups_first
+
+    def first(files, root, state):
+        todo = real_first(files, root, state)
+        picked.extend(p.relative_to(root).as_posix() for p in todo)
+        return todo
+    out = io.StringIO()
+    with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv), "--encoder", "svt", "--no-estimate",
+                                         "--min-free-gb", "0"]), \
+            mock.patch.object(mod.subprocess, "run", fake_run), mock.patch.object(mod, "probe", fake_probe), \
+            mock.patch.object(mod, "run_ffmpeg", lambda *a: 1), mock.patch.object(mod, "extract_covers", lambda *a: []), \
+            mock.patch.object(mod, "decode_errors", lambda *a: None), mock.patch.object(mod, "MIN_BYTES", 1000), \
+            mock.patch.object(mod, "vr_groups_first", first), \
+            mock.patch.object(mod.os, "stat", combo.stat([v / "BK", v / "VR" / "A"])), \
+            contextlib.redirect_stdout(out):
+        try:
+            mod.main()
+        except SystemExit:
+            pass
+        finally:
+            mod.RUN_LOG = None
+    after = snapshot(base)
+    taken = {p for p in before if after.get(p) != before[p]}
+    return set(picked), taken, out.getvalue()
+
+
+def combos():
+    forms = FORMS if share_reaches(Path(tempfile.gettempdir()).resolve()) else ("drive",)
+    return [Combo(*c) for c in itertools.product(LAYOUTS, forms, forms, forms, (False, True), FAULTS, (True, False), BACKUPS,
+                                                 OPTIONS)]
+
+
+class FixDoesNoMoreThanMain(unittest.TestCase):
+    SAMPLE = 72  # CI's share of the combinations, picked with a fixed seed
+
+    def test_fix_deletes_and_moves_no_file_main_does_not(self):
+        everything = combos()
+        n = os.environ.get("AV1BATCH_INVARIANT_N", str(self.SAMPLE))
+        chosen = everything if n == "all" else random.Random(52).sample(everything, min(int(n), len(everything)))
+        ref = load_reference()
+        tmp = Path(tempfile.mkdtemp(prefix="av1batch-inv-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        violations, failed = [], []
+        for i, combo in enumerate(chosen):
+            try:
+                main_picked, main_taken, _ = run(ref, combo, tmp / f"{i}m")
+            except Exception as e:  # main's own errors: not compared, counted below
+                failed.append(f"{combo}: main raised {e!r}")
+                continue
+            picked, taken, out = run(av1batch, combo, tmp / f"{i}f")
+            more = sorted(picked - main_picked), sorted(taken - main_taken)
+            if any(more):
+                violations.append(f"{combo}\n    picked beyond main: {more[0]}\n    deleted or moved beyond main: "
+                                  f"{more[1]}\n{out}")
+        sys.stderr.write(f"\ninvariant: {len(chosen)} combinations of {len(everything)}, {len(violations)} "
+                         f"violations, {len(failed)} where main raised\n")
+        self.assertEqual(violations, [], "\n".join(violations[:5]))
+        self.assertLess(len(failed), max(1, len(chosen) // 10), "\n".join(failed[:5]))
+
+
+if __name__ == "__main__":
+    unittest.main()
