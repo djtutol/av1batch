@@ -8,14 +8,21 @@ it was (tests/reference/av1batch_f934484.py, byte for byte) and the script now. 
 process (vr_groups_first's result), and what it deletes or moves (--delete-dups, --collect-vr) is read from the tree.
 The files the fix took away from their paths must be within main's, and its list within main's list and the files
 main took away (a file main deleted as a copy may be one the fix keeps, as it leaves the other copy out, and
-processes: review 3).
+processes: review 3). And where the records give 8.3 short names (#56), the fix does no more, by the same rule, than
+where they give the same files' long names: the combination is run a third time with long names, on Windows. (It may
+do less: a short name such as ABC-12~1.MP4 recurs in other folders, and a folder that cannot be told from the recorded
+one leaves such a file out too.) And a run with --delete-dups that leaves any file out for safety deletes nothing
+(PR #60 review 2: 'delete-dups: skipped this run').
 
 Axes: the VR layout (LAYOUTS: which file the record names, a part of the group or a video outside it with a
 part's bytes), how root, --backup-dir and the paths originals.tsv records are written (drive C:\\, its \\\\?\\ form, this PC's
 administrative share \\\\localhost\\C$, its \\\\?\\UNC form; drive only where the share does not reach the temp
-folder), no folder numbers (st_ino 0), the share failing (from the first reading, after two readings, with a network
+folder), an earlier conversion or none, the file names the records give (as they are, or each file's 8.3 short name where its volume gives one: #56),
+no folder numbers (st_ino 0), the share failing (from the first reading, after two readings, with a network
 error number, only at the recorded folders, or no access there), a record or none, the backup folder (inside root,
-outside it, a missing one, the default) and the options. A fixed seed picks CI's sample (16 of its 72 from focused(), review 3's case);
+outside it, a missing one, the default) and the options. A fixed seed picks CI's sample (of its 72, 16 from focused(), review 3's case, and 16
+from focused_history(): an earlier conversion, a done row in state.tsv with its output and its original in the backup
+folder, whose bytes x.mp4 and the recorded BK\\a.mp4 have, PR #60 review 1's case);
 AV1BATCH_INVARIANT_N picks a plain sample of N (all: every combination), AV1BATCH_INVARIANT_SEED its seed. A violation names its combination.
 """
 import contextlib, hashlib, importlib.util, io, itertools, os, random, re, shutil, sys, tempfile, unittest
@@ -25,7 +32,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from test_file_loss import av1batch, fake_probe, fake_run, reading_a_folder_number, share_of, share_reaches  # noqa
+from test_file_loss import av1batch, fake_probe, fake_run, reading_a_folder_number, share_of, share_reaches, short_of  # noqa
 
 REFERENCE = HERE / "reference" / "av1batch_f934484.py"  # main's script before #52, unchanged
 
@@ -40,6 +47,7 @@ def load_reference():
 FORMS = ("drive", "ext", "share", "longshare")
 FAULTS = ("none", "down", "after2", "after2-53", "folders", "denied")
 BACKUPS = ("inside", "outside", "missing", "default")
+NAMES = ("long", "short")  # the file names the records give: as they are, or each file's 8.3 short name (#56)
 OPTIONS = (("--delete-original",), ("--delete-dups",), ("--delete-original", "--delete-vr-original"),
            ("--collect-vr",), ("--collect-vr", "--delete-dups"), ())
 P = "ABC-123-p{}.mp4"
@@ -72,18 +80,25 @@ def blob(tag, n=3000):
     return (hashlib.sha256(tag.encode()).digest() * (n // 32 + 1))[:n]
 
 
+KEYS = ("layout", "root_form", "backup_form", "ledger_form", "zero", "fault", "ledger", "backup", "options", "names",
+        "history")
+
+
 class Combo:
-    def __init__(self, layout, root_form, backup_form, ledger_form, zero, fault, ledger, backup, options):
+    def __init__(self, layout, root_form, backup_form, ledger_form, zero, fault, ledger, backup, options, names="long",
+                 history=False):
         self.layout, self.root_form, self.backup_form, self.ledger_form = layout, root_form, backup_form, ledger_form
         self.zero, self.fault, self.ledger, self.backup, self.options = zero, fault, ledger, backup, options
+        self.names, self.history = names, history
 
     def __str__(self):
         return (f"vr={self.layout} root={self.root_form} backup-dir={self.backup_form}({self.backup}) records={self.ledger_form}"
-                f"{'' if self.ledger else '(none)'} zero={self.zero} fault={self.fault} "
-                f"options={' '.join(self.options) or '(backup run)'}")
+                f"{'' if self.ledger else '(none)'} names={self.names} zero={self.zero} fault={self.fault} "
+                f"options={' '.join(self.options) or '(backup run)'}{' history' if self.history else ''}")
 
     def build(self, base):
-        """The tree, as an earlier run with the backup folder V\\BK and one with V\\VR\\A would have left it."""
+        """The tree, as an earlier run with the backup folder V\\BK and one with V\\VR\\A would have left it, the paths
+        of the files the records name (as snapshot() names them), and the argument list."""
         v = base / "V"
         rec, in_b, recorded = LAYOUTS[self.layout]
         files = {"a.mp4": "a", "x.mp4": "orig-a", "BK/a.mp4": "orig-a", "sub/b.mp4": "b", "VR/other.mp4": "orig-part",
@@ -96,15 +111,27 @@ class Combo:
             (v / ".av1batch").mkdir()
             rows = [("a.mp4", v / "BK" / "a.mp4"), (P.format(rec), v / "VR" / "A" / P.format(rec)) if recorded == "part"
                     else ("other.mp4", v / "VR" / "other.mp4")]
+            name = lambda p: (self.names == "short" and short_of(p)) or p.name  # the long name where it has no other
             (v / ".av1batch" / "originals.tsv").write_text(
-                "".join(f"{rel}\tbackup\t{spell(p, self.ledger_form)}\t{p.stat().st_size}\t{p.stat().st_mtime_ns}\n"
-                        for rel, p in rows), encoding="utf-8")
+                "".join(f"{rel}\tbackup\t{spell(p.parent, self.ledger_form) / name(p)}\t{p.stat().st_size}\t"
+                        f"{p.stat().st_mtime_ns}\n" for rel, p in rows), encoding="utf-8")
         if self.backup == "outside":
             (base / "OUT").mkdir()
+        if self.history:  # an earlier conversion of D\x.mp4 from x.mp4's bytes (PR #60 review 1): done, output, original
+            (v / ".av1batch").mkdir(exist_ok=True)
+            (v / ".av1batch" / "state.tsv").write_text(f"D/x.mp4\tdone\t{len(blob('orig-a'))}\t3000\t1.0\t1\t\n",
+                                                      encoding="utf-8")
+            (v / "D").mkdir()
+            (v / "D" / "x.mkv").write_bytes(blob("out-x"))
+            kept_in = {"inside": v / "BK", "outside": base / "OUT", "default": base / "V_orig"}.get(self.backup)
+            if kept_in:  # the original in this run's backup folder ('missing': no folder, no original)
+                (kept_in / "D").mkdir(parents=True, exist_ok=True)
+                (kept_in / "D" / "x.mp4").write_bytes(blob("orig-a"))
         argv = [spell(v, self.root_form)]
         if self.backup != "default":
             argv += ["--backup-dir", spell(v / "BK" if self.backup == "inside" else base / "OUT", self.backup_form)]
-        return v, argv + ["--skip-codec", "h264", *self.options]
+        named = {"V/" + p.relative_to(v).as_posix() for _, p in rows} if self.ledger else set()
+        return v, named, argv + ["--skip-codec", "h264", *self.options]
 
     def stat(self, recorded):
         """os.stat with this combination's faults, where the script reads a folder's number only."""
@@ -146,8 +173,9 @@ def snapshot(base):
 
 
 def run(mod, combo, base):
-    """(paths picked to process, paths taken away or changed) of one version on a fresh tree at base."""
-    v, argv = combo.build(base)
+    """(paths picked to process, paths taken away or changed, the files the records name, output) of one version on a
+    fresh tree at base."""
+    v, recorded, argv = combo.build(base)
     before = snapshot(base)
     picked = []
     real_first = mod.vr_groups_first
@@ -173,13 +201,13 @@ def run(mod, combo, base):
             mod.RUN_LOG = None
     after = snapshot(base)
     taken = {p for p in before if after.get(p) != before[p]}
-    return set(picked), taken, out.getvalue()
+    return set(picked), taken, recorded, out.getvalue()
 
 
 def combos():
     forms = FORMS if share_reaches(Path(tempfile.gettempdir()).resolve()) else ("drive",)
     return [Combo(*c) for c in itertools.product(LAYOUTS, forms, forms, forms, (False, True), FAULTS, (True, False), BACKUPS,
-                                                 OPTIONS)]
+                                                 OPTIONS, NAMES, (False, True))]
 
 
 def focused(c):
@@ -188,8 +216,17 @@ def focused(c):
     return c.layout == "other1" and "--collect-vr" in c.options and "--delete-dups" in c.options
 
 
+def focused_history(c):
+    """PR #60 review 1's case: an earlier conversion whose original has the bytes of x.mp4 and of the recorded BK\\a.mp4,
+    in a run that deletes copies with a record."""
+    return c.history and c.ledger and "--delete-dups" in c.options
+
+
+FOCUSED = (focused, focused_history)
+
+
 class FixDoesNoMoreThanMain(unittest.TestCase):
-    SAMPLE, FOCUS = 72, 16  # CI's share of the combinations, picked with a fixed seed: FOCUS of them focused()
+    SAMPLE, FOCUS = 72, 16  # CI's share of the combinations, picked with a fixed seed: FOCUS of them from each focused()
 
     def test_fix_deletes_and_moves_no_file_main_does_not(self):
         everything = combos()
@@ -200,24 +237,39 @@ class FixDoesNoMoreThanMain(unittest.TestCase):
         elif n:  # a plain sample of n
             chosen = pick.sample(everything, min(int(n), len(everything)))
         else:
-            focus = [c for c in everything if focused(c)]
-            chosen = pick.sample(focus, min(self.FOCUS, len(focus)))
-            chosen += pick.sample([c for c in everything if not focused(c)], self.SAMPLE - len(chosen))
+            chosen = []
+            for f in FOCUSED:
+                focus = [c for c in everything if f(c) and c not in chosen]
+                chosen += pick.sample(focus, min(self.FOCUS, len(focus)))
+            chosen += pick.sample([c for c in everything if not any(f(c) for f in FOCUSED)], self.SAMPLE - len(chosen))
         ref = load_reference()
         tmp = Path(tempfile.mkdtemp(prefix="av1batch-inv-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         violations, failed = [], []
         for i, combo in enumerate(chosen):
             try:
-                main_picked, main_taken, _ = run(ref, combo, tmp / f"{i}m")
+                main_picked, main_taken, _, _ = run(ref, combo, tmp / f"{i}m")
             except Exception as e:  # main's own errors: not compared, counted below
                 failed.append(f"{combo}: main raised {e!r}")
                 continue
-            picked, taken, out = run(av1batch, combo, tmp / f"{i}f")
+            picked, taken, recorded, out = run(av1batch, combo, tmp / f"{i}f")
             more = sorted(picked - main_picked - main_taken), sorted(taken - main_taken)
             if any(more):
                 violations.append(f"{combo}\n    picked beyond main: {more[0]}\n    deleted or moved beyond main: "
                                   f"{more[1]}\n{out}")
+            # a run that leaves any file out for safety deletes no copy (#56, PR #60 review 2) and, as nothing is
+            # converted here and it gathers no VR group, takes no file from its path
+            held = "left out as kept originals" in out or "left out: cannot tell" in out
+            if "--delete-dups" in combo.options and held and (taken or "dup: deleted" in out
+                                                               or "delete-dups: skipped this run" not in out):
+                violations.append(f"{combo}\n    a file left out, yet copies deleted or no skip: {sorted(taken)}\n{out}")
+            if combo.names == "short" and combo.ledger and os.name == "nt":
+                long = Combo(**{**{k: getattr(combo, k) for k in KEYS}, "names": "long"})
+                long_picked, long_taken, _, _ = run(av1batch, long, tmp / f"{i}l")
+                beyond = sorted(picked - long_picked - long_taken), sorted(taken - long_taken)
+                if any(beyond):
+                    violations.append(f"{combo}\n    picked beyond long names: {beyond[0]}\n    deleted or moved beyond "
+                                      f"long names: {beyond[1]}\n{out}")
         sys.stderr.write(f"\ninvariant: {len(chosen)} combinations of {len(everything)}, {len(violations)} "
                          f"violations, {len(failed)} where main raised\n")
         self.assertEqual(violations, [], "\n".join(violations[:5]))

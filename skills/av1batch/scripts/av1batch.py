@@ -305,6 +305,14 @@ class Originals:
             self.named_ids[name] = {i for i in ids if isinstance(i, tuple) and i[1]}
         return folder in self.named_ids[name]
 
+    def short_names(self):
+        """The recorded file names shaped like a Windows 8.3 short name (a '~' and a digit, as LONGVI~1.MP4), as norm
+        gives them (#56). Empty elsewhere than Windows, where a name is only itself."""
+        if not hasattr(self, "shorts"):
+            self.shorts = frozenset(n for n in map(os.path.basename, self.kept) if SHORT_SHAPE.search(n)) \
+                if os.name == "nt" else frozenset()
+        return self.shorts
+
     def unsure_in(self, folder, name, share=False):
         """A recorded folder of a file called name, as a file in it is opened, that folder (a folder_stat result, of a
         folder holding such a file, read by a share when share) can be neither told from nor matched to by file number
@@ -395,6 +403,28 @@ def file_folder(path):
             s = "\\\\?\\" + s
     d = s.rpartition("\\")[0]
     return d + "\\" if d.endswith(":") else d
+
+
+SHORT_SHAPE = re.compile(r"~\d")  # in a recorded name: it may be a file's 8.3 short name (#56)
+
+
+def short_name(path):
+    """The 8.3 short name of the file at path, as Windows gives it (GetShortPathNameW, by the path as file_folder
+    reads it): the file's own name when it has no other (8.3 names off on its volume, or a name that is already one).
+    None when it cannot be read. Elsewhere than Windows, the name itself."""
+    name = os.path.basename(str(path))
+    if os.name != "nt":
+        return name
+    import ctypes
+    full = os.path.join(file_folder(path), name)
+    try:
+        get = ctypes.windll.kernel32.GetShortPathNameW
+        size = get(full, None, 0)
+        buf = ctypes.create_unicode_buffer(size + 1) if size else None
+        n = buf is not None and get(full, buf, size + 1)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return os.path.basename(buf.value) if n and n <= size and buf.value else None
 
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
@@ -575,13 +605,14 @@ def restore_quarantined(folder, on_restore=None, recorded=None):
                     say(f"    kept {q}: {name} is taken")
 
 
-def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambda p: False):
+def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambda p: False, why="report only"):
     """Find video files with the same content and write them to <work>/duplicates.tsv.
     Two kinds: identical files under root (same size and MD5), and a file not yet converted that is
     identical to the original of one already converted (original in the backup dir or the archive).
     Kept copy: the converted one, else one under a top-level VR folder, else the shallower path.
     With delete, the other copies are deleted and logged. kept(p): p is a kept original's place (main), never
-    in a group, even as an output found from state.tsv. Returns the deleted paths."""
+    in a group, even as an output found from state.tsv. why: the result of a copy a search without delete keeps
+    ('kept (<why>)'). Returns the deleted paths."""
     cache_path = work / "hash_cache.json"
     try:
         cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -748,7 +779,7 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
                 continue
             gone.add(p)
             kept.add(keep)
-            result = "kept (report only)"
+            result = f"kept ({why})"
             size = p.stat().st_size
             dup_bytes += size
             for f in (keep, p):
@@ -2302,7 +2333,7 @@ def main():
             return True
         return bool(held_above(p.parent)) or any(ids_of(d) & held_ids for d in real_chain(p))
 
-    def kept(p):
+    def kept_as(p):
         if (any(h in p.parents for h in in_held) or (inside_keys and Originals.norm(p).startswith(inside_keys))
                 or originals.named(p)):
             return True
@@ -2310,6 +2341,26 @@ def main():
         return (r is None or r in originals.kept or originals.named_real(r)
                 or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys)
                 or same_folder(p))
+    # A record may name a file by its 8.3 short name (LONGVI~1.MP4 for LongVideoName.mp4: #56). Where one does, each
+    # file is also tested by its own short name when that is a recorded one; a file whose short name cannot be read is
+    # tested by each recorded short name in its folder, so a record of its folder by such a name keeps it out too
+    # (what cannot be told is not deleted). No record by such a name, or no short name (8.3 names off, not Windows):
+    # nothing changes
+    shorts, aliases = originals.short_names(), {}
+
+    def alias(p):
+        """The paths p is also tested by: p's folder with its short name, or with each recorded short name."""
+        if not shorts:
+            return ()
+        if p not in aliases:
+            s = short_name(p)
+            s = s if s is None else os.path.normcase(s)
+            aliases[p] = (tuple(p.parent / n for n in sorted(shorts)) if s is None
+                          else (p.parent / s,) if s in shorts and s != os.path.normcase(p.name) else ())
+        return aliases[p]
+
+    def kept(p):
+        return kept_as(p) or any(map(kept_as, alias(p)))
     # A run that changes files leaves out a file when the file numbers cannot tell its folder from this run's backup
     # or archive folder, or from where a record names a file of its name: one of the two cannot be read, or one disk
     # gives a number by one path and none by the other (folder_unsure: #52). A run that deletes (--delete-original,
@@ -2331,7 +2382,8 @@ def main():
             return None
         d = as_read(p.parent)
         return (unsure_above(p.parent) or next(filter(None, map(unsure_of_folder, real_chain(p))), None)
-                or originals.unsure_in(stat_of(d), os.path.basename(Originals.norm(p)), is_share(d)))
+                or next(filter(None, (originals.unsure_in(stat_of(d), os.path.basename(Originals.norm(q)), is_share(d))
+                                      for q in (p, *alias(p)))), None))
     kept_out = {p for p in videos if kept(p)}
     if kept_out:
         videos = [p for p in videos if p not in kept_out]
@@ -2357,12 +2409,25 @@ def main():
     # out changes which copy --delete-dups keeps and which files a group still has, so the target folder of any group
     # can differ from a run without the protection, and other files move. Which group it belongs to is not asked.
     # A dry run shows the same: the files a run that changes files would leave out
+    # --delete-dups deletes nothing in such a run either (#56, PR #60 reviews 1 and 2): a file left out takes away the
+    # groups it was in, and with them the copy each kept, so another group can delete a file a run without the
+    # protection keeps (a second output of the same original, an output that is another conversion's original). A dry
+    # run shows the same; --find-dups says what such a run would do
     held_n = len(kept_out) + len(unsure_of) + (sum(1 for p in videos if unsure(p, preview=True))
-                                               if args.collect_vr and report_only else 0)
+                                               if (args.collect_vr or args.delete_dups or args.find_dups) and report_only
+                                               else 0)
+    held_says = f"{held_n} file{'s' if held_n != 1 else ''} left out for safety"
     collect_skip = args.collect_vr and held_n > 0
     if collect_skip:
-        say(f"  collect: skipped this run ({held_n} file{'s' if held_n != 1 else ''} left out for safety; run again "
-            "after they are resolved): --collect-vr gathers no VR group")
+        say(f"  collect: skipped this run ({held_says}; run again after they are resolved): --collect-vr gathers no "
+            "VR group")
+    dups_skip = args.delete_dups and held_n > 0
+    if dups_skip:
+        say(f"  delete-dups: skipped this run ({held_says}; run again after they are resolved): --delete-dups deletes "
+            "no copy")
+    elif args.find_dups and held_n:
+        say(f"  delete-dups: a run with --delete-dups would delete no copy ({held_says}; run again after they are "
+            "resolved)")
     files = [p for p in videos if p.stat().st_size > MIN_BYTES]
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
     # handled, and the output of a conversion it records as done (a small source makes a small output)
@@ -2379,8 +2444,10 @@ def main():
         why = deleted_dups_in_use(root, work) if report_only else None
         if why:
             sys.exit(f"{why} Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
-        gone = find_dups(root, files, state_path, backup, archive, work, args.delete_dups and not report_only,
-                         lambda p: kept(p) or bool(unsure(p)))
+        # a run that skips deleting still writes the report, its copies marked as kept for the skip
+        gone = find_dups(root, files, state_path, backup, archive, work,
+                         args.delete_dups and not report_only and not dups_skip, lambda p: kept(p) or bool(unsure(p)),
+                         f"delete-dups skipped: {held_says}" if dups_skip and not report_only else "report only")
         if args.find_dups:
             return
         files = [p for p in files if p not in gone]
@@ -2756,7 +2823,8 @@ def main():
            if k else []) \
         + ([f"{m} converted in earlier runs from a source with errors reading it, listed at the start"] if m else []) \
         + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else []) \
-        + ([f"VR collect skipped: {held_n} file{'s' if held_n != 1 else ''} left out for safety"] if collect_skip else [])
+        + ([f"VR collect skipped: {held_says}"] if collect_skip else []) \
+        + ([f"delete-dups skipped: {held_says}"] if dups_skip else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
         + (f", {left} not started" if left else "")
         + (f" ({'; '.join(notes)})" if notes else "")
