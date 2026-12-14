@@ -1,21 +1,42 @@
-# Runs tests/ on every pull request and every push to main.
+# Runs tests/ on pull requests, on release tags (v*) and when started by hand (Actions > tests > Run workflow).
 #
-# Runners: Windows is the main target (Python 3.8, the minimum the README and setup-windows.ps1
-# accept, and 3.12, what setup-windows.ps1 -Install puts in). One Linux job on 3.8 runs the tests
-# Windows skips (the README's sh restore example). macOS is left out: its only own test path is the
-# same sh restore, and macOS minutes cost ten times Linux minutes in a private repository.
+# Minutes: this repository is private, so Windows minutes count twice and each job is billed in whole
+# minutes. A pull request runs two jobs: Windows on Python 3.12 (what setup-windows.ps1 -Install puts in)
+# and Linux on Python 3.8 (the minimum the README and setup-windows.ps1 accept, and the tests Windows skips:
+# the README's sh restore example). A release tag or a manual run adds Windows on Python 3.8. Pushes to
+# main do not run: a pull request is merged with its tested head (gh pr merge --match-head-commit), so the
+# same tree would run again. macOS is left out: its only own test path is the same sh restore, and macOS
+# minutes cost ten times Linux minutes.
+#
+# A pull request that changes only files the tests never read (other Markdown files, docs/, LICENSE) is
+# not run. README.md, README.en.md and everything under skills/ (SKILL.md and its references) are read by
+# tests/, so changing them runs the tests. No branch protection requires this check (a private
+# repository on the free plan cannot have it), so a pull request that is not run can still be merged.
 #
 # ffmpeg: a BtbN build (the source the README names for Linux/WSL; libsvtav1, libx264, aac) is put
 # on each runner and given to the tests through AV1BATCH_FFDIR, so the real-ffmpeg trial runs instead
 # of being skipped. FFMPEG_BRANCH picks BtbN's rolling build of one release branch rather than master;
 # BtbN keeps only the newest release branches, so when the download fails, move it to a newer one.
+# The unpacked ffmpeg and ffprobe are cached under the build's name. A cache made by a pull request
+# serves only that pull request's later pushes (and a manual run on main, all of them), so a new pull
+# request downloads the current rolling build once and keeps it for its later pushes.
 # The job summary gives unittest's totals (skipped=N); each skipped test and its reason is in the log.
 name: tests
 
 on:
   pull_request:
+    # The last pattern that matches a file decides; the run starts when any changed file is kept.
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!LICENSE"
+      - "README.md"
+      - "README.en.md"
+      - "skills/**"
   push:
-    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,18 +52,15 @@ jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 10  # a run takes about 3.5 minutes on Windows and 1 on Linux
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            python: "3.8"
-          - os: windows-latest
-            python: "3.12"
-          # pinned: setup-python has Python 3.8 builds for Ubuntu up to 24.04
-          - os: ubuntu-24.04
-            python: "3.8"
+        # Pull requests: Windows / 3.12 and Linux / 3.8. Release tags and manual runs: also Windows / 3.8.
+        # ubuntu-24.04 is pinned: setup-python has Python 3.8 builds for Ubuntu up to 24.04.
+        include: ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"os":"windows-latest","python":"3.12"},{"os":"ubuntu-24.04","python":"3.8"}]'
+          || '[{"os":"windows-latest","python":"3.8"},{"os":"windows-latest","python":"3.12"},{"os":"ubuntu-24.04","python":"3.8"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -50,30 +68,41 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
+      # The key is the name of the build downloaded below. Only bin/ffmpeg and bin/ffprobe are kept.
+      - name: Cache ffmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ffmpeg
+          key: ffmpeg-n${{ env.FFMPEG_BRANCH }}-latest-${{ runner.os == 'Windows' && 'win64' || 'linux64' }}-gpl-${{ env.FFMPEG_BRANCH }}-bin-v1
+
       - name: Install ffmpeg (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $name = "ffmpeg-n$env:FFMPEG_BRANCH-latest-win64-gpl-$env:FFMPEG_BRANCH"
           $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
           Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$name.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
-          "AV1BATCH_FFDIR=$(Join-Path $env:RUNNER_TEMP "$name\bin")" >> $env:GITHUB_ENV
+          $bin = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'ffmpeg\bin')
+          Move-Item (Join-Path $env:RUNNER_TEMP "$name\bin\ffmpeg.exe"), (Join-Path $env:RUNNER_TEMP "$name\bin\ffprobe.exe") $bin
+          Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP $name), $zip
 
       - name: Install ffmpeg (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/ffmpeg"
           curl -sSfL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n$FFMPEG_BRANCH-latest-linux64-gpl-$FFMPEG_BRANCH.tar.xz" \
-            | tar xJ --strip-components=1 -C "$RUNNER_TEMP/ffmpeg"
-          echo "AV1BATCH_FFDIR=$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_ENV"
+            | tar xJ --strip-components=1 -C "$RUNNER_TEMP/ffmpeg" --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
 
       - name: Check ffmpeg
         shell: bash
         run: |
-          "$AV1BATCH_FFDIR/ffmpeg" -hide_banner -version | sed -n 1p
-          "$AV1BATCH_FFDIR/ffprobe" -hide_banner -version | sed -n 1p
-          encoders=$("$AV1BATCH_FFDIR/ffmpeg" -hide_banner -encoders)
+          if [ "$RUNNER_OS" = Windows ]; then dir="$RUNNER_TEMP\\ffmpeg\\bin"; else dir="$RUNNER_TEMP/ffmpeg/bin"; fi
+          echo "AV1BATCH_FFDIR=$dir" >> "$GITHUB_ENV"
+          "$dir/ffmpeg" -hide_banner -version | sed -n 1p
+          "$dir/ffprobe" -hide_banner -version | sed -n 1p
+          encoders=$("$dir/ffmpeg" -hide_banner -encoders)
           for e in libsvtav1 libx264 aac; do  # each one: the real-ffmpeg trial needs all three
             echo "$encoders" | grep -E "^ [A-Z.]{6} $e " || { echo "::error::ffmpeg has no $e encoder"; exit 1; }
           done
