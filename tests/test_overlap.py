@@ -1,0 +1,460 @@
+"""#57: two runs on one folder at once, the folder named by its drive path (C:\\...) in one and by this PC's
+administrative share (\\\\localhost\\C$\\...) in the other, lost originals. Their locks were two files (the MD5 of the
+path as written), so the second run started: it deleted the first run's checked temp output, wrote its own under the
+same name, and was killed; the first run then took the empty file for its output and deleted the original (path 1).
+Or a temp output held open by the other run made the output rename fail and then its removal fail, so the original
+stayed in the backup folder without a row in originals.tsv (path 2).
+
+Now the lock is one per folder, by the folder's number; a run's temp outputs have names of their own, and a run does not
+remove a temp output of another run going on, nor stops when one cannot be removed; the temp output is checked to be the
+one written and checked just before it takes the original's place; and an original moved to the backup folder is
+recorded, or moved back.
+
+The classes with "Process" in their name start the script as two processes (tests/overlap_site: ffmpeg and ffprobe
+stand-ins, and the moments a run waits at), the second by the share; they run only where the share reaches the temp
+folder (Windows). The others run main() in this process with the stand-ins of test_file_loss.
+AV1BATCH_OVERLAP_SCRIPT runs the process classes with another copy of the script (to compare with main).
+"""
+import contextlib, hashlib, io, os, re, shutil, subprocess, sys, tempfile, time, unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, fake_probe, fake_run, as_ffmpeg,  # noqa
+                            share_of, share_reaches, state_rows)
+
+SITE = HERE / "overlap_site"
+SCRIPT = Path(os.environ.get("AV1BATCH_OVERLAP_SCRIPT") or SCRIPTS / "av1batch.py")
+CONV = ("--encoder", "svt", "--no-estimate", "--min-free-gb", "0")
+FAKE_OUTPUT = b"\x1aE\xdf\xa3" + bytes(100_000 - 4)  # what overlap_site's encodes write
+
+
+def hold(lock):
+    """Take a run's lock on this open lock file, as a run in progress holds it."""
+    if os.name == "nt":
+        import msvcrt
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def ledger(root):
+    """The rows of <root>/.av1batch/originals.tsv, each a list of fields."""
+    p = root / ".av1batch" / "originals.tsv"
+    return [l.split("\t") for l in p.read_text(encoding="utf-8").split("\n") if l] if p.exists() else []
+
+
+def tmp_names(cmds):
+    """The temp outputs the encodes of a run wrote, by name."""
+    return [Path(c[-1]).name for c in cmds if str(c[-1]).endswith(av1batch.TMP_SUFFIX)]
+
+
+class InProcess(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "Videos"
+        self.src = self.write(self.root / "a.mp4", SRC_BYTES)
+        self.backup = self.tmp / "Videos_orig" / "a.mp4"
+
+    def convert(self, *extra, ffmpeg=fake_ffmpeg, root=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.run_main(root or self.root, *CONV, *extra, ffmpeg=ffmpeg)
+        self.out = out.getvalue()
+        return code
+
+
+class OneLockPerFolder(InProcess):
+    """1. The lock of a folder is the same file by its drive path, by the share, and by either form of each."""
+
+    def test_lock_by_the_share_stops_a_run_by_the_drive_path(self):
+        if not share_reaches(self.tmp):
+            self.skipTest(f"this PC's administrative share (\\\\localhost\\X$, Windows) does not reach {self.tmp}")
+        names = {av1batch.lock_path(p) for p in (self.root, share_of(self.root, "plain"), share_of(self.root, "long"),
+                                                 Path("\\\\?\\" + str(self.root)))}
+        self.assertEqual(len(names), 1, names)
+        for form in ("plain", "long"):
+            with self.subTest(form=form), open(av1batch.lock_path(share_of(self.root, form)), "w") as lock:
+                hold(lock)  # a run going on by the share
+                code = self.convert()
+                self.assertIn("Another av1batch run is already working on", str(code))
+                self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+                self.assertFalse((self.root / "a.mkv").exists())
+
+    def test_lock_of_one_path_as_before(self):
+        with open(av1batch.lock_path(self.root), "w") as lock:
+            hold(lock)
+            self.assertIn("Another av1batch run is already working on", str(self.convert()))
+        self.assertIsNone(self.convert())  # let go: a run starts as before
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+
+    def test_folder_number_that_cannot_be_read_stops_the_run(self):
+        """A folder whose file system gives no number (st_ino 0), or whose number cannot be read: another run by
+        another path could not be told, so the run stops before it changes anything (exit code 1)."""
+        real_stat = os.stat
+        for fault in ("zero", "error"):
+            with self.subTest(fault=fault):
+                def stat(p, *a, **kw):
+                    if sys._getframe(1).f_code.co_name == "lock_key":
+                        if fault == "error":
+                            raise PermissionError(13, "Access is denied", str(p))
+                        st = real_stat(p, *a, **kw)
+                        return os.stat_result((st.st_mode, 0, st.st_dev) + tuple(st)[3:10])
+                    return real_stat(p, *a, **kw)
+                with mock.patch.object(av1batch.os, "stat", stat):
+                    code = self.convert("--delete-original")
+                self.assertRegex(str(code), r"Cannot tell whether another av1batch run is working on .* \(its folder "
+                                            r"number cannot be read")
+                self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+                self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".av1batch", "a.mp4"])
+                # --find-dups keeps a report that lists deleted copies when it cannot test the lock (#40)
+                report = self.root / ".av1batch" / "duplicates.tsv"
+                report.write_text("# k\nsame\t1\t0.0\ta.mp4\tb.mp4\tdeleted\n", encoding="utf-8")
+                with mock.patch.object(av1batch.os, "stat", stat):
+                    self.assertIn("cannot be checked", str(self.run_main(self.root, "--find-dups")))
+                report.unlink()
+
+
+class TempOutputs(InProcess):
+    """2. Each run names its temp outputs on its own; at its start a run leaves alone the temp output of another run
+    going on, and goes on past one it cannot remove."""
+
+    def recording(self, cmds):
+        def ffmpeg(cmd, logfile):
+            cmds.append(cmd)
+            return fake_ffmpeg(cmd, logfile)
+        return ffmpeg
+
+    def test_two_runs_name_their_temp_outputs_apart(self):
+        first, second = [], []
+        self.assertIsNone(self.convert("--delete-original", ffmpeg=self.recording(first)))
+        shutil.rmtree(self.root / ".av1batch")  # the same file converted again, by a run of its own
+        (self.root / "a.mkv").unlink()
+        self.write(self.src, SRC_BYTES)
+        self.assertIsNone(self.convert("--delete-original", ffmpeg=self.recording(second)))
+        (a,), (b,) = tmp_names(first), tmp_names(second)
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.startswith("a.") and a.endswith(av1batch.TMP_SUFFIX), a)
+
+    def test_temp_output_of_a_run_going_on_is_left_alone(self):
+        other = self.tmp / "Other"  # another folder, whose run is going on (a folder above or below this one)
+        other.mkdir()
+        theirs = self.write(self.root / "sub" / ("b." + av1batch.lock_key(other) + "-0123" + av1batch.TMP_SUFFIX), b"x")
+        ended = self.write(self.root / ("c." + av1batch.lock_key(self.tmp) + "-0123" + av1batch.TMP_SUFFIX), b"x")
+        old = self.write(self.root / ("d" + av1batch.TMP_SUFFIX), b"x")  # named as before #57
+        with open(av1batch.lock_path(other), "w") as lock:
+            hold(lock)
+            self.assertIsNone(self.convert())
+        self.assertTrue(theirs.exists(), self.out)
+        self.assertFalse(ended.exists())  # no run holds that folder's lock: a leftover
+        self.assertFalse(old.exists())
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+
+    def test_temp_output_that_cannot_be_removed_does_not_stop_the_run(self):
+        held = self.write(self.root / ("b" + av1batch.TMP_SUFFIX), b"x")
+        real = os.unlink
+
+        def unlink(p, *a, **kw):
+            if Path(p) == held:  # another program holds it open (WinError 32)
+                raise PermissionError(13, "The process cannot access the file because it is being used", str(p))
+            return real(p, *a, **kw)
+        with mock.patch.object(av1batch.os, "unlink", unlink):
+            self.assertIsNone(self.convert())
+        self.assertTrue(held.exists())
+        self.assertIn(f"cannot remove the temp output {held}", self.out)
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+        self.assertTrue((self.root / "a.mkv").is_file())
+
+
+class CheckedOutputOnly(InProcess):
+    """3. The temp output takes the original's place only while it is the file that was written and checked, of the
+    size it had: emptied, written again or replaced meanwhile, the original is kept (#57 path 1)."""
+
+    def changing(self, how):
+        """A strict check (or a test decode, in a backup run) during which another process does how to the output."""
+        def change():
+            (tmp,) = self.root.glob("*" + av1batch.TMP_SUFFIX)
+            if how == "empty":
+                tmp.write_bytes(b"")
+            elif how == "rewrite":  # the same file, written again to the same size
+                time.sleep(0.02)
+                with open(tmp, "r+b") as f:
+                    f.write(b"\1")
+            elif how == "replace":  # another file of the same size under its name
+                tmp.unlink()
+                time.sleep(0.02)
+                tmp.write_bytes(b"\0" * 100_000)
+            elif how == "remove":
+                tmp.unlink()
+
+        def ffmpeg(cmd, logfile):
+            if "-err_detect" in cmd:
+                change()
+                Path(logfile).write_text("check\n\n", encoding="utf-8")
+                return 0
+            return fake_ffmpeg(cmd, logfile)
+        ffmpeg.strict_check = True
+        return ffmpeg, change
+
+    def test_output_changed_during_the_strict_check_keeps_the_original(self):
+        for how in ("empty", "rewrite", "replace", "remove"):
+            with self.subTest(how=how):
+                self.root = self.tmp / how
+                self.src = self.write(self.root / "a.mp4", SRC_BYTES)
+                code = self.convert("--delete-original", ffmpeg=self.changing(how)[0])
+                self.assertEqual(code, av1batch.FAILED_EXIT, self.out)
+                self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+                self.assertFalse((self.root / "a.mkv").exists())
+                self.assertIn("changed after it was written and checked", state_rows(self.root)[-1][-1])
+
+    def test_mkv_source_is_not_replaced_by_a_changed_output(self):
+        self.src = self.write(self.root / "b.mkv", SRC_BYTES)
+        self.src.with_name("a.mp4").unlink()
+        self.assertEqual(self.convert("--delete-original", ffmpeg=self.changing("empty")[0]), av1batch.FAILED_EXIT)
+        self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+
+    def test_output_changed_during_the_output_check_keeps_the_original_in_place(self):
+        for how in ("empty", "replace"):
+            with self.subTest(how=how):
+                self.root = self.tmp / how
+                self.src = self.write(self.root / "a.mp4", SRC_BYTES)
+                change, real = self.changing(how)[1], av1batch.check_output
+
+                def check(*a):  # another process changes the output while it is checked
+                    change()
+                    return real(*a)
+                with mock.patch.object(av1batch, "check_output", check):
+                    self.assertEqual(self.convert(), av1batch.FAILED_EXIT, self.out)
+                self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+                self.assertFalse((self.tmp / f"{how}_orig").exists())
+                self.assertFalse((self.root / "a.mkv").exists())
+
+    def test_sound_output_as_before(self):
+        self.assertIsNone(self.convert("--delete-original"))
+        self.assertFalse(self.src.exists())
+        self.assertEqual((self.root / "a.mkv").read_bytes(), b"\0" * 100_000)
+
+
+class BackupIsRecorded(InProcess):
+    """4. An original moved to the backup folder is recorded in originals.tsv, or moved back: never moved without a
+    row (#57 path 2)."""
+
+    def refuse(self, rename=True, unlink=True, restore=False):
+        """The temp output held open by another process (WinError 32): its rename to the output name, its removal, and
+        (restore) the original's move back fail."""
+        real_rename, real_unlink, real_move = Path.rename, os.unlink, av1batch.move_to_backup
+        busy = lambda p: PermissionError(13, "The process cannot access the file because it is being used", str(p))
+
+        def rename_(path, target):
+            if rename and str(path).endswith(av1batch.TMP_SUFFIX):
+                raise busy(path)
+            return real_rename(path, target)
+
+        def unlink_(p, *a, **kw):
+            if unlink and str(p).endswith(av1batch.TMP_SUFFIX):
+                raise busy(p)
+            return real_unlink(p, *a, **kw)
+
+        def move(src, dst):
+            if restore and Path(dst) == self.src:
+                raise busy(dst)
+            return real_move(src, dst)
+        return mock.patch.object(Path, "rename", rename_), mock.patch.object(av1batch.os, "unlink", unlink_), \
+            mock.patch.object(av1batch, "move_to_backup", move)
+
+    def test_output_rename_and_removal_refused_puts_the_original_back(self):
+        a, b, c = self.refuse()
+        with a, b, c:
+            self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
+        self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+        self.assertFalse(self.backup.exists())
+        self.assertIn("output rename failed", state_rows(self.root)[-1][-1])
+
+    def test_original_that_cannot_go_back_is_recorded_in_the_backup(self):
+        """The issue's step 4: the backup folder inside the folder converted, and a later run with --delete-original
+        and another backup folder. Its original is recorded, so that run leaves it out."""
+        self.backup = self.root / "BK" / "a.mp4"
+        a, b, c = self.refuse(restore=True)
+        with a, b, c:
+            self.assertEqual(self.convert("--backup-dir", self.root / "BK"), av1batch.FAILED_EXIT)
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+        rows = ledger(self.root)
+        self.assertEqual([r[:2] for r in rows], [["a.mp4", "backup"]])
+        self.assertTrue(os.path.samefile(rows[0][2], self.backup))
+        self.assertIn(str(self.backup), state_rows(self.root)[-1][-1])
+        self.convert("--delete-original", "--retry-failed")
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+
+    def test_originals_tsv_that_cannot_be_written_leaves_the_original_in_place(self):
+        real_open = Path.open
+
+        def open_(path, mode="r", *a, **kw):
+            if path.name == av1batch.ORIGINALS and "a" in mode:
+                raise PermissionError(13, "Access is denied", str(path))
+            return real_open(path, mode, *a, **kw)
+        with mock.patch.object(Path, "open", open_):
+            self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
+        self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+        self.assertFalse(self.backup.exists())
+        self.assertFalse((self.root / "a.mkv").exists())
+        self.assertIn("cannot write", state_rows(self.root)[-1][-1])
+
+    def test_row_that_cannot_be_written_moves_the_original_back(self):
+        real = av1batch.Originals.record
+
+        def record(self_, rel, where, *a, **kw):
+            if where == "backup":
+                raise OSError(28, "No space left on device")
+            return real(self_, rel, where, *a, **kw)
+        with mock.patch.object(av1batch.Originals, "record", record):
+            self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
+        self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+        self.assertFalse(self.backup.exists())
+        self.assertFalse((self.root / "a.mkv").exists())
+        self.assertEqual(ledger(self.root), [])
+
+    def test_backup_as_before(self):
+        self.assertIsNone(self.convert())
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+        rows = ledger(self.root)
+        self.assertEqual([r[:2] for r in rows], [["a.mp4", "backup"]])
+        self.assertEqual(rows[0][2:4], [str(self.backup), str(len(SRC_BYTES))])
+
+
+# ---- two processes -----------------------------------------------------------------------------------------------
+
+def start(argv, role, markers, log, pause="", fate="run"):
+    env = {k: v for k, v in os.environ.items() if k != av1batch.DETACHED_ENV}
+    env.update(PYTHONPATH=os.pathsep.join(filter(None, [str(SITE), env.get("PYTHONPATH")])),
+               AV1FAKE_DIR=str(markers), AV1FAKE_ROLE=role, AV1FAKE_PAUSE=pause, AV1FAKE_FATE=fate,
+               AV1BATCH_FFDIR=str(markers / "no ffmpeg here"), PYTHONIOENCODING="utf-8")
+    with open(log, "wb") as f:
+        return subprocess.Popen([sys.executable, str(SCRIPT), *map(str, argv)], stdout=f, stderr=subprocess.STDOUT,
+                                env=env)
+
+
+def wait_for(test, secs=60):
+    end = time.monotonic() + secs
+    while not test() and time.monotonic() < end:
+        time.sleep(0.02)
+    return test()
+
+
+def end(p, secs=120):
+    try:
+        return p.wait(timeout=secs)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        return p.wait()
+
+
+def overlap(base, a_argv, b_argv, pause, fate):
+    """Run A (a_argv) until it waits at pause, then B (b_argv) until it ends or holds its output open (fate hold),
+    then let A go on and end, then B. Returns (A's exit code, A's output, B's exit code, B's output, whether A
+    waited)."""
+    markers = base / "markers"
+    markers.mkdir(parents=True)
+    a = start(a_argv, "A", markers, base / "A.out", pause=pause)
+    waited = wait_for(lambda: (markers / "A-paused").exists() or a.poll() is not None)
+    waited = (markers / "A-paused").exists()
+    b = start(b_argv, "B", markers, base / "B.out", fate=fate)
+    wait_for(lambda: b.poll() is not None or (markers / "B-holding").exists())
+    (markers / "A-go").touch()
+    a_code = end(a)
+    (markers / "B-release").touch()
+    b_code = end(b)
+    read = lambda n: (base / n).read_text(encoding="utf-8", errors="replace")
+    return a_code, read("A.out"), b_code, read("B.out"), waited
+
+
+def files(base):
+    """Every file under base but the markers and the runs' output, path -> bytes."""
+    out = {}
+    for d, dirs, names in os.walk(base):
+        dirs[:] = [n for n in dirs if n != "markers"]
+        for n in names:
+            p = Path(d) / n
+            if p.parent != base:
+                out[p] = p.read_bytes()
+    return out
+
+
+def lost(base, originals, roots, delete):
+    """What the runs did that loses an original: originals (path -> bytes) each kept at its path, or where a row of
+    originals.tsv of one of roots names it, or (delete) deleted with its output (FAKE_OUTPUT, or the stand-in's of
+    test_file_loss) at its .mkv name. A list of findings, empty when none."""
+    now = files(base)
+    rows = [r for root in roots for r in ledger(root)]
+    findings = []
+    for src, data in originals.items():
+        if now.get(src) == data:
+            continue
+        at = [p for p, b in now.items() if b == data]
+        for p in at:
+            if not any(len(r) > 2 and r[1] in ("backup", "archive", "source") and os.path.exists(r[2])
+                       and os.path.samefile(r[2], p) for r in rows):
+                findings.append(f"original of {src.name} at {p}, which no row of originals.tsv names")
+        if not at:
+            out = now.get(src.with_suffix(".mkv"))
+            if not delete or out not in (FAKE_OUTPUT, b"\0" * 100_000):
+                findings.append(f"original of {src.name} deleted; output: "
+                                f"{'none' if out is None else f'{len(out)} bytes'}")
+    return findings
+
+
+class TwoPathsProcess(Tmp):
+    """The issue's two losses, as two runs of the script: A by the drive path, B by the share."""
+
+    def setUp(self):
+        super().setUp()
+        if not share_reaches(self.tmp):
+            self.skipTest(f"this PC's administrative share (\\\\localhost\\X$, Windows) does not reach {self.tmp}")
+        self.root = self.tmp / "Videos"
+        self.src = self.write(self.root / "a.mp4", SRC_BYTES)
+
+    def pair(self, extra, pause, fate, b_root=None):
+        a = (self.root, *CONV, *extra)
+        b = (share_of(b_root or self.root, "plain"), *CONV, *extra)
+        return overlap(self.tmp / "run", a, b, pause, fate)
+
+    def test_path_1_empty_output_does_not_delete_the_original(self):
+        """B starts during A's strict check, writes its own output under A's temp output's name, and is killed with
+        that file empty. Before: A took the empty file for its output, deleted the original, exit code 0."""
+        a_code, a_out, b_code, b_out, waited = self.pair(("--delete-original",), "strict", "kill")
+        self.assertTrue(waited, a_out)
+        self.assertEqual(lost(self.tmp, {self.src: SRC_BYTES}, [self.root], True), [], a_out + b_out)
+        self.assertEqual(b_code, 1, b_out)
+        self.assertIn("Another av1batch run is already working on", b_out)
+        self.assertEqual((a_code, (self.root / "a.mkv").read_bytes()), (0, FAKE_OUTPUT), a_out)
+
+    def test_path_2_original_in_the_backup_is_recorded(self):
+        """B starts just before A moves the original to the backup folder, and holds an output under A's temp output's
+        name open. Before: A's output rename failed, then its removal (WinError 32), and A stopped with the original
+        in the backup folder and no row in originals.tsv."""
+        a_code, a_out, b_code, b_out, waited = self.pair((), "move", "hold")
+        self.assertTrue(waited, a_out)
+        self.assertEqual(lost(self.tmp, {self.src: SRC_BYTES}, [self.root], False), [], a_out + b_out)
+        self.assertEqual(b_code, 1, b_out)
+        self.assertEqual(a_code, 0, a_out)
+        self.assertEqual([r[:2] for r in ledger(self.root)], [["a.mp4", "backup"]])
+
+    def test_run_on_a_folder_below_leaves_the_temp_output_alone(self):
+        """B works on a folder below A's (by the share): another folder, so it starts; at its start it leaves A's
+        temp output alone, and A converts as if B had not run. B converts nothing (--skip-codec h264)."""
+        self.src.unlink()
+        self.src = self.write(self.root / "sub" / "a.mp4", SRC_BYTES)
+        a = (self.root, *CONV, "--delete-original")
+        b = (share_of(self.root / "sub", "plain"), *CONV, "--skip-codec", "h264")
+        a_code, a_out, b_code, b_out, waited = overlap(self.tmp / "run", a, b, "strict", "run")
+        self.assertTrue(waited, a_out)
+        self.assertEqual(b_code, 0, b_out)
+        self.assertEqual(a_code, 0, a_out + b_out)
+        self.assertEqual((self.root / "sub" / "a.mkv").read_bytes(), FAKE_OUTPUT)
+        self.assertFalse(self.src.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
