@@ -2435,24 +2435,58 @@ class ShortShapedRecordAsBefore(Tmp):
 
 
 class DupsBesideFilesLeftOut(Tmp):
-    """PR #60 review 1, blocker 1: x.mp4 has the bytes of old\\LongVideoOther.mp4, and of the original of D\\x.mp4, an
-    earlier conversion (done). Before, when old was left out for safety, the group 'old is x's copy' went with it, so x
-    was no longer the copy kept and went as D\\x.mp4's copy: a path main kept. A: the record names old; B: the record
-    names a file outside root with old's short name, by a share whose folder number cannot be read. Now no file of the
-    same bytes as a file left out is deleted as a copy in that run: never more than main deleted (MAIN), and a record
-    by the short name never more than one by the long name."""
+    """#56, PR #60 reviews 1 and 2: a file left out for safety takes away the duplicate groups it was in, and with them
+    the copy each kept, so another group deleted a path main (6708612) kept. Now a run that leaves any file out for
+    safety deletes no copy at all ('delete-dups: skipped this run'); a run that leaves none out deletes what main does.
+    old\\LongVideoOther.mp4 has the bytes of an earlier conversion's original:
+      one:   D\\x.mp4 converted from them, and x.mp4 a copy at the root (review 1)
+      two:   D\\ and E\\LongVideoOther.mp4 both converted from them, two outputs of other bytes (review 2)
+      chain: D\\LongVideoOther.mp4 converted from them, and its output the original of G\\LongVideoOther.mkv, converted
+             to H\\LongVideoOther.mkv (review 2's second case)
+    A: the record names old; B: it names a file outside root of old's short name, by a share whose folder number
+    cannot be read. MAIN: what main deleted (names as below), read from runs of main's script."""
 
     convert = BackupUnderRoot.convert
-    MAIN = {("A", "long"): {"x"}, ("A", "short"): {"old"}, ("B", "long"): {"old"}, ("B", "short"): {"old"}}  # 6708612
+    N = "LongVideoOther"
+    MAIN = {("one", "A", "long"): {"x"}, ("one", "A", "short"): {"old"}, ("one", "B", "long"): {"old"},
+            ("one", "B", "short"): {"old"},
+            ("two", "A", "long"): {"E"}, ("two", "A", "short"): {"old"}, ("two", "B", "long"): {"old"},
+            ("two", "B", "short"): {"old"},
+            ("chain", "A", "long"): {"D"}, ("chain", "A", "short"): {"old"}, ("chain", "B", "long"): {"old"},
+            ("chain", "B", "short"): {"old"}}
 
-    def case(self, case, names, *flags):
-        """(names of the files deleted, output) of a run with flags after an earlier conversion of D\\x.mp4."""
-        base = self.tmp / f"{case}{names}{''.join(flags)}"
+    def history(self, base, root, kind):
+        """The earlier conversions of kind, and the files whose deletion is watched: name -> path."""
+        out, n = base / "OUT", self.N
+        md5 = lambda b: hashlib.md5(b).hexdigest()
+        row = lambda rel, src, dst: f"{rel}\tdone\t{len(src)}\t{len(dst)}\t1.0\t1\tout_md5={md5(dst)}\n"
+        if kind == "one":
+            self.write(root / "D" / "x.mp4", SRC_BYTES)
+            self.assertEqual(self.convert(root, "--backup-dir", out)[0], None)
+            return {"x": self.write(root / "x.mp4", SRC_BYTES)}
+        (root / ".av1batch").mkdir(parents=True)
+        state = root / ".av1batch" / "state.tsv"
+        if kind == "two":
+            y1, y2 = b"first output " * 9000, b"second output" * 9000
+            for d, y in (("D", y1), ("E", y2)):
+                self.write(out / d / f"{n}.mp4", SRC_BYTES)
+                self.write(root / d / f"{n}.mkv", y)
+            state.write_text(row(f"D/{n}.mp4", SRC_BYTES, y1) + row(f"E/{n}.mp4", SRC_BYTES, y2), encoding="utf-8")
+            return {"D": root / "D" / f"{n}.mkv", "E": root / "E" / f"{n}.mkv"}
+        y, z = bytes(range(256)) * 4200, b"the last output" * 70_000  # both above the 1 MB floor, as inputs
+        self.write(out / "D" / f"{n}.mp4", SRC_BYTES)
+        self.write(root / "D" / f"{n}.mkv", y)
+        self.write(out / "G" / f"{n}.mkv", y)
+        self.write(root / "H" / f"{n}.mkv", z)
+        state.write_text(row(f"D/{n}.mp4", SRC_BYTES, y) + row(f"G/{n}.mkv", y, z), encoding="utf-8")
+        return {"D": root / "D" / f"{n}.mkv", "H": root / "H" / f"{n}.mkv"}
+
+    def case(self, kind, case, names, *flags):
+        """(names of the files deleted, output) of a run with flags."""
+        base = self.tmp / f"{kind}{case}{names}{''.join(flags)}"
         root = base / "V"
-        self.write(root / "D" / "x.mp4", SRC_BYTES)
-        self.assertEqual(self.convert(root, "--backup-dir", base / "OUT")[0], None)
-        x = self.write(root / "x.mp4", SRC_BYTES)
-        old = self.write(root / "old" / "LongVideoOther.mp4", SRC_BYTES)
+        watched = self.history(base, root, kind)
+        old = watched["old"] = self.write(root / "old" / f"{self.N}.mp4", SRC_BYTES)
         named = self.write(base / "Outside" / "LongVideoThird.mp4", SRC_BYTES) if case == "B" else old
         if case == "B" or names == "short":
             if short_of(old) in (None, old.name) or short_of(old) != short_of(named):
@@ -2460,39 +2494,53 @@ class DupsBesideFilesLeftOut(Tmp):
         rec = named.with_name(short_of(named)) if names == "short" else named
         rec = share_of(rec, "plain") if case == "B" else rec
         st = named.stat()
+        (root / ".av1batch").mkdir(parents=True, exist_ok=True)
         with (root / ".av1batch" / av1batch.ORIGINALS).open("a", encoding="utf-8") as f:
             f.write(f"old.mp4\tbackup\t{rec}\t{st.st_size}\t{st.st_mtime_ns}\n")
+        backups = lambda: {q: q.read_bytes() for q in (base / "OUT").rglob("*") if q.is_file()}
+        before = backups()
         with MixedPathsLeftOver.unreadable(self, named.parent, "denied") if case == "B" else contextlib.nullcontext():
             code, out = self.convert(root, "--backup-dir", base / "OUT", "--skip-codec", "h264", *flags)
         self.assertEqual(code, None, out)
-        return {n for n, f in (("x", x), ("old", old)) if not f.exists()}, out
+        self.assertEqual(backups(), before)  # the originals in the backup folder are kept as they were
+        return {k for k, f in watched.items() if not f.exists()}, out
 
-    def test_no_copy_of_a_file_left_out_is_deleted(self):
-        for case in ("A", "B"):
-            if case == "B" and not share_reaches(self.tmp):
-                continue  # B needs this PC's administrative share to reach the temp folder
-            gone = {}
-            for names in ("long", "short"):
-                with self.subTest(case=case, names=names):
-                    gone[names], out = self.case(case, names, "--delete-dups")
-                    self.assertLessEqual(gone[names], self.MAIN[case, names], out)  # (a) no path main kept
-                    if gone[names] != {"old"}:  # old was left out: x, of its bytes, is kept
-                        self.assertEqual(gone[names], set(), out)
-                        self.assertIn("dup: kept 1 copy of files left out for safety", out)
-                        self.assertIn("(dup: kept 1 copy of files left out for safety)", out)  # the Result line
-            if len(gone) == 2:
-                self.assertLessEqual(gone["short"], gone["long"])  # (b)
+    def test_a_run_that_leaves_a_file_out_deletes_no_copy(self):
+        for kind in ("one", "two", "chain"):
+            for case in ("A", "B"):
+                if case == "B" and not share_reaches(self.tmp):
+                    continue  # B needs this PC's administrative share to reach the temp folder
+                gone = {}
+                for names in ("long", "short"):
+                    with self.subTest(kind=kind, case=case, names=names):
+                        gone[names], out = self.case(kind, case, names, "--delete-dups")
+                        self.assertLessEqual(gone[names], self.MAIN[kind, case, names], out)  # no path main kept
+                        if "left out" in out:  # old, recorded, or its folder cannot be told: nothing deleted
+                            self.assertEqual(gone[names], set(), out)
+                            self.assertIn("delete-dups: skipped this run (1 file left out for safety; run again after "
+                                          "they are resolved)", out)
+                            self.assertIn("(delete-dups skipped: 1 file left out for safety)", out)  # Result line
+                            self.assertNotIn("dup: deleted", out)
+                        else:  # none left out: as main
+                            self.assertEqual(gone[names], self.MAIN[kind, case, names], out)
+                if len(gone) == 2:
+                    self.assertLessEqual(gone["short"], gone["long"])
 
-    def test_dry_run_and_find_dups_show_the_copy_kept(self):
-        # a run that changes nothing shows what --delete-dups would keep: the line, and the row in duplicates.tsv
-        for flags in (("--find-dups",), ("--dry-run", "--delete-dups")):
+    def test_dry_run_and_find_dups_show_the_skip(self):
+        # a run that changes nothing shows what --delete-dups would do, and the report marks the copies kept
+        for flags, line in ((("--dry-run", "--delete-dups"), "delete-dups: skipped this run (1 file left out"),
+                            (("--find-dups",), "delete-dups: a run with --delete-dups would delete no copy (1 file")):
             with self.subTest(flags=flags):
-                gone, out = self.case("A", "long", *flags)
+                gone, out = self.case("one", "A", "long", *flags)
                 self.assertEqual(gone, set(), out)
-                self.assertIn("dup: kept 1 copy of files left out for safety", out)
-                root = self.tmp / f"Along{''.join(flags)}" / "V"
-                dups = (root / ".av1batch" / "duplicates.tsv").read_text(encoding="utf-8")
-                self.assertIn("x.mp4\tkept: the same bytes as a file left out for safety", dups)
+                self.assertIn(line, out)
+                self.assertNotIn("delete-dups skipped: 1 file", out)  # no Result line in a run that changes nothing
+                root = self.tmp / f"oneAlong{''.join(flags)}" / "V"
+                self.assertIn("x.mp4\tkept (report only)", (root / ".av1batch" / "duplicates.tsv").read_text("utf-8"))
+        # a run that skips still writes the report, each copy kept for the skip
+        gone, out = self.case("one", "A", "long", "--delete-dups")
+        dups = (self.tmp / "oneAlong--delete-dups" / "V" / ".av1batch" / "duplicates.tsv").read_text("utf-8")
+        self.assertIn("x.mp4\tkept (delete-dups skipped: 1 file left out for safety)", dups)
 
 if __name__ == "__main__":
     unittest.main()

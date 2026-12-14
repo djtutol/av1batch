@@ -11,7 +11,8 @@ main took away (a file main deleted as a copy may be one the fix keeps, as it le
 processes: review 3). And where the records give 8.3 short names (#56), the fix does no more, by the same rule, than
 where they give the same files' long names: the combination is run a third time with long names, on Windows. (It may
 do less: a short name such as ABC-12~1.MP4 recurs in other folders, and a folder that cannot be told from the recorded
-one leaves such a file out too.)
+one leaves such a file out too.) And a run with --delete-dups that leaves any file out for safety deletes nothing
+(PR #60 review 2: 'delete-dups: skipped this run').
 
 Axes: the VR layout (LAYOUTS: which file the record names, a part of the group or a video outside it with a
 part's bytes), how root, --backup-dir and the paths originals.tsv records are written (drive C:\\, its \\\\?\\ form, this PC's
@@ -256,6 +257,12 @@ class FixDoesNoMoreThanMain(unittest.TestCase):
             if any(more):
                 violations.append(f"{combo}\n    picked beyond main: {more[0]}\n    deleted or moved beyond main: "
                                   f"{more[1]}\n{out}")
+            # a run that leaves any file out for safety deletes no copy (#56, PR #60 review 2) and, as nothing is
+            # converted here and it gathers no VR group, takes no file from its path
+            held = "left out as kept originals" in out or "left out: cannot tell" in out
+            if "--delete-dups" in combo.options and held and (taken or "dup: deleted" in out
+                                                               or "delete-dups: skipped this run" not in out):
+                violations.append(f"{combo}\n    a file left out, yet copies deleted or no skip: {sorted(taken)}\n{out}")
             if combo.names == "short" and combo.ledger and os.name == "nt":
                 long = Combo(**{**{k: getattr(combo, k) for k in KEYS}, "names": "long"})
                 long_picked, long_taken, _, _ = run(av1batch, long, tmp / f"{i}l")

@@ -63,11 +63,12 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   Still tell the user to keep one way of writing the paths and, when they were mixed, before `--delete-original` or `--delete-dups`,
   to check with `--dry-run` and `--find-dups` that the backed-up originals are left out.
   Not checked: a share of another PC, a mapped network drive mixed with its share path, a volume GUID path: tell the user to write such a folder one way only.
-  Windows: a record whose file name holds `~` and a digit (an 8.3 short name, `LONGVI~1.MP4`) leaves out the video with that short name in that folder
+  Windows: a record whose file name holds `~` followed directly by a digit (an 8.3 short name, `LONGVI~1.MP4`) leaves out the video with that short name in that folder
   (`LongVideoName.mp4`), read once when the input is picked, and one there whose short name cannot be read (also where 8.3 names are off);
   where 8.3 names are off and the lookup succeeds, or elsewhere than Windows, nothing changes.
-  `--delete-dups` deletes nothing from a group with a file of the same bytes as a video left out for safety
-  (`dup: kept N copy(ies) of files left out for safety`, also in the `Result:` line, `--dry-run` and `--find-dups`).
+  A run that leaves any video out for safety deletes no copy with `--delete-dups` either
+  (`delete-dups: skipped this run (N file(s) left out for safety; ...)`, also in the `Result:` line and shown by `--dry-run`; `--find-dups` says a run would delete none):
+  tell the user to resolve them and run again.
   A new video at a path an old record names, or a plain video in this run's backup or archive folder, is left out too:
   to process it again, the user puts it at a path both outside this run's backup and archive folders and named by no record
   (renaming it inside those folders is not enough). Never suggest editing `originals.tsv`.
