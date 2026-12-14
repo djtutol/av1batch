@@ -15,13 +15,13 @@ stand-ins, and the moments a run waits at), the second by the share; they run on
 folder (Windows). The others run main() in this process with the stand-ins of test_file_loss.
 AV1BATCH_OVERLAP_SCRIPT runs the process classes with another copy of the script (to compare with main).
 """
-import contextlib, io, os, shutil, subprocess, sys, time, unittest
+import contextlib, io, json, os, shutil, subprocess, sys, time, unittest
 from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from test_file_loss import SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, share_of, share_reaches, state_rows  # noqa
+from test_file_loss import SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, no_fast_path, share_of, share_reaches, state_rows  # noqa
 
 SITE = HERE / "overlap_site"
 SCRIPT = Path(os.environ.get("AV1BATCH_OVERLAP_SCRIPT") or SCRIPTS / "av1batch.py")
@@ -288,13 +288,13 @@ class BackupIsRecorded(InProcess):
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
 
     def test_originals_tsv_that_cannot_be_written_leaves_the_original_in_place(self):
-        real_open = Path.open
+        real_open = os.open
 
-        def open_(path, mode="r", *a, **kw):
-            if path.name == av1batch.ORIGINALS and "a" in mode:
+        def open_(path, flags, *a, **kw):  # the row's one write (Originals.record)
+            if Path(path).name == av1batch.ORIGINALS and flags & os.O_APPEND:
                 raise PermissionError(13, "Access is denied", str(path))
-            return real_open(path, mode, *a, **kw)
-        with mock.patch.object(Path, "open", open_):
+            return real_open(path, flags, *a, **kw)
+        with mock.patch.object(os, "open", open_):
             self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
         self.assertEqual(self.src.read_bytes(), SRC_BYTES)
         self.assertFalse(self.backup.exists())
@@ -321,6 +321,195 @@ class BackupIsRecorded(InProcess):
         rows = ledger(self.root)
         self.assertEqual([r[:2] for r in rows], [["a.mp4", "backup"]])
         self.assertEqual(rows[0][2:4], [str(self.backup), str(len(SRC_BYTES))])
+
+
+class MoveIsSettled(InProcess):
+    """#57 review: from the moment an original starts to move into the backup folder until its row in originals.tsv is
+    written, an interrupt, or a row that cannot be written (originals.tsv byte-locked by another program), ends with
+    the original at its path and no row, or in the backup folder and its row: by where the files are, not by how far
+    the move got. What cannot be settled then (originals.tsv cannot be read nor written) is written down and settled by
+    the next run before it reads its input; until then the file in the backup folder is no input. Before: an interrupt
+    just after the copy across volumes deleted the original (the copy was removed as unfinished), one just after the
+    move or before the output rename left the original in the backup folder without a row, and a row written by the
+    close of originals.tsv after the original had gone back named a backup that was not there."""
+
+    def interrupt(self, *extra, **kw):
+        """Run with the interrupt the patches make (a KeyboardInterrupt, as Ctrl+C), which ends the run."""
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                return self.run_main(self.root, *CONV, *extra, **kw)
+        except KeyboardInterrupt:
+            return "interrupted"
+        finally:
+            self.out = out.getvalue()
+
+    def settled(self):
+        base = self.root.parent  # (a subtest's folder)
+        self.assertEqual(lost(base, {self.src: SRC_BYTES}, [self.root], False), [], self.out)
+
+    def next_run_settles(self, *extra):
+        """A run after it: nothing lost, nothing left to settle, the original in the backup folder and recorded."""
+        self.assertIsNone(self.convert(*extra), self.out)
+        self.settled()
+        self.assertIsNone(moving(self.root))
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+        self.assertEqual([r[:2] for r in ledger(self.root)][-1:], [["a.mp4", "backup"]])
+
+    def once(self, when):
+        fired = []
+
+        def fire(*a):
+            if not fired and when(*a):
+                fired.append(a)
+                return True
+            return False
+        return fire, fired
+
+    def test_interrupt_after_the_copy_deleted_the_original_keeps_the_copy(self):
+        """Blocker 1: across volumes the original is copied, then deleted (set aside, checked, deleted). An interrupt
+        just after it was deleted: the copy is the only one left."""
+        real_unlink = Path.unlink
+        fire, fired = self.once(lambda p: p.name.startswith("a.mp4" + av1batch.QUARANTINE[0]))
+
+        def unlink(p, *a, **kw):
+            r = real_unlink(p, *a, **kw)
+            if fire(p):
+                raise KeyboardInterrupt
+            return r
+        with no_fast_path(self.src), mock.patch.object(Path, "unlink", unlink):
+            self.interrupt()
+        self.assertTrue(fired)
+        self.settled()
+        self.next_run_settles()
+
+    def test_interrupt_just_after_the_move(self):
+        """Blocker 2: the original has moved; the interrupt comes before anything else."""
+        real = av1batch.move_to_backup
+        fire, fired = self.once(lambda a, b: Path(a) == self.src)
+
+        def move(a, b):
+            r = real(a, b)
+            if fire(a, b):
+                raise KeyboardInterrupt
+            return r
+        with mock.patch.object(av1batch, "move_to_backup", move):
+            self.interrupt()
+        self.assertTrue(fired)
+        self.settled()
+        self.next_run_settles()
+
+    def test_interrupt_just_before_the_output_rename(self):
+        """Blocker 2: the original has moved; the interrupt comes as the temp output takes its name."""
+        real = Path.rename
+        fire, fired = self.once(lambda p: str(p).endswith(av1batch.TMP_SUFFIX))
+
+        def rename(p, target):
+            if fire(p):
+                raise KeyboardInterrupt
+            return real(p, target)
+        with mock.patch.object(Path, "rename", rename):
+            self.interrupt()
+        self.assertTrue(fired)
+        self.settled()
+        self.next_run_settles()
+
+    def test_interrupt_just_after_the_row(self):
+        """Blocker 3: the row is written; the interrupt comes before the run knows it is. The original stays in the
+        backup folder, where its row says."""
+        real = av1batch.Originals.record
+        fire, fired = self.once(lambda rel, where: where == "backup")
+
+        def record(self_, rel, where, *a, **kw):
+            r = real(self_, rel, where, *a, **kw)
+            if fire(rel, where):
+                raise KeyboardInterrupt
+            return r
+        with mock.patch.object(av1batch.Originals, "record", record):
+            self.interrupt()
+        self.assertTrue(fired)
+        self.settled()
+        self.next_run_settles()
+
+    def byte_lock(self, let_go="end", refuse_back=False):
+        """originals.tsv byte-locked, as another program can, from just before the original moves (Windows: writes and
+        reads of it fail) until let_go: 'end' (release() is called), or 'move back' (as the original goes back).
+        refuse_back: the move back fails. Returns (patch, release)."""
+        if os.name != "nt":
+            self.skipTest("a byte lock that makes writes fail is Windows'")
+        import msvcrt
+        path = self.root / ".av1batch" / av1batch.ORIGINALS
+        held = []
+
+        def release():
+            for f in held:
+                if not f.closed:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                    f.close()
+        self.addCleanup(release)
+        real = av1batch.move_to_backup
+
+        def move(a, b):
+            if Path(a) == self.src and not held:
+                path.touch()
+                held.append(open(path, "r+"))
+                msvcrt.locking(held[0].fileno(), msvcrt.LK_NBLCK, 1)
+            if Path(b) == self.src and refuse_back:
+                raise PermissionError(13, "The process cannot access the file because it is being used", str(b))
+            r = real(a, b)
+            if Path(b) == self.src and let_go == "move back":
+                release()
+            return r
+        return mock.patch.object(av1batch, "move_to_backup", move), release
+
+    def test_locked_originals_tsv_never_leaves_a_row_without_its_backup(self):
+        """Blocker 3: the row cannot be written (the lock is let go at the end of the run, or as the original goes
+        back: what was left to write then must not be written after it went back)."""
+        for let_go in ("move back", "end"):
+            with self.subTest(let_go=let_go):
+                self.root = self.tmp / let_go.replace(" ", "_") / "Videos"
+                self.src = self.write(self.root / "a.mp4", SRC_BYTES)
+                self.backup = self.root.parent / "Videos_orig" / "a.mp4"
+                patch, release = self.byte_lock(let_go)
+                with patch:
+                    code = self.convert()
+                release()
+                self.assertEqual(code, av1batch.FAILED_EXIT, self.out)
+                self.settled()
+                self.next_run_settles()
+
+    def test_locked_originals_tsv_and_no_way_back_keeps_the_backup_out_of_the_input(self):
+        """Blocker 3: the output rename and the move back fail too, so the original stays in the backup folder (under
+        the folder converted) without a row. A next run (by --delete-original and another backup folder) that cannot
+        write the row nor move it back either does not convert it and delete it; the run after that records it."""
+        self.backup = self.root / "BK" / "a.mp4"
+        patch, release = self.byte_lock(refuse_back=True)
+        real_rename, real_open = Path.rename, os.open
+
+        def rename(p, target):
+            if str(p).endswith(av1batch.TMP_SUFFIX):
+                raise PermissionError(13, "The process cannot access the file because it is being used", str(p))
+            return real_rename(p, target)
+        with patch, mock.patch.object(Path, "rename", rename):
+            self.assertEqual(self.convert("--backup-dir", self.root / "BK"), av1batch.FAILED_EXIT, self.out)
+        release()
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
+        self.assertEqual(Path(moving(self.root)["dst"]), self.backup)
+        self.settled()
+
+        def open_(path, flags, *a, **kw):  # the row's one write (Originals.record)
+            if Path(path).name == av1batch.ORIGINALS and flags & os.O_APPEND:
+                raise PermissionError(13, "Access is denied", str(path))
+            return real_open(path, flags, *a, **kw)
+        patch, release = self.byte_lock(refuse_back=True)
+        with patch, mock.patch.object(os, "open", open_):
+            self.convert("--delete-original", "--backup-dir", self.root / "other")
+        self.assertEqual(self.backup.read_bytes(), SRC_BYTES, self.out)
+        self.assertFalse(self.backup.with_suffix(".mkv").exists(), self.out)
+        self.assertIn("is left out", self.out)
+        self.settled()
+        self.next_run_settles("--backup-dir", self.root / "BK", "--retry-failed")  # (its first run failed)
 
 
 # ---- two processes -----------------------------------------------------------------------------------------------
@@ -381,26 +570,45 @@ def files(base):
     return out
 
 
+def moving(root):
+    """The move a run of root wrote down and left to settle (.av1batch/moving.json), or None."""
+    p = root / ".av1batch" / "moving.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
 def lost(base, originals, roots, delete):
-    """What the runs did that loses an original: originals (path -> bytes) each kept at its path, or where a row of
-    originals.tsv of one of roots names it, or (delete) deleted with its output (FAKE_OUTPUT, or the stand-in's of
-    test_file_loss) at its .mkv name. A list of findings, empty when none."""
+    """What the runs did that loses an original, or leaves originals.tsv and the files apart. Each of originals (path ->
+    bytes) is kept at its path, or where a row of originals.tsv of one of roots names it, or (delete) deleted with its
+    output (FAKE_OUTPUT, or the stand-in's of test_file_loss) at its .mkv name. Both ways: a copy of an original away
+    from its path that no row names (unless the move a run left to settle names it: the next run settles it before
+    anything else), and a last row of a file that names a backup or archive where its original is not. A list of
+    findings, empty when none."""
     now = files(base)
     rows = [r for root in roots for r in ledger(root)]
+    pending = [m["dst"] for m in map(moving, roots) if m]
+    named = lambda p, paths: any(os.path.exists(q) and os.path.samefile(q, p) for q in paths)
     findings = []
     for src, data in originals.items():
-        if now.get(src) == data:
-            continue
-        at = [p for p, b in now.items() if b == data]
+        at = [p for p, b in now.items() if b == data and p != src]
         for p in at:
-            if not any(len(r) > 2 and r[1] in ("backup", "archive", "source") and os.path.exists(r[2])
-                       and os.path.samefile(r[2], p) for r in rows):
+            if not named(p, [r[2] for r in rows if len(r) > 2 and r[1] in ("backup", "archive", "source")]
+                         + pending):
                 findings.append(f"original of {src.name} at {p}, which no row of originals.tsv names")
-        if not at:
+        if now.get(src) != data and not at:
             out = now.get(src.with_suffix(".mkv"))
             if not delete or out not in (FAKE_OUTPUT, b"\0" * 100_000):
                 findings.append(f"original of {src.name} deleted; output: "
                                 f"{'none' if out is None else f'{len(out)} bytes'}")
+    for root in roots:
+        last = {}
+        for r in ledger(root):
+            if len(r) > 2:
+                last[r[0]] = r
+        for rel, r in last.items():
+            data = originals.get(root / rel)
+            if r[1] in ("backup", "archive") and data is not None and (not os.path.exists(r[2])
+                                                                       or Path(r[2]).read_bytes() != data):
+                findings.append(f"row of {rel} names {r[2]} ({r[1]}), where its original is not")
     return findings
 
 

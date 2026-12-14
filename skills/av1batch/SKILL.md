@@ -133,7 +133,8 @@ These hold for every request, whether or not a reference file was read.
 - To end a run at once, use Ctrl+C or kill it by its PID only. Never use `pkill -f` or `killall`: they can match other processes, including the shell that runs them.
 - Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …".
   The lock goes by the folder's number, so it also holds when the folder is named another way (a drive path and `\\localhost\C$\…`).
-  When that number cannot be read, the run stops (exit 1, "Cannot tell whether another av1batch run is working on …") before changing anything.
+  When that number cannot be read, the run stops (exit 1, "Cannot tell whether another av1batch run is working on …") before it changes any video, `state.tsv` or `originals.tsv`.
+  The lock file is in the user's temp folder, so it only stops runs sharing that temp folder (not another user's, nor another PC's by a share).
   The user then makes the folder readable, or uses a folder on a file system that gives numbers (NTFS, ext4).
   `--dry-run` and `--find-dups` do not hold the lock, so they can run alongside a run in progress.
   Exception, checked once when the search starts: when its report lists deleted copies, a search takes the lock for an instant to see whether a run holds it.

@@ -211,17 +211,43 @@ class Originals:
         m = os.name == "nt" and p.startswith("\\\\") and re.match(r"\\\\\?\\unc\\|\\\\[?.]\\(?=[a-z]:)", p)
         return os.path.normcase(os.path.abspath("\\\\" * m.group().endswith("unc\\") + p[m.end():])) if m else p
 
-    def record(self, rel, where, path, size, mtime_ns="", f=None):
-        """Append a row, through f (originals.tsv opened to append before an original moved: #57) or a handle of its
-        own. Raises OSError when the row cannot be written."""
+    def record(self, rel, where, path, size, mtime_ns=""):
+        """Append a row: one unbuffered write, so nothing is left to be written later (when the file is closed, after
+        a failure was already handled: #57 review). Raises OSError when it fails; the row may then be there in part or
+        whole (last_row)."""
         with self.lock:
             row = "\n" * self.unended + "\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n"
-            if f is None:
-                with self.path.open("a", encoding="utf-8") as f:
-                    f.write(row)
-            else:
-                f.write(row)
-                f.flush()
+            try:
+                fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+                try:
+                    data = row.encode("utf-8")
+                    if os.write(fd, data) != len(data):
+                        raise OSError(f"{self.path}: the row was written in part")
+                finally:
+                    os.close(fd)
+            except BaseException:
+                self.unended = True  # what got written may end without a line break: the next row starts a new line
+                raise
+            self.noted(rel, where, path, size, mtime_ns)
+
+    def last_row(self, rel):
+        """The fields of rel's last row as originals.tsv holds them now, read again; None when it has no row; raises
+        OSError when the file cannot be read."""
+        try:
+            with self.path.open(encoding="utf-8", errors="replace", newline="") as f:
+                text = f.read()
+        except FileNotFoundError:
+            return None
+        last = None
+        for line in text.split("\n"):
+            fields = (line[:-1] if line.endswith("\r") else line).split("\t")
+            if len(fields) >= 4 and fields[0] == rel:
+                last = fields
+        return last
+
+    def noted(self, rel, where, path, size, mtime_ns=""):
+        """What this run knows of a row it has written (record), or found written (settle_move)."""
+        with self.lock:
             self.unended = False
             if where == "backup":
                 self.held[self.norm(path)] = (rel, size, mtime_ns)
@@ -1508,6 +1534,7 @@ def move_to_backup(src, dst):
                 remove_verified(dst, file_id(os.stat(dst)))  # the extra name just made; src is unchanged
             raise OSError(f"{src} changed while it was being moved to the backup; left in place")
         return True
+    src_id = None  # the original as the copy below reads it
     try:
         fo = open(dst, "xb")  # exclusive create: fails if anything is at dst
     except FileExistsError:
@@ -1529,14 +1556,160 @@ def move_to_backup(src, dst):
         if not remove_verified(src, src_id, also=is_made):
             raise OSError(f"{src} or its backup copy changed meanwhile; both left in place")
     except BaseException:
-        try:  # remove only the copy this call made, never a file put at dst since
+        # remove only the copy this call made, never a file put at dst since, and only while the original is still at
+        # src as it was: once remove_verified has set it aside or deleted it, the copy may be the only one left
+        # (#57 review: an interrupt just after that deleted both). Left there, the caller records it (settle_move)
+        try:
             st = os.stat(dst)
-            if file_id(st)[:2] == made:
+            if file_id(st)[:2] == made and (src_id is None or file_id(os.stat(src)) == src_id):
                 remove_verified(dst, file_id(st))
         except OSError:
             pass
         raise
     return True
+
+
+MOVING = "moving.json"  # in <root>/.av1batch: the original a run is moving into the backup folder now (#57 review)
+
+
+def moving_write(work, m):
+    """Write down, before it moves, which original goes where (m: rel, src, dst, its file_state): a run stopped at any
+    point after (an interrupt, a crash, the power) leaves it, and the next run settles it before it reads its input.
+    Written in full and synced, or not at all (OSError: the original is not moved)."""
+    path = work / MOVING
+    data = json.dumps(m).encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o644)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError(f"{path}: written in part")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def moving_read(work, clear=True):
+    """The record moving_write left, or None. One that cannot be read whole was cut short while it was written, before
+    its original moved: it is removed (with clear; a run without the folder's lock may see one being written)."""
+    path = work / MOVING
+    try:
+        m = json.loads(path.read_bytes().decode("utf-8"))
+        m["state"] = tuple(m["state"])
+        if not all(isinstance(m.get(k), str) for k in ("rel", "src", "dst")):
+            raise ValueError
+        return m
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        if clear:
+            moving_clear(work)
+        return None
+
+
+def moving_clear(work):
+    try:
+        (work / MOVING).unlink(missing_ok=True)
+    except OSError:
+        pass  # settled again by the next run: the same outcome
+
+
+def settle_move(originals, work, m, prefer_back=False, out=None):
+    """Make where the original of a move into the backup folder is (m, as moving_write wrote it) and originals.tsv
+    agree, by the files themselves, not by how far the move got (#57 review): after the move or what follows it failed
+    or was interrupted, and at a run's start for a record a run left. Returns
+      'src'         at its own path as it was, and no row: an extra name the move had made at dst (a hard link) goes;
+                    with prefer_back it is first moved back there (out: the output's (tmp, final), when the output had
+                    taken final: back to tmp first, so the original never goes over it)
+      'backup'      in the backup folder, and its row is originals.tsv's last row for it (written now if need be; if it
+                    cannot be, it is moved back as with prefer_back)
+      'unrecorded'  in the backup folder, and no row can be written nor read, nor can it go back; or 'missing': found
+                    at neither path.
+    Both last keep m's record for the next run, which settles it before it reads its input and until then leaves dst
+    out; the others remove it."""
+    src, dst, state = Path(m["src"]), Path(m["dst"]), tuple(m["state"])
+    at_src = lambda: file_state(src) == state
+    if not at_src():  # set aside by remove_verified and left there: back to its name
+        try:
+            names = [n for n in os.listdir(src.parent) if n.startswith(src.name + QUARANTINE[0])]
+        except OSError:
+            names = []
+        for n in names:
+            q = src.parent / n
+            if (file_state(q) or ())[2:] == state[2:]:
+                try:
+                    move_to_backup(q, src)
+                except OSError:
+                    pass
+                break
+
+    def put_back():
+        aside = False
+        if out:
+            try:
+                os.rename(out[1], out[0])
+                aside = True
+            except OSError:
+                pass  # then it goes back only when final is not src
+        try:
+            if move_to_backup(dst, src):
+                return True
+        except OSError:
+            pass
+        if aside:  # the output back at final: the original is recorded in the backup folder instead
+            try:
+                os.rename(out[0], out[1])
+            except OSError:
+                pass
+        return False
+
+    def recorded():
+        """True when originals.tsv's last row for it names dst as its backup (written now if need be), None when that
+        cannot be read."""
+        try:
+            last = originals.last_row(m["rel"])
+        except OSError:
+            return None
+        kept = file_state(dst)
+        if last and last[1] == "backup" and Originals.norm(last[2]) == Originals.norm(dst):
+            originals.noted(m["rel"], "backup", dst, state[2], kept[3] if kept else "")
+            return True
+        try:
+            originals.record(m["rel"], "backup", dst, state[2], kept[3] if kept else "")
+            return True
+        except OSError:
+            pass
+        try:
+            last = originals.last_row(m["rel"])
+        except OSError:
+            return None
+        if last and last[1] == "backup" and Originals.norm(last[2]) == Originals.norm(dst):
+            originals.noted(m["rel"], "backup", dst, state[2], kept[3] if kept else "")
+            return True
+        return False
+
+    if at_src():
+        where = "src"
+        try:  # a second name or a copy the move made: no row names it, so it goes (it never held the only copy)
+            if os.path.lexists(dst):
+                if os.path.samefile(dst, src):
+                    os.unlink(dst)
+                else:
+                    st = os.stat(dst)
+                    if st.st_size == state[2] and md5_file(dst) == md5_file(src):
+                        remove_verified(dst, file_id(st))
+        except OSError:
+            pass
+    elif not os.path.lexists(dst):
+        where = "missing"
+    elif prefer_back and put_back():
+        where = "src"
+    else:
+        r = recorded()
+        where = "backup" if r else "unrecorded" if r is None else "src" if put_back() else "unrecorded"
+    if where in ("src", "backup"):
+        moving_clear(work)
+    elif os.path.lexists(dst):
+        originals.keep(str(dst))  # no input of this run, nor of the next until it is settled
+    return where
 
 
 ENCODERS = {"nvenc": "av1_nvenc", "svt": "libsvtav1"}
@@ -2267,7 +2440,8 @@ def main():
             key = lock_key(root)
         except OSError as e:  # another run by another path could not be told apart: stop before anything changes
             sys.exit(f"Cannot tell whether another av1batch run is working on {root} (its folder number cannot be read: "
-                     f"{e}); nothing was changed. Make the folder readable, or use a folder on a file system that gives "
+                     f"{e}); no video, {state_path.name} or {ORIGINALS} was changed. Make the folder readable, or use "
+                     "a folder on a file system that gives "
                      "folder numbers (NTFS, ReFS, ext4 and most others do).")
         lock = open(lock_file(key), "w")
         try:
@@ -2314,6 +2488,20 @@ def main():
         restored = lambda old, new, size, mtime_ns: originals.moved(old, "backup", new, size, mtime_ns)
         restore_quarantined(root, restored, originals.holds)  # a backup folder under root is restored here (#43)
         restore_quarantined(backup, restored, originals.holds)
+    # an original a run was moving into the backup folder when it stopped (#57 review)
+    left = moving_read(work, clear=not report_only)
+    if left:
+        # moved back when its output never took its name: as before the run (else recorded, as its output is there)
+        where = "unsettled" if report_only else settle_move(
+            originals, work, left, prefer_back=not os.path.lexists(left.get("final") or left["src"]))
+        if where not in ("src", "backup"):  # its record stays; the file there is no input until it is settled
+            originals.keep(left["dst"])
+            say(f"    note: {left['dst']}, where a run was moving the original of {left['rel']}, is left out: "
+                + ("a run that converts settles it first" if report_only else
+                   f"it cannot be recorded in {originals.path} ({where}); run again once that file can be written"))
+        else:
+            say(f"    settled the move a run had left unfinished: the original of {left['rel']} is "
+                + (f"at {left['src']}" if where == "src" else f"in the backup folder, recorded: {left['dst']}"))
 
     videos = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
               and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
@@ -2665,57 +2853,55 @@ def main():
 
     def to_backup(src, rel, tmp, final, size):
         """Move the original src to the backup folder, its output tmp to final, and record the original's move in
-        originals.tsv, in that order. Returns (None, None) when all are done. Else (why, where the original is): 'src'
-        (not moved), 'back' (moved back), 'backup' (it could not go back: recorded in the backup folder), or 'unrecorded'
-        (in the backup folder, and no row could be written either). An original moved is recorded or moved back (#57):
-        originals.tsv is opened before it moves, and a row that cannot be written after all, or an interrupt before it
-        is written, puts the output and then the original back where they were."""
+        originals.tsv, in that order. Returns (None, 'backup') when all are done; else (why, where the original is, as
+        settle_move says). The move is written down first (moving_write), and any failure or interrupt from the move
+        on is settled by where the files are (settle_move): an original moved is recorded, or moved back (#57)."""
         dst = backup / rel
+        if os.path.lexists(dst):  # checked again by the move itself
+            return BACKUP_TAKEN, "src"
+        if os.path.lexists(work / MOVING):  # one written down before is not settled: it is not written over
+            return f"an earlier move into the backup folder is not settled yet ({work / MOVING})", "src"
+        m = {"rel": rel, "src": str(src), "dst": str(dst), "state": file_state(src), "final": str(final)}
         try:
-            rec = originals.path.open("a", encoding="utf-8")
+            if not m["state"]:
+                raise OSError(f"cannot read {src}")
+            moving_write(work, m)
         except OSError as e:
-            return f"cannot write {originals.path} ({e})", "src"
+            return f"cannot write down the move in {work / MOVING} ({e})", "src"
+        output_at_final = False
         # originals.lock is held until the row is written: an archive pass already running cannot pick the file up
         # (and record its move) before the record of the move into the backup is written
-        with rec, originals.lock:
+        with originals.lock:
             try:
-                if not move_to_backup(src, dst):
-                    return BACKUP_TAKEN, "src"
-            except OSError as e:
-                return f"backup move failed: {e}", "src"
-
-            def put_back(why, output_at_final):
-                """The original back at src (the output first back at tmp, when it took final); else recorded at dst."""
-                if output_at_final:
-                    try:
-                        os.rename(final, tmp)
-                    except OSError:
-                        pass  # then the original goes back only beside it (final is not src), never over it
+                why = None
                 try:
-                    if move_to_backup(dst, src):
-                        return why, "back"
-                except OSError:
-                    pass
-                kept = file_state(dst)
-                try:  # it stays in the backup folder: recorded there, as an original moved by a run
-                    originals.record(rel, "backup", dst, size, kept[3] if kept else "", f=rec)
-                    return why, "backup"
-                except OSError:
-                    return why, "unrecorded"
-            try:
-                tmp.rename(final)
-            except OSError as e:
-                return put_back(f"output rename failed: {e}", False)
-            try:
-                kept = file_state(dst)  # the archive pass cannot have taken it yet
-                # unreadable: no later step can match it, the record stays as written
-                originals.record(rel, "backup", dst, size, kept[3] if kept else "", f=rec)
-            except OSError as e:
-                return put_back(f"cannot write {originals.path} ({e})", True)
-            except KeyboardInterrupt:
-                put_back("interrupted", True)
+                    if not move_to_backup(src, dst):
+                        why = BACKUP_TAKEN
+                except OSError as e:
+                    why = f"backup move failed: {e}"
+                if why is None:
+                    try:
+                        tmp.rename(final)
+                        output_at_final = True
+                    except OSError as e:
+                        why = f"output rename failed: {e}"  # the original goes back
+                if why is None:
+                    kept = file_state(dst)  # the archive pass cannot have taken it yet
+                    try:  # unreadable: no later step can match it, the record stays as written
+                        originals.record(rel, "backup", dst, size, kept[3] if kept else "")
+                        moving_clear(work)
+                        return None, "backup"
+                    except OSError as e:
+                        why = f"cannot write {originals.path} ({e})"
+                where = settle_move(originals, work, m, prefer_back=not output_at_final,
+                                    out=(tmp, final) if output_at_final else None)
+                if where == "backup" and output_at_final and final.exists():  # its row was written after all
+                    return None, "backup"
+                return why, where
+            except BaseException:  # an interrupt: settled as it is, then it goes on
+                settle_move(originals, work, m, prefer_back=not output_at_final,
+                            out=(tmp, final) if output_at_final else None)
                 raise
-        return None, None
 
     converted = 0
     source_errors_done = 0  # this run's files converted from a source that gave errors while it was read
@@ -2922,17 +3108,19 @@ def main():
             why, where = to_backup(src, rel, tmp, final, size)
             if why:
                 discard(tmp)
-                if where == "back":
-                    say(f"    FAIL: {why}; original moved back to {src}")
-                    outcome(rel, "fail", size, out_size, secs, why)
-                elif where == "src":
+                if where == "src":
                     say(f"    FAIL: {why} ({backup / rel}); original left in place")
                     outcome(rel, "fail", size, out_size, secs, why)
-                else:  # still in the backup folder, recorded there or (where 'unrecorded') not even that
-                    say(f"    FAIL: {why}; original kept at {backup / rel}, move it back by hand"
-                        + (f" (it could not be recorded in {originals.path} either)" if where == "unrecorded" else ""))
-                    outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}"
-                            + (f", not in {ORIGINALS}" if where == "unrecorded" else ""))
+                elif where == "backup":
+                    say(f"    FAIL: {why}; original kept at {backup / rel}, recorded in {originals.path}; move it "
+                        "back by hand")
+                    outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
+                else:  # 'unrecorded' or 'missing': the next run settles it before it reads its input
+                    say(f"    FAIL: {why}; original " + (f"kept at {backup / rel}, which cannot be recorded in "
+                                                         f"{originals.path} now" if where == "unrecorded" else
+                                                         f"found neither at {src} nor at {backup / rel}")
+                        + f"; {work / MOVING} keeps the move, and the next run settles it before anything else")
+                    outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}, not in {ORIGINALS}")
                 continue
         say(f"    output: {final}")
         if keep:
