@@ -63,6 +63,8 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   Still tell the user to keep one way of writing the paths and, when they were mixed, before `--delete-original` or `--delete-dups`,
   to check with `--dry-run` and `--find-dups` that the backed-up originals are left out.
   Not checked: a share of another PC, a mapped network drive mixed with its share path, a volume GUID path: tell the user to write such a folder one way only.
+  Windows: a record that gives a file's 8.3 short name (`LONGVI~1.MP4`) leaves out the video with that short name in that folder (`LongVideoName.mp4`),
+  and one there whose short name cannot be read; nothing changes where 8.3 names are off or elsewhere than Windows.
   A new video at a path an old record names, or a plain video in this run's backup or archive folder, is left out too:
   to process it again, the user puts it at a path both outside this run's backup and archive folders and named by no record
   (renaming it inside those folders is not enough). Never suggest editing `originals.tsv`.

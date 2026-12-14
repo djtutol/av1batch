@@ -305,6 +305,14 @@ class Originals:
             self.named_ids[name] = {i for i in ids if isinstance(i, tuple) and i[1]}
         return folder in self.named_ids[name]
 
+    def short_names(self):
+        """The recorded file names shaped like a Windows 8.3 short name (a '~' and a digit, as LONGVI~1.MP4), as norm
+        gives them (#56). Empty elsewhere than Windows, where a name is only itself."""
+        if not hasattr(self, "shorts"):
+            self.shorts = frozenset(n for n in map(os.path.basename, self.kept) if SHORT_SHAPE.search(n)) \
+                if os.name == "nt" else frozenset()
+        return self.shorts
+
     def unsure_in(self, folder, name, share=False):
         """A recorded folder of a file called name, as a file in it is opened, that folder (a folder_stat result, of a
         folder holding such a file, read by a share when share) can be neither told from nor matched to by file number
@@ -395,6 +403,28 @@ def file_folder(path):
             s = "\\\\?\\" + s
     d = s.rpartition("\\")[0]
     return d + "\\" if d.endswith(":") else d
+
+
+SHORT_SHAPE = re.compile(r"~\d")  # in a recorded name: it may be a file's 8.3 short name (#56)
+
+
+def short_name(path):
+    """The 8.3 short name of the file at path, as Windows gives it (GetShortPathNameW, by the path as file_folder
+    reads it): the file's own name when it has no other (8.3 names off on its volume, or a name that is already one).
+    None when it cannot be read. Elsewhere than Windows, the name itself."""
+    name = os.path.basename(str(path))
+    if os.name != "nt":
+        return name
+    import ctypes
+    full = os.path.join(file_folder(path), name)
+    try:
+        get = ctypes.windll.kernel32.GetShortPathNameW
+        size = get(full, None, 0)
+        buf = ctypes.create_unicode_buffer(size + 1) if size else None
+        n = buf is not None and get(full, buf, size + 1)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return os.path.basename(buf.value) if n and n <= size and buf.value else None
 
 
 # Base name of a file: letters + number, such as ABC-1234, xyz024, abcd00009, ABC-264_A -> ("abc", 1234)
@@ -2302,7 +2332,7 @@ def main():
             return True
         return bool(held_above(p.parent)) or any(ids_of(d) & held_ids for d in real_chain(p))
 
-    def kept(p):
+    def kept_as(p):
         if (any(h in p.parents for h in in_held) or (inside_keys and Originals.norm(p).startswith(inside_keys))
                 or originals.named(p)):
             return True
@@ -2310,6 +2340,26 @@ def main():
         return (r is None or r in originals.kept or originals.named_real(r)
                 or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys)
                 or same_folder(p))
+    # A record may name a file by its 8.3 short name (LONGVI~1.MP4 for LongVideoName.mp4: #56). Where one does, each
+    # file is also tested by its own short name when that is a recorded one; a file whose short name cannot be read is
+    # tested by each recorded short name in its folder, so a record of its folder by such a name keeps it out too
+    # (what cannot be told is not deleted). No record by such a name, or no short name (8.3 names off, not Windows):
+    # nothing changes
+    shorts, aliases = originals.short_names(), {}
+
+    def alias(p):
+        """The paths p is also tested by: p's folder with its short name, or with each recorded short name."""
+        if not shorts:
+            return ()
+        if p not in aliases:
+            s = short_name(p)
+            s = s if s is None else os.path.normcase(s)
+            aliases[p] = (tuple(p.parent / n for n in sorted(shorts)) if s is None
+                          else (p.parent / s,) if s in shorts and s != os.path.normcase(p.name) else ())
+        return aliases[p]
+
+    def kept(p):
+        return kept_as(p) or any(map(kept_as, alias(p)))
     # A run that changes files leaves out a file when the file numbers cannot tell its folder from this run's backup
     # or archive folder, or from where a record names a file of its name: one of the two cannot be read, or one disk
     # gives a number by one path and none by the other (folder_unsure: #52). A run that deletes (--delete-original,
@@ -2331,7 +2381,8 @@ def main():
             return None
         d = as_read(p.parent)
         return (unsure_above(p.parent) or next(filter(None, map(unsure_of_folder, real_chain(p))), None)
-                or originals.unsure_in(stat_of(d), os.path.basename(Originals.norm(p)), is_share(d)))
+                or next(filter(None, (originals.unsure_in(stat_of(d), os.path.basename(Originals.norm(q)), is_share(d))
+                                      for q in (p, *alias(p)))), None))
     kept_out = {p for p in videos if kept(p)}
     if kept_out:
         videos = [p for p in videos if p not in kept_out]
