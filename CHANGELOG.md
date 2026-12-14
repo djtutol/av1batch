@@ -6,7 +6,7 @@ av1batch 의 버전별 변경 내용입니다. 버전은 `.claude-plugin/plugin.
 
 ### 추가
 
-- GitHub Actions 로 PR 과 main push 마다 `tests/` 를 실행합니다. Windows(Python 3.8, 3.12)와 Ubuntu(Python 3.8)에서 돌고, 실제 ffmpeg 로 하는 시험 변환 테스트도 포함합니다. (#8)
+- GitHub Actions 로 `tests/` 를 실행합니다. PR 에서는 Windows(Python 3.12)와 Ubuntu(Python 3.8)에서 돌고, 릴리스 태그(`v*`)와 수동 실행(`workflow_dispatch`)에서는 Windows(Python 3.8)까지 셋에서 돕니다. 실제 ffmpeg 로 하는 시험 변환 테스트도 포함합니다. main push 에서는 돌지 않고(PR 에서 통과한 head 를 병합), 테스트가 읽지 않는 파일(`README.md`·`README.en.md`·`skills/` 밖의 Markdown, `docs/`, `LICENSE`)만 바꾼 PR 은 건너뜁니다. 내려받은 ffmpeg 는 빌드 이름을 키로 캐시합니다. (#8)
 - 이 변경 기록(`CHANGELOG.md`)을 추가했습니다. (#8)
 - MIT 라이선스(`LICENSE`)를 추가하고, Claude Code 플러그인 매니페스트(`av1batch`, `av1-progress`)에 `license` 를 적었습니다. (#8)
 - `--detach`: 폴더 변환을 터미널·세션과 떨어진 백그라운드로 다시 띄웁니다. 그 실행이 폴더의 잠금을 잡고 로그를 열면 PID, 로그, 출력 파일(`.av1batch/run.out`) 위치를 보여 주고 0 으로 돌아옵니다. 그 전에 끝나면 그 실행의 출력과 종료 코드를 돌려줍니다. macOS 에서는 끝날 때까지 잠자기를 막습니다. SKILL.md 와 README 의 운영체제별 분리 실행 명령(`nohup`, `setsid`, `caffeinate`, `Start-Process`)을 이 옵션 하나로 바꿨고, Windows 에서 공백이 있는 경로가 둘로 갈리던 문제도 함께 없어졌습니다. (PR #20, #10)
