@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Batch-convert a directory tree of videos to AV1 (MKV), in place.
 
-Per file: encode to <name>.av1tmp.mkv next to the source -> verify (AV1,
+Per file: encode to <name>.<lock key>-<run>.av1tmp.mkv next to the source -> verify (AV1,
 duration, audio count, size ratio) -> move original to backup dir (or delete
 with --delete-original) -> rename result to <name>.mkv (mtime preserved).
 Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
@@ -211,10 +211,17 @@ class Originals:
         m = os.name == "nt" and p.startswith("\\\\") and re.match(r"\\\\\?\\unc\\|\\\\[?.]\\(?=[a-z]:)", p)
         return os.path.normcase(os.path.abspath("\\\\" * m.group().endswith("unc\\") + p[m.end():])) if m else p
 
-    def record(self, rel, where, path, size, mtime_ns=""):
+    def record(self, rel, where, path, size, mtime_ns="", f=None):
+        """Append a row, through f (originals.tsv opened to append before an original moved: #57) or a handle of its
+        own. Raises OSError when the row cannot be written."""
         with self.lock:
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write("\n" * self.unended + "\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n")
+            row = "\n" * self.unended + "\t".join((rel, where, str(path), str(size), str(mtime_ns))) + "\n"
+            if f is None:
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(row)
+            else:
+                f.write(row)
+                f.flush()
             self.unended = False
             if where == "backup":
                 self.held[self.norm(path)] = (rel, size, mtime_ns)
@@ -1314,6 +1321,15 @@ def say(msg=""):
                     f.write(f"{ts} {line}\n")
 
 
+def discard(tmp):
+    """Remove this run's temp output tmp, when it can be removed: one held open by another program (WinError 32) is
+    left for the next run to remove, and the run goes on (#57)."""
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError as e:
+        say(f"    note: cannot remove the temp output {tmp} ({e}); the next run removes it")
+
+
 def win_path(p):
     """'/mnt/d/a/b' -> 'D:\\a\\b'; a Windows path is returned as is."""
     s = str(p)
@@ -1806,9 +1822,95 @@ class Space:
         return lines
 
 
+def lock_key(root):
+    """The key of root's lock: 12 hex digits from the folder's number (st_dev, st_ino, links and junctions followed),
+    the same by any path to it: C:\\x, \\\\?\\C:\\x, \\\\localhost\\C$\\x and \\\\?\\UNC\\localhost\\C$\\x are one folder
+    and one lock (#57; before, the MD5 of the path as written made them four). Raises OSError when the number cannot
+    be read, or the file system gives none (0): another run by another path could not be told apart."""
+    st = os.stat(root)
+    if not st.st_ino:
+        raise OSError(f"the file system of {root} gives no folder number")
+    return hashlib.md5(f"{st.st_dev}:{st.st_ino}".encode()).hexdigest()[:12]
+
+
+def lock_file(key):
+    """The lock file of a key (on the local temp disk: flock on /mnt/<drive> is not reliable)."""
+    return os.path.join(tempfile.gettempdir(), f"av1batch-{key}.lock")
+
+
 def lock_path(root):
-    """The lock file of real runs on root (on the local temp disk: flock on /mnt/<drive> is not reliable)."""
-    return os.path.join(tempfile.gettempdir(), f"av1batch-{hashlib.md5(str(root).encode()).hexdigest()[:12]}.lock")
+    """The lock file of real runs on root, one per folder whatever path names it (lock_key). Raises OSError as
+    lock_key does."""
+    return lock_file(lock_key(root))
+
+
+def take_lock(f):
+    """Take the lock of the open lock file f, without waiting: its first byte. Raises BlockingIOError or
+    PermissionError when another run holds it (flock says EWOULDBLOCK, msvcrt EACCES), OSError for any other error."""
+    f.seek(0)  # the byte a run locks (msvcrt locks from the current position)
+    if fcntl:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+
+
+def let_go(f):
+    f.seek(0)
+    if fcntl:
+        fcntl.flock(f, fcntl.LOCK_UN)
+    else:
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+TMP_RUN = re.compile(r"\.([0-9a-f]{12})-[0-9a-f]{4}" + re.escape(TMP_SUFFIX) + "$")  # <stem>.<lock key>-<run>.av1tmp.mkv
+
+
+def tmp_path(src, key, run):
+    """The temp output of src in a run on the folder of lock key key: <stem>.<key>-<run>.av1tmp.mkv beside it. Its own
+    name in each run (#57): a run never writes over, or removes as a leftover, the temp output of another run going on
+    (tmp_in_use). The stem is cut, at its end, to keep the name within 255 bytes."""
+    tail = f".{key}-{run}{TMP_SUFFIX}"
+    stem = src.stem.encode()[:255 - len(tail.encode())].decode(errors="ignore")
+    return src.with_name(stem + tail)
+
+
+def file_state(path):
+    """(volume, file number, size, modification time in ns) of the file at path, links followed; None when it cannot
+    be read. Another file put at the path, or the same file written again, gives another state."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+# why a temp output is not taken for the output: it is not the file this run wrote and checked, as it was (#57)
+CHANGED = ("temp output changed after it was written and checked (another run or program wrote to it, replaced or "
+           "removed it); original kept")
+
+
+def tmp_in_use(path, key):
+    """True when the temp output at path is another run's that is going on: its name gives the lock key of another
+    folder (a run on a folder above or below this one), whose lock is held now, or cannot be tested. A name without a
+    key (made before #57), or with this run's own key (an earlier run on this folder: this run holds the lock), is a
+    leftover. The lock is taken and let go at once to test it (a run starting on that folder in that instant would find
+    it taken)."""
+    m = TMP_RUN.search(path.name)
+    if not m or m.group(1) == key:
+        return False
+    lock = lock_file(m.group(1))
+    if not os.path.exists(lock):
+        return False
+    try:
+        with open(lock, "a") as f:  # "a": a run's lock file is never emptied or written
+            try:
+                take_lock(f)
+            except (BlockingIOError, PermissionError):
+                return True
+            let_go(f)
+    except OSError:
+        return True
+    return False
 
 
 def deleted_dups_in_use(root, work):
@@ -1834,25 +1936,18 @@ def deleted_dups_in_use(root, work):
     unchecked = lambda e: (f"{report} lists deleted duplicate copies (--delete-dups), and whether another av1batch run "
                            f"is working on {root} cannot be checked ({e}): it is not written over. Search again when "
                            f"no run is working on it, or move the report aside.")
-    try:
+    try:  # (lock_path: a folder number that cannot be read cannot be tested either: #57)
         lock = open(lock_path(root), "a")  # "a": the run's lock file is never emptied or written
     except OSError as e:
         return unchecked(e)
     with lock:
         try:  # an error other than the lock being held (#42): opening, seeking, letting go, all end in one line
-            lock.seek(0)  # the byte a run locks (msvcrt locks from the current position)
             try:
-                if fcntl:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                else:
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            except (BlockingIOError, PermissionError):  # held: flock says EWOULDBLOCK, msvcrt EACCES
+                take_lock(lock)
+            except (BlockingIOError, PermissionError):  # held
                 return (f"Another av1batch run is working on {root}, and {report} lists deleted duplicate copies "
                         "(--delete-dups): it is not written over. Search again when that run has ended.")
-            if fcntl:
-                fcntl.flock(lock, fcntl.LOCK_UN)
-            else:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            let_go(lock)
         except OSError as e:
             return unchecked(e)
     return None
@@ -2167,15 +2262,19 @@ def main():
     state = load_state(state_path)
     global RUN_LOG
     if not report_only:
-        # one real run per root: a second one would delete the first one's temp output as a leftover
-        lock = open(lock_path(root), "w")
+        # one real run per folder, whatever path names it (#57): two would convert the same files at once
         try:
-            if fcntl:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            else:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            key = lock_key(root)
+        except OSError as e:  # another run by another path could not be told apart: stop before anything changes
+            sys.exit(f"Cannot tell whether another av1batch run is working on {root} (its folder number cannot be read: "
+                     f"{e}); nothing was changed. Make the folder readable, or use a folder on a file system that gives "
+                     "folder numbers (NTFS, ReFS, ext4 and most others do).")
+        lock = open(lock_file(key), "w")
+        try:
+            take_lock(lock)
         except OSError:
             sys.exit(f"Another av1batch run is already working on {root}.")
+        run_tag = secrets.token_hex(2)  # this run's temp outputs: <stem>.<key>-<run_tag>.av1tmp.mkv (tmp_path)
         RUN_LOG = work / "av1batch.log"
         say(f"=== run start (pid {os.getpid()}): {' '.join(sys.argv[1:])}")
         say(f"    encoder={args.encoder} " + (f"cq={args.cq} preset 4k={args.nv_preset_4k} fhd-and-below={args.nv_preset}" if args.encoder == "nvenc" else f"crf={args.crf} preset={args.preset}")
@@ -2201,8 +2300,15 @@ def main():
                  "Close what holds it, fix its permissions, or make it UTF-8 text, then run again.")
     if not report_only:  # a dry run must not touch the temp output of a run in progress
         for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run (a --try run's are its own)
-            if TRIAL_DIR not in t.relative_to(root).parts[:-1]:
+            if TRIAL_DIR in t.relative_to(root).parts[:-1]:
+                continue
+            if tmp_in_use(t, key):  # another run's, on a folder above or below this one (#57)
+                say(f"    note: {t} is the temp output of another av1batch run going on; left as it is")
+                continue
+            try:
                 t.unlink(missing_ok=True)
+            except OSError as e:  # held open by another program: not this run's, which writes names of its own
+                say(f"    note: cannot remove the temp output {t} ({e}); left as it is")
         # files an interrupted run had set aside to check before deleting, and originals an archive conflict
         # left under another name: the record of where an original is follows it to its name
         restored = lambda old, new, size, mtime_ns: originals.moved(old, "backup", new, size, mtime_ns)
@@ -2557,6 +2663,60 @@ def main():
         append_state(state_path, rel, status, *a)
         counts["done" if status == "done" else "fail" if status == "fail" else "skip"] += 1
 
+    def to_backup(src, rel, tmp, final, size):
+        """Move the original src to the backup folder, its output tmp to final, and record the original's move in
+        originals.tsv, in that order. Returns (None, None) when all are done. Else (why, where the original is): 'src'
+        (not moved), 'back' (moved back), 'backup' (it could not go back: recorded in the backup folder), or 'unrecorded'
+        (in the backup folder, and no row could be written either). An original moved is recorded or moved back (#57):
+        originals.tsv is opened before it moves, and a row that cannot be written after all, or an interrupt before it
+        is written, puts the output and then the original back where they were."""
+        dst = backup / rel
+        try:
+            rec = originals.path.open("a", encoding="utf-8")
+        except OSError as e:
+            return f"cannot write {originals.path} ({e})", "src"
+        # originals.lock is held until the row is written: an archive pass already running cannot pick the file up
+        # (and record its move) before the record of the move into the backup is written
+        with rec, originals.lock:
+            try:
+                if not move_to_backup(src, dst):
+                    return BACKUP_TAKEN, "src"
+            except OSError as e:
+                return f"backup move failed: {e}", "src"
+
+            def put_back(why, output_at_final):
+                """The original back at src (the output first back at tmp, when it took final); else recorded at dst."""
+                if output_at_final:
+                    try:
+                        os.rename(final, tmp)
+                    except OSError:
+                        pass  # then the original goes back only beside it (final is not src), never over it
+                try:
+                    if move_to_backup(dst, src):
+                        return why, "back"
+                except OSError:
+                    pass
+                kept = file_state(dst)
+                try:  # it stays in the backup folder: recorded there, as an original moved by a run
+                    originals.record(rel, "backup", dst, size, kept[3] if kept else "", f=rec)
+                    return why, "backup"
+                except OSError:
+                    return why, "unrecorded"
+            try:
+                tmp.rename(final)
+            except OSError as e:
+                return put_back(f"output rename failed: {e}", False)
+            try:
+                kept = file_state(dst)  # the archive pass cannot have taken it yet
+                # unreadable: no later step can match it, the record stays as written
+                originals.record(rel, "backup", dst, size, kept[3] if kept else "", f=rec)
+            except OSError as e:
+                return put_back(f"cannot write {originals.path} ({e})", True)
+            except KeyboardInterrupt:
+                put_back("interrupted", True)
+                raise
+        return None, None
+
     converted = 0
     source_errors_done = 0  # this run's files converted from a source that gave errors while it was read
     unchecked_done = 0  # this run's files converted whose encode could not be checked for such errors
@@ -2619,7 +2779,7 @@ def main():
             if est is not None:
                 say(f"    sample estimate {est:.0%}")
 
-        tmp = src.with_name(src.stem + TMP_SUFFIX)
+        tmp = tmp_path(src, key, run_tag)
         # an original this run deletes or replaces: decoded on the CPU, whose decoder reports damage that the GPU
         # decoder passes over without a line (#34); such lines keep the original (source_errors)
         enc_args = args
@@ -2651,7 +2811,7 @@ def main():
                 used_log = log_file(work / "logs", rel, ".svt.log")
                 rc = run_ffmpeg(build_cmd(file_args, src, tmp, info, vs, covers=covers, strict=True), used_log)
         except KeyboardInterrupt:
-            tmp.unlink(missing_ok=True)
+            discard(tmp)
             say("\nInterrupted. Partial output removed; re-run to resume.")
             sys.exit(130)
         secs = time.time() - t0
@@ -2659,30 +2819,33 @@ def main():
             path.unlink(missing_ok=True)
 
         if rc != 0 or not tmp.exists():
-            tmp.unlink(missing_ok=True)
+            discard(tmp)
             say(f"    FAIL (ffmpeg rc={rc}), see {used_log}")
             if no_svt and rc != 0:
                 say(f"    {NO_SVT_HINT}, then re-run with --retry-failed --encoder svt")
             outcome(rel, "fail", size, 0, secs, f"rc={rc} {tail(used_log)}")
             continue
 
-        out_size = tmp.stat().st_size
+        # the output as ffmpeg left it: what is checked below has to be this file, as it is now, until it takes the
+        # original's place (#57)
+        written = file_state(tmp)
+        out_size = written[2] if written else 0
         try:
             problem = check_output(file_args, info, vs, tmp)
         except KeyboardInterrupt:  # during the output check (test decode, frame count)
-            tmp.unlink(missing_ok=True)
+            discard(tmp)
             say("\nInterrupted. Partial output removed; re-run to resume.")
             sys.exit(130)
         d_src = duration(info, vs)
         if problem:
-            tmp.unlink(missing_ok=True)
+            discard(tmp)
             say(f"    FAIL verify: {problem}")
             outcome(rel, "fail", size, out_size, secs, problem)
             continue
 
         ratio = out_size / size
         if ratio > args.max_ratio:
-            tmp.unlink(missing_ok=True)
+            discard(tmp)
             say(f"    keep original: output would be {ratio:.0%} of original")
             outcome(rel, "skip_ratio", size, out_size, secs)
             continue
@@ -2701,7 +2864,7 @@ def main():
             try:
                 check_rc = run_ffmpeg(strict_check_cmd(src, vs), err_log)
             except KeyboardInterrupt:
-                tmp.unlink(missing_ok=True)
+                discard(tmp)
                 say("\nInterrupted. Partial output removed; re-run to resume.")
                 sys.exit(130)
             # its time apart from the encode's: secs, and the speed from it, stay the encode's own
@@ -2713,10 +2876,24 @@ def main():
                 checked = False  # failed without an error line: not known to be sound
             else:
                 check_rc = None  # the note tells only that case apart from messages not all read
-        st = src.stat()
-        os.utime(tmp, (st.st_atime, st.st_mtime))
-        # the output's bytes, so --delete-dups can later tell it from another file of its name and size
-        out_hash = md5_file(tmp)
+        # the output's bytes, so --delete-dups can later tell it from another file of its name and size; read while
+        # the output is still the file written and checked (#57: another run could empty it during the strict check).
+        # Read last here: from now on only the commit below (a rename) comes before it takes the original's place
+        checked_state = None
+        if written and written[2] and file_state(tmp) == written:
+            try:
+                out_hash = md5_file(tmp)
+                if file_state(tmp) == written:
+                    st = src.stat()
+                    os.utime(tmp, (st.st_atime, st.st_mtime))
+                    checked_state = file_state(tmp)  # with the source's times, as it takes the original's place
+            except OSError:
+                pass
+        if not checked_state or checked_state[:3] != written[:3]:
+            discard(tmp)
+            say(f"    FAIL: {CHANGED}")
+            outcome(rel, "fail", size, out_size, secs, CHANGED)
+            continue
         flagged = n_err > 0 or not checked
         why_kept = "errors reading the source" + ("" if n_err else " could not be checked")
         keep = delete and flagged
@@ -2730,43 +2907,32 @@ def main():
             # commit the output first, so a crash here never loses both files
             os.replace(tmp, final)
             if final != src and not keep:
+                if file_state(final) != checked_state:  # replaced in the instant before: the original is kept
+                    say(f"    FAIL: {CHANGED}; {final} is not the output checked")
+                    outcome(rel, "fail", size, out_size, secs, CHANGED)
+                    continue
                 try:
                     src.unlink()
+                except FileNotFoundError:  # gone already (a run on a folder above or below this one)
+                    pass
                 except PermissionError:
                     os.chmod(src, 0o666)  # Windows refuses to delete a read-only file
                     src.unlink()
         else:
-            # held until the backup is recorded below: an archive pass already running cannot pick the file up
-            # (and record its move) before the record of the move into the backup is written
-            originals.lock.acquire()
-            try:
-                why = None if move_to_backup(src, backup / rel) else BACKUP_TAKEN
-            except OSError as e:
-                why = f"backup move failed: {e}"
+            why, where = to_backup(src, rel, tmp, final, size)
             if why:
-                originals.lock.release()
-                tmp.unlink(missing_ok=True)
-                say(f"    FAIL: {why} ({backup / rel}); original left in place")
-                outcome(rel, "fail", size, out_size, secs, why)
-                continue
-            try:
-                tmp.rename(final)
-            except OSError as e:
-                # the original is already in the backup: put it back, so a retry finds it where it was
-                # (a re-run deletes the leftover temp output anyway)
-                tmp.unlink(missing_ok=True)
-                try:
-                    restored = move_to_backup(backup / rel, src)
-                except OSError:
-                    restored = False
-                originals.lock.release()
-                why = f"output rename failed: {e}"
-                if restored:
+                discard(tmp)
+                if where == "back":
                     say(f"    FAIL: {why}; original moved back to {src}")
                     outcome(rel, "fail", size, out_size, secs, why)
-                else:
-                    say(f"    FAIL: {why}; original kept at {backup / rel}, move it back by hand")
-                    outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
+                elif where == "src":
+                    say(f"    FAIL: {why} ({backup / rel}); original left in place")
+                    outcome(rel, "fail", size, out_size, secs, why)
+                else:  # still in the backup folder, recorded there or (where 'unrecorded') not even that
+                    say(f"    FAIL: {why}; original kept at {backup / rel}, move it back by hand"
+                        + (f" (it could not be recorded in {originals.path} either)" if where == "unrecorded" else ""))
+                    outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}"
+                            + (f", not in {ORIGINALS}" if where == "unrecorded" else ""))
                 continue
         say(f"    output: {final}")
         if keep:
@@ -2779,13 +2945,7 @@ def main():
             originals.record(rel, "source", src, size)
         elif delete:
             originals.record(rel, "deleted", "", size)
-        else:
-            try:
-                kept_mtime = os.stat(backup / rel).st_mtime_ns  # the archive pass cannot have taken it yet
-            except OSError:
-                kept_mtime = ""  # unreadable: no later step can match it, the record stays as written
-            originals.record(rel, "backup", backup / rel, size, kept_mtime)
-            originals.lock.release()
+        else:  # recorded by to_backup
             archiver.start()  # moves this backup on while the next file encodes
         converted += 1
         speed = (d_src or 0) / secs if secs else 0

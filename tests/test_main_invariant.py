@@ -33,6 +33,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from test_file_loss import av1batch, fake_probe, fake_run, reading_a_folder_number, share_of, share_reaches, short_of  # noqa
+import test_overlap  # noqa: E402
 
 REFERENCE = HERE / "reference" / "av1batch_f934484.py"  # main's script before #52, unchanged
 
@@ -274,6 +275,95 @@ class FixDoesNoMoreThanMain(unittest.TestCase):
                          f"violations, {len(failed)} where main raised\n")
         self.assertEqual(violations, [], "\n".join(violations[:5]))
         self.assertLess(len(failed), max(1, len(chosen) // 10), "\n".join(failed[:5]))
+
+
+# ---- #57: two runs at once ---------------------------------------------------------------------------------------
+# Another invariant, over runs that overlap: whatever two runs on one folder do at once, every original is still at its
+# path, or where a row of originals.tsv names it, or deleted (--delete-original) with its whole output at its .mkv
+# name. Each combination is two processes of the script (test_overlap.overlap, with the stand-ins of
+# tests/overlap_site): A converts sub/a.mp4 by the folder written one way and waits at one moment; B starts then, by
+# the same folder or the folder below (sub) written another way, with the same options; then A goes on. Axes: the
+# options (MODES), how A and B write the folder (OVERLAP_FORMS: drive only where the share does not reach the temp
+# folder), the moment A waits at (PAUSES; strict only with --delete-original, move only in a run that backs up), what
+# B's encode does (FATES: ends, is killed with its output empty, holds its output open), and B's folder (TARGETS). A
+# fixed seed picks CI's sample, the issue's two paths among it; AV1BATCH_OVERLAP_N picks a plain sample of N (all:
+# every combination), AV1BATCH_OVERLAP_SEED its seed. test_overlap's AV1BATCH_OVERLAP_SCRIPT runs another copy of the
+# script (main's, to count what it loses).
+MODES = {"delete": ("--delete-original",), "backup": (), "inside": ("--backup-dir", "BK"), "outside": ("--backup-dir", "OUT")}
+OVERLAP_FORMS = ("drive", "ext", "share", "longshare")
+PAUSES = ("encode", "decode", "strict", "move")
+FATES = ("run", "kill", "hold")
+TARGETS = ("same", "below")
+
+
+class Pair:
+    def __init__(self, mode, a_form, b_form, pause, fate, target):
+        self.mode, self.a_form, self.b_form, self.pause, self.fate, self.target = mode, a_form, b_form, pause, fate, target
+
+    def __str__(self):
+        return (f"{self.mode} A={self.a_form} B={self.b_form}({self.target}) A waits at {self.pause}, B's encode "
+                f"{self.fate}")
+
+    def argv(self, base, form, folder):
+        at = {"BK": base / "V" / "BK", "OUT": base / "OUT"}  # the backup folders, written as the folder is
+        opts = [spell(at[o], form) if o in at else o for o in MODES[self.mode]]
+        return [spell(folder, form), "--encoder", "svt", "--no-estimate", "--min-free-gb", "0", *opts]
+
+    def run(self, base):
+        """The findings of test_overlap.lost after the two runs on a fresh tree at base, and both outputs."""
+        v = base / "V"
+        src = v / "sub" / "a.mp4"
+        src.parent.mkdir(parents=True)
+        src.write_bytes(test_overlap.SRC_BYTES)
+        (base / "OUT").mkdir()
+        a_code, a_out, b_code, b_out, waited = test_overlap.overlap(
+            base / "run", self.argv(base, self.a_form, v), self.argv(base, self.b_form, v if self.target == "same"
+                                                                       else v / "sub"), self.pause, self.fate)
+        found = test_overlap.lost(base, {src: test_overlap.SRC_BYTES}, [v, v / "sub"], self.mode == "delete")
+        return found, waited, f"A: exit code {a_code}\n{a_out}\nB: exit code {b_code}\n{b_out}"
+
+
+def pairs():
+    forms = OVERLAP_FORMS if share_reaches(Path(tempfile.gettempdir()).resolve()) else ("drive",)
+    return [Pair(*c) for c in itertools.product(MODES, forms, forms, PAUSES, FATES, TARGETS)
+            if (c[3] != "strict" or c[0] == "delete") and (c[3] != "move" or c[0] != "delete")]
+
+
+def issue_path(c):
+    """The issue's two paths: B by the share on the same folder, killed during A's strict check, or holding its output
+    open as A moves the original to the backup folder."""
+    return c.target == "same" and c.a_form == "drive" and c.b_form == "share" and (
+        (c.mode, c.pause, c.fate) in (("delete", "strict", "kill"), ("backup", "move", "hold")))
+
+
+class OverlapKeepsEveryOriginal(unittest.TestCase):
+    SAMPLE = 8  # CI's share, the issue's two paths among it
+
+    def test_two_runs_at_once_lose_no_original(self):
+        everything = pairs()
+        n = os.environ.get("AV1BATCH_OVERLAP_N")
+        pick = random.Random(int(os.environ.get("AV1BATCH_OVERLAP_SEED", "57")))
+        if n == "all":
+            chosen = everything
+        elif n:
+            chosen = pick.sample(everything, min(int(n), len(everything)))
+        else:
+            chosen = [c for c in everything if issue_path(c)]
+            chosen += pick.sample([c for c in everything if not issue_path(c)], self.SAMPLE - len(chosen))
+        tmp = Path(tempfile.mkdtemp(prefix="av1batch-ovl-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        violations, unpaused, crashed = [], 0, []
+        for i, pair in enumerate(chosen):
+            found, waited, out = pair.run(tmp / str(i))
+            unpaused += not waited
+            if "Traceback (most recent call last)" in out:  # counted, not a violation: what it lost is in found
+                crashed.append(str(pair))
+            if found:
+                violations.append(f"{pair}\n    " + "\n    ".join(found) + "\n" + out)
+        sys.stderr.write(f"\noverlap: {len(chosen)} pairs of {len(everything)}, {len(violations)} violations, "
+                         f"{unpaused} where A ended before its moment, {len(crashed)} where a run stopped with a "
+                         f"traceback\n" + "".join(f"    traceback: {c}\n" for c in crashed))
+        self.assertEqual(violations, [], "\n".join(violations[:3]))
 
 
 if __name__ == "__main__":

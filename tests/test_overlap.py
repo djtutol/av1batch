@@ -15,14 +15,13 @@ stand-ins, and the moments a run waits at), the second by the share; they run on
 folder (Windows). The others run main() in this process with the stand-ins of test_file_loss.
 AV1BATCH_OVERLAP_SCRIPT runs the process classes with another copy of the script (to compare with main).
 """
-import contextlib, hashlib, io, os, re, shutil, subprocess, sys, tempfile, time, unittest
+import contextlib, io, os, shutil, subprocess, sys, time, unittest
 from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, fake_probe, fake_run, as_ffmpeg,  # noqa
-                            share_of, share_reaches, state_rows)
+from test_file_loss import SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, share_of, share_reaches, state_rows  # noqa
 
 SITE = HERE / "overlap_site"
 SCRIPT = Path(os.environ.get("AV1BATCH_OVERLAP_SCRIPT") or SCRIPTS / "av1batch.py")
@@ -155,13 +154,13 @@ class TempOutputs(InProcess):
 
     def test_temp_output_that_cannot_be_removed_does_not_stop_the_run(self):
         held = self.write(self.root / ("b" + av1batch.TMP_SUFFIX), b"x")
-        real = os.unlink
+        real = Path.unlink
 
-        def unlink(p, *a, **kw):
-            if Path(p) == held:  # another program holds it open (WinError 32)
+        def unlink(p, *a, **kw):  # (Path.unlink: Python 3.8's does not call os.unlink)
+            if p == held:  # another program holds it open (WinError 32)
                 raise PermissionError(13, "The process cannot access the file because it is being used", str(p))
             return real(p, *a, **kw)
-        with mock.patch.object(av1batch.os, "unlink", unlink):
+        with mock.patch.object(Path, "unlink", unlink):
             self.assertIsNone(self.convert())
         self.assertTrue(held.exists())
         self.assertIn(f"cannot remove the temp output {held}", self.out)
@@ -245,7 +244,7 @@ class BackupIsRecorded(InProcess):
     def refuse(self, rename=True, unlink=True, restore=False):
         """The temp output held open by another process (WinError 32): its rename to the output name, its removal, and
         (restore) the original's move back fail."""
-        real_rename, real_unlink, real_move = Path.rename, os.unlink, av1batch.move_to_backup
+        real_rename, real_unlink, real_move = Path.rename, Path.unlink, av1batch.move_to_backup
         busy = lambda p: PermissionError(13, "The process cannot access the file because it is being used", str(p))
 
         def rename_(path, target):
@@ -253,7 +252,7 @@ class BackupIsRecorded(InProcess):
                 raise busy(path)
             return real_rename(path, target)
 
-        def unlink_(p, *a, **kw):
+        def unlink_(p, *a, **kw):  # (Path.unlink: Python 3.8's does not call os.unlink)
             if unlink and str(p).endswith(av1batch.TMP_SUFFIX):
                 raise busy(p)
             return real_unlink(p, *a, **kw)
@@ -262,7 +261,7 @@ class BackupIsRecorded(InProcess):
             if restore and Path(dst) == self.src:
                 raise busy(dst)
             return real_move(src, dst)
-        return mock.patch.object(Path, "rename", rename_), mock.patch.object(av1batch.os, "unlink", unlink_), \
+        return mock.patch.object(Path, "rename", rename_), mock.patch.object(Path, "unlink", unlink_), \
             mock.patch.object(av1batch, "move_to_backup", move)
 
     def test_output_rename_and_removal_refused_puts_the_original_back(self):
@@ -358,7 +357,7 @@ def overlap(base, a_argv, b_argv, pause, fate):
     markers = base / "markers"
     markers.mkdir(parents=True)
     a = start(a_argv, "A", markers, base / "A.out", pause=pause)
-    waited = wait_for(lambda: (markers / "A-paused").exists() or a.poll() is not None)
+    wait_for(lambda: (markers / "A-paused").exists() or a.poll() is not None)
     waited = (markers / "A-paused").exists()
     b = start(b_argv, "B", markers, base / "B.out", fate=fate)
     wait_for(lambda: b.poll() is not None or (markers / "B-holding").exists())
