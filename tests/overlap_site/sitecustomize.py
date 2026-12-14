@@ -102,10 +102,15 @@ if DIR:
 
     subprocess.Popen = _Popen
 
-    def _moving(fn):
-        def f(a, b, *x, **kw):
+    class _Moving:
+        """os.rename or os.link, waiting first at 'move'. An object, not a function: Python 3.8's pathlib keeps
+        os.rename as a class attribute (_NormalAccessor), where a function would be bound as a method."""
+
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __call__(self, a, b, *x, **kw):
             if not str(a).endswith(".av1tmp.mkv") and str(a).lower().endswith(".mp4"):
                 _pause("move")  # an original is about to move (os.rename on Windows; os.link first elsewhere)
-            return fn(a, b, *x, **kw)
-        return f
-    os.rename, os.link = _moving(os.rename), _moving(os.link)
+            return self.fn(a, b, *x, **kw)
+    os.rename, os.link = _Moving(os.rename), _Moving(os.link)
