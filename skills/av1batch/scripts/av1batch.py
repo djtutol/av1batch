@@ -292,23 +292,25 @@ class Originals:
             self.dir_stats[d] = folder_stat(d)
         return self.dir_stats[d]
 
-    def named_in(self, folder, name):
+    def named_in(self, folder, name, opened=True):
         """True when a record names a file called name (a normalised name) in a folder whose folder_id is folder: the
         same folder by its file number, also by another spelling that norm and realpath leave apart, such as
         \\\\localhost\\C$\\x for C:\\x (#48). The folder and the name are compared, not the file's own number, so a hard
         link under another name or in another folder is not found. Each recorded folder is read by its normalised path
         (as before #52) and as a file in it is opened (as_opened). Only the records of that file name are looked up,
-        each folder once; as with named_real, the folders of a name are those of its first lookup."""
+        each folder once; as with named_real, the folders of a name are those of its first lookup. opened=False: by
+        the normalised paths only, as before #52."""
         self.index()
-        if name not in self.named_ids:
-            ids = map(self.stat, {*self.by_name.get(name, ()), *self.as_opened.get(name, ())})
-            self.named_ids[name] = {i for i in ids if isinstance(i, tuple) and i[1]}
-        return folder in self.named_ids[name]
+        if (name, opened) not in self.named_ids:
+            ids = map(self.stat, {*self.by_name.get(name, ()), *(self.as_opened.get(name, ()) if opened else ())})
+            self.named_ids[name, opened] = {i for i in ids if isinstance(i, tuple) and i[1]}
+        return folder in self.named_ids[name, opened]
 
-    def unsure_in(self, folder, name):
+    def unsure_in(self, folder, name, share=False):
         """A recorded folder of a file called name, as a file in it is opened, that folder (a folder_stat result, of a
-        folder holding such a file) can be neither told from nor matched to by file number (folder_unsure: #52), or
-        None. Each read once; when folder has a number, only those that cannot be read or give none are compared."""
+        folder holding such a file, read by a share when share) can be neither told from nor matched to by file number
+        (folder_unsure: #52), or None. Each read once; when folder has a number, only those that cannot be read or give
+        none are compared."""
         self.index()
         if name not in self.unclear:  # (all that are there, those without a number): a missing folder is told apart
             there = [(d, st) for d, st in ((d, self.stat(d)) for d in sorted(self.as_opened.get(name, ())))
@@ -316,7 +318,7 @@ class Originals:
             self.unclear[name] = there, [(d, st) for d, st in there if not (isinstance(st, tuple) and st[1])]
         there, unclear = self.unclear[name]
         return next((d for d, st in (unclear if isinstance(folder, tuple) and folder[1] else there)
-                     if folder_unsure(folder, st)), None)
+                     if folder_unsure(folder, st, share != is_share(d))), None)
 
 
 def folder_id(d):
@@ -328,6 +330,13 @@ def folder_id(d):
 
 
 MISSING, UNREADABLE = "missing", "unreadable"  # folder_stat of no folder, and of one that cannot be told
+SHARE_ROOTS = {}  # \\server\share -> whether it answers: each share read once a run (main empties it)
+SHARE = re.compile(r"(\\\\\?\\UNC\\|\\\\(?![?.]\\))[^\\/]+[\\/][^\\/]+", re.I)  # \\server\share, \\?\UNC\server\share
+
+
+def is_share(path):
+    """True when path names a folder by a share (\\\\server\\share\\..., \\\\?\\UNC\\...), not by a drive."""
+    return bool(SHARE.match(str(path)))
 
 
 def folder_stat(d):
@@ -337,11 +346,16 @@ def folder_stat(d):
     try:
         st = os.stat(d)
     except FileNotFoundError:
-        m = re.match(r"(\\\\\?\\UNC\\|\\\\(?![?.]\\))[^\\/]+[\\/][^\\/]+", str(d), re.I)
+        m = SHARE.match(str(d))
         if m:  # a share: missing only when the share itself answers
-            try:
-                os.stat(m.group() + "\\")
-            except (OSError, ValueError):
+            key = m.group().lower()
+            if key not in SHARE_ROOTS:
+                try:
+                    os.stat(m.group() + "\\")
+                    SHARE_ROOTS[key] = True
+                except (OSError, ValueError):
+                    SHARE_ROOTS[key] = False
+            if not SHARE_ROOTS[key]:
                 return UNREADABLE
         return MISSING
     except ValueError:  # not a path that can name a folder (a NUL in it)
@@ -351,16 +365,17 @@ def folder_stat(d):
     return (st.st_dev, st.st_ino)
 
 
-def folder_unsure(a, b):
+def folder_unsure(a, b, mixed=False):
     """True when two folder_stat results a and b can be neither told apart nor matched by file number (#52): one
     folder cannot be read while the other is there, or one volume (st_dev) gives a number to one and none to the
-    other, as one disk read by its drive path and by a share may. Two numbers, another volume, a missing folder, or
-    no number on either (a file system that gives none: compared by path, as before) can be told."""
+    other, as one disk read by its drive path and by a share may, or none to either when mixed: the two were read one
+    by a drive path and one by a share, which the paths cannot compare. Two numbers, another volume, a missing folder,
+    or no number on either read by one kind of path (compared by path, as before) can be told."""
     if MISSING in (a, b):
         return False
     if UNREADABLE in (a, b):
         return True
-    return a[0] == b[0] and (a[1] == 0) != (b[1] == 0)
+    return a[0] == b[0] and ((a[1] == 0) != (b[1] == 0) or (mixed and a[1] == 0 and b[1] == 0))
 
 
 def file_folder(path):
@@ -417,12 +432,15 @@ def vr_groups_first(files, root, state):
     return [p for k in order for p in sorted(groups[k], key=natural)]
 
 
-def collect_group(root, key, dirs, state, state_path, kept_here=None):
+def collect_group(root, key, dirs, state, state_path, kept_here=None, stays=lambda p: None):
     """Move the video files of one VR group spread over several folders into one folder: a folder whose
     name has the base name, holding the most of its files (ties: the folder of the first part).
     A name already taken in the target is left where it is, and so are the files of kept_here (rel -> output rel):
     an original kept at its own path for errors reading the source, and its output, which state.tsv and
-    originals.tsv know at that path only. Emptied folders are removed."""
+    originals.tsv know at that path only, and a file stays(p) gives a reason for: one the run leaves out as a kept
+    original, or whose folder it cannot tell from one (#52). They count for the target folder as before; a group whose
+    target holds only such files is not gathered (nothing is moved into a place where originals are kept). Emptied
+    folders are removed."""
     stay = {r: "original kept at its own path (errors reading the source)" for r in kept_here or {}}
     stay.update({o: f"output of {r}, whose original is kept at its own path" for r, o in (kept_here or {}).items()})
     files = sorted((p for d in dirs if d.is_dir() for p in d.iterdir()
@@ -433,6 +451,10 @@ def collect_group(root, key, dirs, state, state_path, kept_here=None):
         return
     target = max(folders, key=lambda d: (name_key(d.name) == key[1], sum(p.parent == d for p in files),
                                          d == files[0].parent))
+    if all(stays(p) for p in files if p.parent == target):  # such as a junction to a folder in the backup folder
+        say(f"    collect: {key[1][0].upper()}-{key[1][1]:03d} not gathered: its target folder "
+            f"{target.relative_to(root)} holds only files left out of this run (#52)")
+        return
     moved = 0
     for p in files:
         dst = target / p.name
@@ -440,6 +462,10 @@ def collect_group(root, key, dirs, state, state_path, kept_here=None):
             continue
         if p.relative_to(root).as_posix() in stay:
             say(f"    collect: {p.relative_to(root)} left in place: {stay[p.relative_to(root).as_posix()]}")
+            continue
+        why = stays(p)
+        if why:
+            say(f"    collect: {p.relative_to(root)} left in place: {why}")
             continue
         if dst.exists():
             say(f"    collect: {p.relative_to(root)} left in place, {p.name} already in target folder")
@@ -2208,6 +2234,7 @@ def main():
     # Each folder is read by its path (as before #52) and as a file in it is opened (file_folder): a folder name that
     # ends in a space or dots ('BK ', 'BK..') is read as that folder by the second, as another by the first (#52)
     stats = {}
+    SHARE_ROOTS.clear()  # a share that did not answer in an earlier run in this process is asked again
 
     def stat_of(d):
         if d not in stats:
@@ -2227,7 +2254,6 @@ def main():
             ids[d] = {st for st in map(stat_of, readings(d)) if isinstance(st, tuple) and st[1]}
         return ids[d]
     held_ids = set().union(*map(ids_of, held))
-    root_ids = ids_of(root)
 
     moved_dirs = {}  # p.parent -> real_folder of a file in it that is not a link
 
@@ -2251,7 +2277,7 @@ def main():
         a = real_folder(p)
         chain = []
         while a:
-            if ids_of(a) & root_ids:  # root, by its file number: what root holds is input, as for p.parents
+            if ids_of(a) & ids_of(root):  # root, by its file number: what root holds is input, as for p.parents
                 break
             chain.append(a)
             up = os.path.dirname(a)
@@ -2281,14 +2307,25 @@ def main():
             return True
         return bool(held_above(p.parent)) or any(ids_of(d) & held_ids for d in real_chain(p))
 
-    def kept(p):
+    # the same test as before #52: each folder by its own path only, no real_chain. Not for leaving files out; for the
+    # folders --collect-vr gathers a group from, which stay those of before #52 (main below)
+    first_id = lambda d: next((st for st in [stat_of(str(d))] if isinstance(st, tuple) and st[1]), None)
+    first_held = {i for i in map(first_id, held) if i}
+    held_above_before = upward(lambda d: first_id(d) in first_held)
+
+    def same_folder_before(p):
+        i = first_id(p.parent)
+        return bool(i and originals.named_in(i, os.path.basename(Originals.norm(p)), opened=False)
+                    or held_above_before(p.parent))
+
+    def kept(p, same=same_folder):
         if (any(h in p.parents for h in in_held) or (inside_keys and Originals.norm(p).startswith(inside_keys))
                 or originals.named(p)):
             return True
         r = real(p)
         return (r is None or r in originals.kept or originals.named_real(r)
                 or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys)
-                or same_folder(p))
+                or same(p))
     # A run that deletes (--delete-original, --delete-dups) leaves out a file when the file numbers cannot tell its
     # folder from this run's backup or archive folder, or from where a record names a file of its name: one of the two
     # cannot be read, or one disk gives a number by one path and none by the other (folder_unsure: #52). Other runs, a
@@ -2296,16 +2333,20 @@ def main():
     deleting = (args.delete_original or args.delete_dups) and not report_only
     as_read = lambda d: readings(d)[-1]  # the reading that is d as a file in it is opened
 
-    held_stats = [(h, stat_of(as_read(h))) for h in held]
-    unsure_of_folder = lambda d: next((h for h, hs in held_stats if folder_unsure(stat_of(as_read(d)), hs)), None)
+    held_stats = [(h, stat_of(as_read(h)), is_share(as_read(h))) for h in held]
+
+    def unsure_of_folder(d):
+        st, share = stat_of(as_read(d)), is_share(as_read(d))
+        return next((h for h, hs, hshare in held_stats if folder_unsure(st, hs, share != hshare)), None)
     unsure_above = upward(unsure_of_folder)
 
-    def unsure(p):
-        """The folder that p's folder cannot be told from (deleting only), or None."""
-        if not deleting:
+    def unsure(p, always=False):
+        """The folder that p's folder cannot be told from (deleting only, unless always), or None."""
+        if not (deleting or always):
             return None
+        d = as_read(p.parent)
         return (unsure_above(p.parent) or next(filter(None, map(unsure_of_folder, real_chain(p))), None)
-                or originals.unsure_in(stat_of(as_read(p.parent)), os.path.basename(Originals.norm(p))))
+                or originals.unsure_in(stat_of(d), os.path.basename(Originals.norm(p)), is_share(d)))
     kept_out = {p for p in videos if kept(p)}
     if kept_out:
         videos = [p for p in videos if p not in kept_out]
@@ -2319,11 +2360,17 @@ def main():
         videos = [p for p in videos if p not in unsure_of]
         shown = sorted(p.relative_to(root).as_posix() for p in unsure_of)
         n, first = len(unsure_of), min(unsure_of, key=lambda p: p.relative_to(root).as_posix())
+        others = len(set(map(str, unsure_of.values()))) - 1  # the line names one of the folders
         say(f"  {n} video file{'s' if n != 1 else ''} left out: cannot tell whether "
-            + ("its folder is" if n == 1 else "their folders are") + f" {unsure_of[first]}, where originals are kept: a "
-            "folder number cannot be read, or is read by one path and not by the other; not converted, not deleted "
-            "(give the folders by one kind of path, drive or share): " + ", ".join(shown[:3])
+            + ("its folder is" if n == 1 else "their folders are") + f" {unsure_of[first]}"
+            + (f" or {others} other folder{'s' if others != 1 else ''}" if others else "") + ", where originals are "
+            "kept: a folder number cannot be read, or is read by one path and not by the other, or by neither; not "
+            "converted, not deleted (give the folders by one kind of path, drive or share): " + ", ".join(shown[:3])
             + (", ..." if len(shown) > 3 else ""))
+    # --collect-vr gathers a group from the folders it did before #52: also those of the files #52 leaves out here
+    # (collect_group moves none of them), so it picks the same target folder (#52)
+    left_out_now = [p for p in ({p for p in kept_out if not kept(p, same_folder_before)} | set(unsure_of))
+                    if p.stat().st_size > MIN_BYTES] if args.collect_vr else []  # sizes read as for files, below
     files = [p for p in videos if p.stat().st_size > MIN_BYTES]
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
     # handled, and the output of a conversion it records as done (a small source makes a small output)
@@ -2415,17 +2462,25 @@ def main():
 
     # VR groups over several folders are gathered into one once their last file has been handled
     name_dirs = collections.defaultdict(set)
-    for p in files:
+    for p in files + left_out_now:
         k = vr_group(p, root)
         if isinstance(k, tuple) and k[0] == "name":
             name_dirs[k].add(p.parent)
     left = collections.Counter(vr_group(p, root) for p in todo)
 
+    def stays(p):  # why collect_group leaves p where it is, as main leaves it out of this run (#52), or None
+        if kept(p):
+            return "an original kept there (where originals are kept, or where " + ORIGINALS + " names one)"
+        # in every run: a move would take an original away from the path a record names, where a later run that
+        # deletes looks for it (PR #55 review 1)
+        w = unsure(p, always=True)
+        return w and f"cannot tell whether its folder is {w}, where originals are kept"
+
     def settle(p):
         k = vr_group(p, root)
         left[k] -= 1
         if left[k] == 0 and k in name_dirs:
-            collect_group(root, k, name_dirs[k], state, state_path, kept_here)
+            collect_group(root, k, name_dirs[k], state, state_path, kept_here, stays)
 
     # originals kept at their own path for errors reading the source (earlier runs and this one): not collected
     kept_here = {r: out for r, (_, where, out) in earlier_errors.items() if where == "source"}
@@ -2433,7 +2488,7 @@ def main():
         name_dirs.clear()
     for k, dirs in name_dirs.items():  # groups finished in earlier runs
         if left[k] == 0 and len(dirs) > 1:
-            collect_group(root, k, dirs, state, state_path, kept_here)
+            collect_group(root, k, dirs, state, state_path, kept_here, stays)
 
     counts = collections.Counter()  # this run's files: done, skip, fail
 

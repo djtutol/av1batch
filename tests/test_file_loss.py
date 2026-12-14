@@ -1785,6 +1785,71 @@ def reading_a_folder_number():
     return sys._getframe(2).f_code.co_name in ("folder_stat", "folder_id")
 
 
+def no_folder_numbers():
+    """os.stat made to give no file number (st_ino 0) for every folder, where the script reads a folder's number: a
+    file system that gives none. Files, and folders read by anything else, are read as they are."""
+    real_stat = os.stat
+
+    def stat(p, *a, **kw):
+        st = real_stat(p, *a, **kw)
+        return os.stat_result((st.st_mode, 0, st.st_dev) + tuple(st)[3:10]) \
+            if S_ISDIR(st.st_mode) and reading_a_folder_number() else st
+    return mock.patch.object(av1batch.os, "stat", stat)
+
+
+VR_PART = "ABC-123-p{}.mp4"  # parts of one VR group (a folder named VR on their path): one base name, ABC-123
+
+
+def vr_part(n):
+    """The bytes of part n of the VR group: the original's for part 5, else other bytes of the same size class."""
+    return SRC_BYTES if n == 5 else SRC_BYTES + bytes([n, 0x5a])
+
+
+class CollectLeavesOriginals(Tmp):
+    """#52 (PR #55 review 1, finding 1): --collect-vr gathered a VR group from its folders again, kept originals
+    included: an original recorded in the group's folder was moved away from the path originals.tsv names, and a
+    later --delete-vr-original run deleted it. A file the run leaves out is never moved; the target folder is chosen
+    as before."""
+
+    convert, sources = BackupUnderRoot.convert, BackupUnderRoot.sources
+    ledger = staticmethod(BackupUnderRoot.ledger)
+
+    def first_backup(self, local, backup):
+        """Part 5 at the top of local, converted with --backup-dir backup (local\VR\A, or that folder by another
+        path): originals.tsv records it at VR\A, inside the folder converted."""
+        self.write(local / VR_PART.format(5), vr_part(5))
+        self.assertEqual(self.convert(local, "--backup-dir", backup)[0], None)
+        kept = local / "VR" / "A" / VR_PART.format(5)
+        self.assertEqual(kept.read_bytes(), SRC_BYTES)
+        self.assertTrue(os.path.samefile(self.ledger(local)[VR_PART.format(5)][2], kept))
+        return kept
+
+    def assert_part5_kept(self, local):
+        where, path = self.ledger(local)[VR_PART.format(5)][1:3]
+        self.assertEqual(where, "backup")
+        self.assertEqual(hashlib.sha256(Path(path).read_bytes()).hexdigest(), hashlib.sha256(SRC_BYTES).hexdigest())
+
+    def test_collect_vr_leaves_a_recorded_original_where_it_is(self):
+        # the group's other inputs: part 3 beside the recorded original in VR\A, parts 1, 2, 4 in VR\B. B holds the
+        # most, so it is the target as before; part 3 is moved there, the recorded part 5 is left in place
+        for flag in ("--delete-original", "--delete-dups"):
+            with self.subTest(flag=flag):
+                local = self.tmp / f"collect{flag}" / "V"
+                kept = self.first_backup(local, local / "VR" / "A")
+                self.write(local / "VR" / "A" / VR_PART.format(3), vr_part(3))
+                for n in (1, 2, 4):
+                    self.write(local / "VR" / "B" / VR_PART.format(n), vr_part(n))
+                code, out = self.convert(local, "--backup-dir", local.parent / "OUT", "--collect-vr",
+                                         "--skip-codec", "h264", flag)
+                self.assertEqual(code, None, out)
+                self.assertIn(f"collect: {Path('VR/A') / VR_PART.format(5)} left in place: an original kept there", out)
+                self.assertIn(f"collect: 1 file(s) of ABC-123 -> {Path('VR/B')}", out)
+                self.assertEqual(kept.read_bytes(), SRC_BYTES)
+                self.assertEqual({p.name for p in (local / "VR" / "B").iterdir()},
+                                 {VR_PART.format(n) for n in (1, 2, 3, 4)})
+                self.assert_part5_kept(local)
+
+
 class MixedPathsLeftOver(DriveAndSharePath):
     """#52: the three losses #48 left when one PC's drive path and its share are mixed. A folder whose name ends in a
     space or dots, a junction to a folder inside the backup folder, and a folder whose file number cannot be read
@@ -1872,18 +1937,18 @@ class MixedPathsLeftOver(DriveAndSharePath):
                 self.assertNotIn("left out", out)
                 self.assertIn("3 files to process", out)
 
-    def unreadable(self, folder, how):
-        """os.stat made to fail (how 'denied') or give no file number ('no number') for folder by the share, in
-        both spellings, where the script reads a folder's number; any other path or reading, folder by its drive path
-        included, is read as it is."""
+    def unreadable(self, folder, how, *more):
+        """os.stat made to fail (how 'denied') or give no file number ('no number') for folder (and the folders more)
+        by the share, in both spellings, where the script reads a folder's number; any other path or reading, folder by
+        its drive path included, is read as it is."""
         real_stat = os.stat
-        target = os.path.normcase(str(share_of(folder, "plain")))
+        targets = {os.path.normcase(str(share_of(f, "plain"))) for f in (folder, *more)}
 
         def stat(p, *a, **kw):
             s = os.path.normcase(os.fspath(p)).rstrip("\\")
             if s.startswith("\\\\?\\unc\\"):
                 s = "\\\\" + s[8:]
-            if s == target and reading_a_folder_number():
+            if s in targets and reading_a_folder_number():
                 if how == "denied":
                     raise PermissionError(13, "Access is denied", os.fspath(p))
                 st = real_stat(p, *a, **kw)
@@ -1934,19 +1999,122 @@ class MixedPathsLeftOver(DriveAndSharePath):
         backup = local / "BK"
         self.assertEqual(self.convert(local, "--backup-dir", backup)[0], None)
         self.write(local / "new.mp4", self.OTHER)
-        real_stat = os.stat
-
-        def stat(p, *a, **kw):
-            st = real_stat(p, *a, **kw)
-            return os.stat_result((st.st_mode, 0, st.st_dev) + tuple(st)[3:10]) \
-                if S_ISDIR(st.st_mode) and reading_a_folder_number() else st
-        with mock.patch.object(av1batch.os, "stat", stat):
+        with no_folder_numbers():
             code, out = self.convert(local, "--backup-dir", backup, "--delete-original")
         self.assertEqual(code, None, out)
         self.assertNotIn("cannot tell whether", out)
         self.assertIn("1 files to process", out)
         self.assert_original_kept(local)
         self.assertEqual(self.sources(local), {"a.mp4", "new.mp4"}, out)
+
+    def test_no_file_numbers_by_drive_and_share_cannot_be_told(self):
+        # PR #55 review 1, finding 2: one volume that gives no folder a number, the folder converted by its drive path
+        # and its backup folder by the share. Neither path nor number can tell BK from the folders under root, so a
+        # deleting run leaves their videos out with a line: with the same --backup-dir (this run's backup folder), and
+        # with the default backup, where only the record names BK (a record of the same name)
+        for again in (True, False):
+            for flag in self.FLAGS:
+                with self.subTest(again=again, flag=flag):
+                    local = self.tmp / f"zeros{again}{flag}" / "Videos"
+                    self.write(local / "a.mp4", SRC_BYTES)
+                    backup = share_of(local / "BK", "plain")
+                    self.assertEqual(self.convert(local, "--backup-dir", backup)[0], None)
+                    with no_folder_numbers():
+                        code, out = self.convert(local, *(("--backup-dir", backup) if again else ()), flag)
+                    self.assertEqual(code, None, out)
+                    self.assertIn("1 video file left out: cannot tell whether its folder is", out)
+                    self.assert_original_kept(local)
+                    self.assertEqual(self.sources(local), {"a.mp4"}, out)
+
+    def test_no_file_numbers_by_one_kind_of_path_as_before(self):
+        # the controls: the folder converted and its backup folder both by the share (both by the drive path:
+        # test_no_file_numbers_anywhere_as_before). Compared by path as before; a new file in a subfolder is converted
+        for form in ("plain", "long"):
+            with self.subTest(form=form):
+                local = self.tmp / f"zeros_share_{form}" / "Videos"
+                self.write(local / "a.mp4", SRC_BYTES)
+                root, backup = share_of(local, form), share_of(local / "BK", form)
+                self.assertEqual(self.convert(root, "--backup-dir", backup)[0], None)
+                self.write(local / "sub" / "new.mp4", self.OTHER)
+                with no_folder_numbers():
+                    code, out = self.convert(root, "--backup-dir", backup, "--delete-original")
+                self.assertEqual(code, None, out)
+                self.assertNotIn("cannot tell whether", out)
+                self.assertIn("1 files to process", out)
+                self.assert_original_kept(local)
+                self.assertEqual(self.sources(local), {"a.mp4", "sub/new.mp4"}, out)
+
+    def test_line_counts_the_folders_it_cannot_tell(self):
+        # PR #55 review 1: two recorded folders that cannot be read; the line names one and counts the other
+        local = self.tmp / "twofolders" / "Videos"
+        self.write(local / "a.mp4", SRC_BYTES)
+        self.assertEqual(self.convert(local, "--backup-dir", share_of(local / "K1", "plain"))[0], None)
+        self.write(local / "b.mp4", self.OTHER)
+        self.assertEqual(self.convert(local, "--backup-dir", share_of(local / "K2", "plain"))[0], None)
+        with self.unreadable(local / "K1", "denied", local / "K2"):
+            code, out = self.convert(local, "--delete-original")
+        self.assertEqual(code, None, out)
+        self.assertRegex(out, r"(?i)2 video files left out: cannot tell whether their folders are \S+k[12] or 1 other "
+                              r"folder, where originals are kept")
+        self.assert_original_kept(local)
+        self.assert_original_kept(local, "b.mp4", self.OTHER)
+
+    def test_collect_vr_leaves_a_file_it_cannot_tell(self):
+        # finding 1 with a folder that cannot be told: the original recorded by the share in VR\A, whose number the
+        # share reading does not give in the next run (root by its drive path). Part 3 beside it is moved to VR\B.
+        # Also in a run that backs up (no delete option): a move would take the original away from the path the record
+        # names, where a later run that deletes looks for it
+        for flag in self.FLAGS + ("backup",):
+            with self.subTest(flag=flag):
+                local = self.tmp / f"collect_unsure{flag}" / "V"
+                kept = CollectLeavesOriginals.first_backup(self, local, share_of(local / "VR" / "A", "plain"))
+                self.write(local / "VR" / "A" / VR_PART.format(3), vr_part(3))
+                for n in (1, 2, 4):
+                    self.write(local / "VR" / "B" / VR_PART.format(n), vr_part(n))
+                with self.unreadable(local / "VR" / "A", "no number"):
+                    code, out = self.convert(local, "--backup-dir", share_of(local.parent / "OUT", "plain"),
+                                             "--collect-vr", "--skip-codec", "h264", *((flag,) if flag != "backup" else ()))
+                self.assertEqual(code, None, out)
+                if flag != "backup":
+                    self.assertIn("1 video file left out: cannot tell whether its folder is", out)
+                self.assertIn(f"collect: {Path('VR/A') / VR_PART.format(5)} left in place: cannot tell whether its "
+                              "folder is", out)
+                self.assertEqual(kept.read_bytes(), SRC_BYTES)
+                self.assertEqual({p.name for p in (local / "VR" / "B").iterdir()},
+                                 {VR_PART.format(n) for n in (1, 2, 3, 4)})
+                CollectLeavesOriginals.assert_part5_kept(self, local)
+
+    def test_collect_vr_through_a_junction_then_delete_vr_original(self):
+        # the review's run: part 5 recorded in VR\A; part 3 in VR\A, parts 1, 2, 4 in VR\B, parts 1 to 5 in OUT\sub
+        # outside root, and the junction VR\ABC-123 to OUT\sub; OUT, by the share, is the next runs' backup folder.
+        # The junction's folder is the target as before (its name is the group's), and it holds only files left out
+        # (OUT\\sub is in the backup folder): the group is not gathered, so nothing moves into the backup folder and the
+        # recorded part 5 stays. Then --delete-original --delete-vr-original: part 5's bytes stay recorded
+        for flag in self.FLAGS:
+            with self.subTest(flag=flag):
+                base = self.tmp / f"collect_j{flag}"
+                local, out_dir = base / "V", base / "OUT"
+                kept = CollectLeavesOriginals.first_backup(self, local, local / "VR" / "A")
+                self.write(local / "VR" / "A" / VR_PART.format(3), vr_part(3))
+                for n in (1, 2, 4):
+                    self.write(local / "VR" / "B" / VR_PART.format(n), vr_part(n))
+                for n in range(1, 6):
+                    self.write(out_dir / "sub" / VR_PART.format(n), vr_part(n) + b"out")
+                junction(local / "VR" / "ABC-123", out_dir / "sub")
+                backup = share_of(out_dir, "plain")
+                code, out = self.convert(local, "--backup-dir", backup, "--collect-vr", "--skip-codec", "h264", flag)
+                self.assertEqual(code, None, out)
+                self.assertEqual(kept.read_bytes(), SRC_BYTES)
+                self.assertIn(f"collect: ABC-123 not gathered: its target folder {Path('VR/ABC-123')} holds only files "
+                              "left out of this run", out)
+                self.assertNotIn("collect: 1 file", out)
+                CollectLeavesOriginals.assert_part5_kept(self, local)
+                code, out = self.convert(local, "--backup-dir", backup, "--delete-original", "--delete-vr-original")
+                self.assertEqual(code, None, out)
+                self.assertEqual(kept.read_bytes(), SRC_BYTES)
+                CollectLeavesOriginals.assert_part5_kept(self, local)
+                self.assertEqual({p.name for p in (out_dir / "sub").iterdir()}, {VR_PART.format(n) for n in range(1, 6)})
+                (local / "VR" / "ABC-123").rmdir()  # the junction, before the temp folder is removed
 
 
 if __name__ == "__main__":
