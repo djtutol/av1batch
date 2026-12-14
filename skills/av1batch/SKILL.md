@@ -38,8 +38,8 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   a junction straight to a folder inside the backup or archive folder, also with a drive path and a share mixed and no record row: the folders above its real location are compared by number, up to the root).
   It says so at its start (`N video file(s) left out as kept originals, ...: <first names>`).
   Such a file is not converted, not deleted by `--delete-original`, never chosen as a copy to delete by `--find-dups` or `--delete-dups`,
-  and not moved by `--collect-vr`: a VR group with such a file is not gathered at all (`collect: <name> not gathered: ...`),
-  as gathering the rest could pick another target folder and move other files
+  and not moved by `--collect-vr`: a run that leaves any file out for safety gathers no VR group at all
+  (`collect: skipped this run (N file(s) left out for safety; ...)`, also in the `Result:` line and shown by `--dry-run`): tell the user to resolve them and run again
   (nor an output `state.tsv` finds in such a place for a file converted twice).
   Exception: with `--backup-dir` (or `--archive-dir`) the root itself or a folder above it, plain input under the root is not left out.
   Windows paths are compared with `\\?\C:\...`, `\\.\C:\...` and `\\?\UNC\...` taken as `C:\...` and `\\server\...`, so writing one side that way changes nothing;
@@ -55,7 +55,7 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   folder of its name (one side unreadable, one volume numbered by one path and 0 by the other, or 0 on both when one is read by a drive path and
   the other by a share), and says so in one line (`N video file(s) left out: cannot tell whether its folder is <folder>, where originals are kept: ...`,
   with `or N other folder(s) (one named for each file)` when there are more: one folder counted for each video); `--dry-run` and `--find-dups` do not show it.
-  `--collect-vr` does not gather the VR group of such a video. A share folder that is not found is missing only if the share's root answers when asked again;
+  `--collect-vr` gathers nothing in such a run. A share folder that is not found is missing only if the share's root answers when asked again;
   a network path or share name error (WinError 53, 67) always counts as unreadable.
   If this run's backup or archive folder cannot be read, every video in the subfolders of the root may be left out this way (videos directly in the root
   are compared with the record only): tell the user that the run then converts next to nothing, and to write the paths one way and run again.

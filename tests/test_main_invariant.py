@@ -6,14 +6,17 @@ Each combination builds one synthetic tree twice and runs main()'s two versions 
 it was (tests/reference/av1batch_f934484.py, byte for byte) and the script now. No ffmpeg: every file is skipped by
 --skip-codec h264, so what a version would convert (and, with --delete-original, delete) is the list it picks to
 process (vr_groups_first's result), and what it deletes or moves (--delete-dups, --collect-vr) is read from the tree.
-The fix's list must be within main's, and the files it took away from their paths within main's.
+The files the fix took away from their paths must be within main's, and its list within main's list and the files
+main took away (a file main deleted as a copy may be one the fix keeps, as it leaves the other copy out, and
+processes: review 3).
 
-Axes: how root, --backup-dir and the paths originals.tsv records are written (drive C:\\, its \\\\?\\ form, this PC's
+Axes: the VR layout (LAYOUTS: which file the record names, a part of the group or a video outside it with a
+part's bytes), how root, --backup-dir and the paths originals.tsv records are written (drive C:\\, its \\\\?\\ form, this PC's
 administrative share \\\\localhost\\C$, its \\\\?\\UNC form; drive only where the share does not reach the temp
 folder), no folder numbers (st_ino 0), the share failing (from the first reading, after two readings, with a network
 error number, only at the recorded folders, or no access there), a record or none, the backup folder (inside root,
-outside it, a missing one, the default) and the options. A fixed seed picks CI's sample; AV1BATCH_INVARIANT_N picks
-more (all: every combination). A violation names its combination.
+outside it, a missing one, the default) and the options. A fixed seed picks CI's sample (16 of its 72 from focused(), review 3's case);
+AV1BATCH_INVARIANT_N picks a plain sample of N (all: every combination), AV1BATCH_INVARIANT_SEED its seed. A violation names its combination.
 """
 import contextlib, hashlib, importlib.util, io, itertools, os, random, re, shutil, sys, tempfile, unittest
 from pathlib import Path
@@ -42,7 +45,9 @@ OPTIONS = (("--delete-original",), ("--delete-dups",), ("--delete-original", "--
 P = "ABC-123-p{}.mp4"
 # VR group ABC-123: (the part recorded in VR\A beside part 3, the parts in VR\B). The second is review 2's finding 2,
 # where VR\A and VR\B hold two each once the recorded part is kept
-LAYOUTS = {"rec5": (5, (1, 2, 4)), "rec1": (1, (2, 4))}
+# "other1" is review 3's: the record names VR\other.mp4, outside the group, which has part 1's bytes, so a run that
+# leaves it out keeps part 1 where --delete-dups before #52 deleted it as other's copy
+LAYOUTS = {"rec5": (5, (1, 2, 4), "part"), "rec1": (1, (2, 4), "part"), "other1": (1, (2, 4), "other")}
 
 
 def spell(p, form):
@@ -80,7 +85,7 @@ class Combo:
     def build(self, base):
         """The tree, as an earlier run with the backup folder V\\BK and one with V\\VR\\A would have left it."""
         v = base / "V"
-        rec, in_b = LAYOUTS[self.layout]
+        rec, in_b, recorded = LAYOUTS[self.layout]
         files = {"a.mp4": "a", "x.mp4": "orig-a", "BK/a.mp4": "orig-a", "sub/b.mp4": "b", "VR/other.mp4": "orig-part",
                  "VR/A/" + P.format(rec): "orig-part", "VR/A/" + P.format(3): "p3"}
         files.update({"VR/B/" + P.format(n): f"p{n}" for n in in_b})
@@ -89,7 +94,8 @@ class Combo:
             (v / rel).write_bytes(blob(tag))
         if self.ledger:
             (v / ".av1batch").mkdir()
-            rows = [("a.mp4", v / "BK" / "a.mp4"), (P.format(rec), v / "VR" / "A" / P.format(rec))]
+            rows = [("a.mp4", v / "BK" / "a.mp4"), (P.format(rec), v / "VR" / "A" / P.format(rec)) if recorded == "part"
+                    else ("other.mp4", v / "VR" / "other.mp4")]
             (v / ".av1batch" / "originals.tsv").write_text(
                 "".join(f"{rel}\tbackup\t{spell(p, self.ledger_form)}\t{p.stat().st_size}\t{p.stat().st_mtime_ns}\n"
                         for rel, p in rows), encoding="utf-8")
@@ -148,7 +154,7 @@ def run(mod, combo, base):
 
     def first(files, root, state):
         todo = real_first(files, root, state)
-        picked.extend(p.relative_to(root).as_posix() for p in todo)
+        picked.extend("V/" + p.relative_to(root).as_posix() for p in todo)  # as snapshot() names them
         return todo
     out = io.StringIO()
     with mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv), "--encoder", "svt", "--no-estimate",
@@ -157,7 +163,7 @@ def run(mod, combo, base):
             mock.patch.object(mod, "run_ffmpeg", lambda *a: 1), mock.patch.object(mod, "extract_covers", lambda *a: []), \
             mock.patch.object(mod, "decode_errors", lambda *a: None), mock.patch.object(mod, "MIN_BYTES", 1000), \
             mock.patch.object(mod, "vr_groups_first", first), \
-            mock.patch.object(mod.os, "stat", combo.stat([v / "BK", v / "VR" / "A"])), \
+            mock.patch.object(mod.os, "stat", combo.stat([v / "BK", v / "VR" / ("A" if LAYOUTS[combo.layout][2] == "part" else "")])), \
             contextlib.redirect_stdout(out):
         try:
             mod.main()
@@ -176,13 +182,27 @@ def combos():
                                                  OPTIONS)]
 
 
+def focused(c):
+    """Review 3's case: a file outside the VR group, with a part's bytes, left out by a run that deletes copies and
+    gathers VR groups."""
+    return c.layout == "other1" and "--collect-vr" in c.options and "--delete-dups" in c.options
+
+
 class FixDoesNoMoreThanMain(unittest.TestCase):
-    SAMPLE = 72  # CI's share of the combinations, picked with a fixed seed
+    SAMPLE, FOCUS = 72, 16  # CI's share of the combinations, picked with a fixed seed: FOCUS of them focused()
 
     def test_fix_deletes_and_moves_no_file_main_does_not(self):
         everything = combos()
-        n = os.environ.get("AV1BATCH_INVARIANT_N", str(self.SAMPLE))
-        chosen = everything if n == "all" else random.Random(52).sample(everything, min(int(n), len(everything)))
+        n = os.environ.get("AV1BATCH_INVARIANT_N")
+        pick = random.Random(int(os.environ.get("AV1BATCH_INVARIANT_SEED", "52")))
+        if n == "all":
+            chosen = everything
+        elif n:  # a plain sample of n
+            chosen = pick.sample(everything, min(int(n), len(everything)))
+        else:
+            focus = [c for c in everything if focused(c)]
+            chosen = pick.sample(focus, min(self.FOCUS, len(focus)))
+            chosen += pick.sample([c for c in everything if not focused(c)], self.SAMPLE - len(chosen))
         ref = load_reference()
         tmp = Path(tempfile.mkdtemp(prefix="av1batch-inv-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -194,7 +214,7 @@ class FixDoesNoMoreThanMain(unittest.TestCase):
                 failed.append(f"{combo}: main raised {e!r}")
                 continue
             picked, taken, out = run(av1batch, combo, tmp / f"{i}f")
-            more = sorted(picked - main_picked), sorted(taken - main_taken)
+            more = sorted(picked - main_picked - main_taken), sorted(taken - main_taken)
             if any(more):
                 violations.append(f"{combo}\n    picked beyond main: {more[0]}\n    deleted or moved beyond main: "
                                   f"{more[1]}\n{out}")

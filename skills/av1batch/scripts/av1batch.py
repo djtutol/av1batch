@@ -2325,9 +2325,9 @@ def main():
         return next((h for h, hs, hshare in held_stats if folder_unsure(st, hs, share != hshare)), None)
     unsure_above = upward(unsure_of_folder)
 
-    def unsure(p):
-        """The folder that p's folder cannot be told from (in a run that changes files), or None."""
-        if not changing:
+    def unsure(p, preview=False):
+        """The folder that p's folder cannot be told from (in a run that changes files, or preview), or None."""
+        if not (changing or preview):
             return None
         d = as_read(p.parent)
         return (unsure_above(p.parent) or next(filter(None, map(unsure_of_folder, real_chain(p))), None)
@@ -2353,11 +2353,16 @@ def main():
             "kept: a folder number cannot be read, or is read by one path and not by the other, or by neither; not "
             "converted, not deleted (give the folders by one kind of path, drive or share): " + ", ".join(shown[:3])
             + (", ..." if len(shown) > 3 else ""))
-    # --collect-vr gathers no VR group a file of which this run leaves out (PR #55 review 2): moving the rest could
-    # pick another target folder than a run without that file would, and move other files
-    held_groups = collections.defaultdict(set)  # group -> folders of its files left out
-    for p in [*kept_out, *unsure_of]:
-        held_groups[vr_group(p, root)].add(p.parent)
+    # --collect-vr gathers nothing in a run that leaves any file out for safety (PR #55 reviews 2 and 3): a file left
+    # out changes which copy --delete-dups keeps and which files a group still has, so the target folder of any group
+    # can differ from a run without the protection, and other files move. Which group it belongs to is not asked.
+    # A dry run shows the same: the files a run that changes files would leave out
+    held_n = len(kept_out) + len(unsure_of) + (sum(1 for p in videos if unsure(p, preview=True))
+                                               if args.collect_vr and report_only else 0)
+    collect_skip = args.collect_vr and held_n > 0
+    if collect_skip:
+        say(f"  collect: skipped this run ({held_n} file{'s' if held_n != 1 else ''} left out for safety; run again "
+            "after they are resolved): --collect-vr gathers no VR group")
     files = [p for p in videos if p.stat().st_size > MIN_BYTES]
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
     # handled, and the output of a conversion it records as done (a small source makes a small output)
@@ -2424,7 +2429,9 @@ def main():
                 spread[k].add(p.parent)
         if any(len(d) > 1 for d in spread.values()):
             say("  VR files of one name in several folders stay where they are"
-                + (" (--collect-vr: gathered into one folder)" if args.collect_vr else " (add --collect-vr to gather them)"))
+                + (" (--collect-vr: not gathered in this run, see 'collect: skipped' above)" if collect_skip
+                   else " (--collect-vr: gathered into one folder)" if args.collect_vr
+                   else " (add --collect-vr to gather them)"))
         for p in todo:
             say(f"  {p.stat().st_size / 1e9:7.2f} GB  {p.relative_to(root)}")
         return
@@ -2463,27 +2470,19 @@ def main():
         w = unsure(p)
         return w and f"cannot tell whether its folder is {w}, where originals are kept"
 
-    def gather(k, dirs):
-        if k in held_groups:  # said only for a group over several folders, which collect_group would gather
-            if len(set(dirs) | held_groups[k]) > 1:
-                say(f"    collect: {k[1][0].upper()}-{k[1][1]:03d} not gathered: a file of it is left out of this run "
-                    "(a kept original, or a folder that cannot be told from where originals are kept)")
-        else:
-            collect_group(root, k, dirs, state, state_path, kept_here, stays)
-
     def settle(p):
         k = vr_group(p, root)
         left[k] -= 1
         if left[k] == 0 and k in name_dirs:
-            gather(k, name_dirs[k])
+            collect_group(root, k, name_dirs[k], state, state_path, kept_here, stays)
 
     # originals kept at their own path for errors reading the source (earlier runs and this one): not collected
     kept_here = {r: out for r, (_, where, out) in earlier_errors.items() if where == "source"}
-    if not args.collect_vr:  # opt-in: by default no file is moved to another folder
+    if not args.collect_vr or collect_skip:  # opt-in: by default no file is moved to another folder
         name_dirs.clear()
     for k, dirs in name_dirs.items():  # groups finished in earlier runs
         if left[k] == 0 and len(dirs) > 1:
-            gather(k, dirs)
+            collect_group(root, k, dirs, state, state_path, kept_here, stays)
 
     counts = collections.Counter()  # this run's files: done, skip, fail
 
@@ -2756,7 +2755,8 @@ def main():
         + ([f"{k} converted without a check for errors reading the source, original{'s' if k != 1 else ''} kept"]
            if k else []) \
         + ([f"{m} converted in earlier runs from a source with errors reading it, listed at the start"] if m else []) \
-        + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else [])
+        + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else []) \
+        + ([f"VR collect skipped: {held_n} file{'s' if held_n != 1 else ''} left out for safety"] if collect_skip else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
         + (f", {left} not started" if left else "")
         + (f" ({'; '.join(notes)})" if notes else "")

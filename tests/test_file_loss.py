@@ -1808,8 +1808,9 @@ def vr_part(n):
 class CollectLeavesOriginals(Tmp):
     """#52 (PR #55 review 1, finding 1): --collect-vr gathered a VR group from its folders again, kept originals
     included: an original recorded in the group's folder was moved away from the path originals.tsv names, and a
-    later --delete-vr-original run deleted it. A file the run leaves out is never moved, and (PR #55 review 2) a group
-    with such a file is not gathered at all: no other file of it moves, as no target folder is chosen without it."""
+    later --delete-vr-original run deleted it. A file the run leaves out is never moved, and (PR #55 reviews 2 and 3)
+    a run that leaves any file out for safety gathers no group at all: a target folder chosen without that file, or
+    after --delete-dups kept another copy, could move other files."""
 
     convert, sources = BackupUnderRoot.convert, BackupUnderRoot.sources
     ledger = staticmethod(BackupUnderRoot.ledger)
@@ -1826,7 +1827,9 @@ class CollectLeavesOriginals(Tmp):
 
     def assert_not_gathered(self, local, out):
         """The group stays where it was: part 3 and the recorded part 5 in VR\\A, parts 1, 2, 4 in VR\\B."""
-        self.assertIn("collect: ABC-123 not gathered: ", out)
+        self.assertRegex(out, r"collect: skipped this run \(\d+ files? left out for safety; run again after they are "
+                              r"resolved\)")
+        self.assertRegex(out, r"Result: .*VR collect skipped: \d+ files? left out for safety")
         self.assertNotIn("file(s) of ABC-123 ->", out)
         for folder, parts in (("A", (3, 5)), ("B", (1, 2, 4))):
             self.assertEqual({p.name for p in (local / "VR" / folder).iterdir()},
@@ -1839,7 +1842,7 @@ class CollectLeavesOriginals(Tmp):
 
     def test_collect_vr_leaves_a_recorded_original_where_it_is(self):
         # the group's other inputs: part 3 beside the recorded original in VR\A, parts 1, 2, 4 in VR\B. The recorded
-        # part 5 is left out of the run, so the group is not gathered: part 3 is not moved either (PR #55 review 2)
+        # part 5 is left out of the run, so nothing is gathered: part 3 is not moved either (PR #55 reviews 2 and 3)
         for flag in ("--delete-original", "--delete-dups"):
             with self.subTest(flag=flag):
                 local = self.tmp / f"collect{flag}" / "V"
@@ -1850,7 +1853,6 @@ class CollectLeavesOriginals(Tmp):
                 code, out = self.convert(local, "--backup-dir", local.parent / "OUT", "--collect-vr",
                                          "--skip-codec", "h264", flag)
                 self.assertEqual(code, None, out)
-                self.assertIn("collect: ABC-123 not gathered: a file of it is left out of this run", out)
                 self.assertEqual(kept.read_bytes(), SRC_BYTES)
                 self.assert_not_gathered(local, out)
                 self.assert_part5_kept(local)
@@ -2069,7 +2071,7 @@ class MixedPathsLeftOver(DriveAndSharePath):
 
     def test_collect_vr_leaves_a_file_it_cannot_tell(self):
         # finding 1 with a folder that cannot be told: the original recorded by the share in VR\A, whose number the
-        # share reading does not give in the next run (root by its drive path). The group is not gathered: part 3
+        # share reading does not give in the next run (root by its drive path). Nothing is gathered: part 3
         # beside it stays too (PR #55 review 2). Also in a run that backs up (no delete option), which leaves part 5 out
         # too: a move would take the original away from the path the record names, where a later run that deletes
         # looks for it
@@ -2092,7 +2094,7 @@ class MixedPathsLeftOver(DriveAndSharePath):
     def test_collect_vr_through_a_junction_then_delete_vr_original(self):
         # the review's run: part 5 recorded in VR\A; part 3 in VR\A, parts 1, 2, 4 in VR\B, parts 1 to 5 in OUT\sub
         # outside root, and the junction VR\ABC-123 to OUT\sub; OUT, by the share, is the next runs' backup folder.
-        # The files through the junction are in the backup folder, and part 5 is recorded: the group is not gathered,
+        # The files through the junction are in the backup folder, and part 5 is recorded: nothing is gathered,
         # so nothing moves into the backup folder and the recorded part 5 stays. Then --delete-original --delete-vr-original: part 5's bytes stay recorded
         for flag in self.FLAGS:
             with self.subTest(flag=flag):
@@ -2178,7 +2180,7 @@ class MixedPathsLeftOver(DriveAndSharePath):
     def test_share_that_stops_answering_then_delete_vr_original_or_collect(self):
         # the same outage at the recorded VR\A (by the share) in --delete-original --delete-vr-original, and in
         # --collect-vr runs (a backup run, and with --delete-dups): the recorded part 5 keeps its path and bytes, and
-        # the group is not gathered
+        # nothing is gathered
         if not isinstance(OSError(0, "x", None, 53), FileNotFoundError):
             self.skipTest("this Python does not raise network path errors as FileNotFoundError")
         runs = {"vr": ("--delete-original", "--delete-vr-original"), "collect": ("--collect-vr", "--skip-codec", "h264"),
@@ -2204,7 +2206,7 @@ class MixedPathsLeftOver(DriveAndSharePath):
         # PR #55 review 2, finding 2: part 1 recorded by the share in VR\A; part 3 in VR\A, parts 2 and 4 in VR\B, and
         # VR\other.mp4 with part 1's bytes; no folder numbers by either path; --delete-dups --collect-vr with the
         # default backup. Before #52 part 1 went as other's duplicate and part 3 moved to VR\B. Part 1 is kept now, and
-        # a group with a file left out is not gathered: no file moves (dc04251 moved parts 2 and 4 to VR\A)
+        # a run with a file left out gathers nothing: no file moves (dc04251 moved parts 2 and 4 to VR\A)
         local = self.tmp / "dups_collect" / "V"
         self.write(local / VR_PART.format(1), SRC_BYTES)
         self.assertEqual(self.convert(local, "--backup-dir", share_of(local / "VR" / "A", "plain"))[0], None)
@@ -2217,12 +2219,88 @@ class MixedPathsLeftOver(DriveAndSharePath):
         with no_folder_numbers():
             code, out = self.convert(local, "--delete-dups", "--collect-vr", "--skip-codec", "h264")
         self.assertEqual(code, None, out)
-        self.assertIn("collect: ABC-123 not gathered: ", out)
+        self.assertIn("collect: skipped this run (1 file left out for safety", out)
         self.assertNotIn("file(s) of ABC-123 ->", out)
         for folder, parts in (("A", (1, 3)), ("B", (2, 4))):
             self.assertEqual({p.name for p in (local / "VR" / folder).iterdir()},
                              {VR_PART.format(n) for n in parts}, out)
         self.assert_recorded_at(local, VR_PART.format(1), kept)
+
+    def video_hashes(self, top):
+        """rel -> SHA-256 of every video under top (junctions followed), the script's own folder left out."""
+        return {p.relative_to(top).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in top.rglob("*.mp4") if ".av1batch" not in p.parts}
+
+    def dup_of_part1_elsewhere(self, local):
+        """PR #55 review 3: VR\A holds parts 1 and 3, VR\B parts 2 and 4; part 1 has SRC_BYTES, which another
+        video outside the group has too. Before #52 --delete-dups deleted part 1 as that video's copy and --collect-vr
+        then moved part 3 to VR\B."""
+        self.write(local / "VR" / "A" / VR_PART.format(1), SRC_BYTES)
+        self.write(local / "VR" / "A" / VR_PART.format(3), vr_part(3))
+        for n in (2, 4):
+            self.write(local / "VR" / "B" / VR_PART.format(n), vr_part(n))
+
+    def assert_nothing_collected(self, local, top, before, out):
+        """Parts 1 and 3 still in VR\\A, 2 and 4 in VR\\B, every video's bytes where they were, and the lines."""
+        for folder, parts in (("A", (1, 3)), ("B", (2, 4))):
+            self.assertEqual({p.name for p in (local / "VR" / folder).iterdir()} if (local / "VR" / folder).is_dir()
+                             else set(), {VR_PART.format(n) for n in parts}, out)
+        self.assertEqual(self.video_hashes(top), before, out)
+        self.assertNotIn("file(s) of ABC-123 ->", out)
+        self.assertIn("collect: skipped this run (1 file left out for safety; run again after they are resolved)", out)
+        self.assertIn("VR collect skipped: 1 file left out for safety", out)
+
+    def test_collect_vr_skipped_when_the_copy_kept_is_outside_the_group_by_a_junction(self):
+        # review 3, counterexample 1: VR\0 a junction to OUT\sub outside root, OUT (by the share) this run's backup
+        # folder, OUT\sub\other.mp4 with part 1's bytes. No record, no fault. other.mp4 is left out (it is in the
+        # backup folder), so part 1 is no copy to delete; before this, VR\A then held two parts and VR\B two, and
+        # --collect-vr moved parts 2 and 4 to VR\A. Now a run that leaves a file out gathers nothing
+        base = self.tmp / "dup_junction"
+        local, out_dir = base / "V", base / "OUT"
+        self.dup_of_part1_elsewhere(local)
+        self.write(out_dir / "sub" / "other.mp4", SRC_BYTES)
+        junction(local / "VR" / "0", out_dir / "sub")
+        self.addCleanup(lambda: (local / "VR" / "0").rmdir())
+        before = self.video_hashes(base)
+        code, out = self.convert(local, "--backup-dir", share_of(out_dir, "plain"), "--delete-dups", "--collect-vr",
+                                 "--skip-codec", "h264")
+        self.assertEqual(code, None, out)
+        self.assert_nothing_collected(local, base, before, out)
+
+    def test_collect_vr_skipped_when_the_record_names_the_copy_outside_the_group(self):
+        # review 3, counterexample 2: the record names VR\other.mp4 (by the share), which has part 1's bytes; no folder
+        # numbers by either path, the default backup. VR\other.mp4 is left out (its folder cannot be told), part 1
+        # stays, and nothing is gathered
+        base = self.tmp / "dup_record"
+        local = base / "V"
+        self.dup_of_part1_elsewhere(local)
+        other = self.write(local / "VR" / "other.mp4", SRC_BYTES)
+        (local / ".av1batch").mkdir(parents=True)
+        st = other.stat()
+        (local / ".av1batch" / av1batch.ORIGINALS).write_text(
+            f"other.mp4\tbackup\t{share_of(other, 'plain')}\t{st.st_size}\t{st.st_mtime_ns}\n", encoding="utf-8")
+        before = self.video_hashes(base)
+        with no_folder_numbers():
+            code, out = self.convert(local, "--delete-dups", "--collect-vr", "--skip-codec", "h264")
+        self.assertEqual(code, None, out)
+        self.assert_nothing_collected(local, base, before, out)
+
+    def test_dry_run_shows_the_collect_skip(self):
+        # the same tree as counterexample 2 with --dry-run: the run leaves nothing out, but shows that a run that
+        # changes files would skip --collect-vr
+        base = self.tmp / "dup_record_dry"
+        local = base / "V"
+        self.dup_of_part1_elsewhere(local)
+        other = self.write(local / "VR" / "other.mp4", SRC_BYTES)
+        (local / ".av1batch").mkdir(parents=True)
+        st = other.stat()
+        (local / ".av1batch" / av1batch.ORIGINALS).write_text(
+            f"other.mp4\tbackup\t{share_of(other, 'plain')}\t{st.st_size}\t{st.st_mtime_ns}\n", encoding="utf-8")
+        with no_folder_numbers():
+            code, out = self.convert(local, "--dry-run", "--delete-dups", "--collect-vr")
+        self.assertEqual(code, None, out)
+        self.assertIn("collect: skipped this run (1 file left out for safety", out)
+        self.assertIn("not gathered in this run", out)
 
 if __name__ == "__main__":
     unittest.main()
