@@ -1,6 +1,6 @@
 {
   "name": "av1batch",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Convert videos to AV1 with av1batch.py: try one chosen file, preview a folder, convert it with originals kept, follow progress, find duplicates.",
   "author": { "name": "djtutol" },
   "repository": "https://github.com/djtutol/av1batch",

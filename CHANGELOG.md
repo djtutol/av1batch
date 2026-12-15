@@ -2,11 +2,26 @@
 
 av1batch 의 버전별 변경 내용입니다. 버전은 `.claude-plugin/plugin.json` 의 `version` 과 같습니다. 진행 패널 플러그인(`claude-plugin/av1-progress`)은 자체 버전을 따로 씁니다. 항목 끝의 괄호는 근거가 되는 커밋, PR, 이슈입니다.
 
-## Unreleased
+## 0.4.0 - 2026-12-16
+
+0.3.0 뒤의 변경입니다. 먼저 사용자 입장에서 묶은 요약을 두고, 그 아래 추가·변경·수정에 항목별 자세한 기록을 둡니다.
+
+### 요약
+
+- 원본 보호 강화: 원본을 지우는 옵션(`--delete-original`, `--delete-dups`)이나 겹친 실행이 남겨야 할 원본을 지우던 경우들을 고쳤습니다.
+  - 손상된 원본: 원본을 읽다 오류가 난 파일은 변환하되 원본을 지우거나 교체하지 않습니다. 지울 원본은 NVENC 실행에서도 CPU 로 디코드하고, 지우기 전에 `-err_detect explode` 로 한 번 더 디코드합니다. (PR #33, #36, #53)
+  - 백업·보관한 원본: 변환 폴더 안의 백업·보관 폴더와 `originals.tsv` 가 적은 원본은 다음 실행의 변환 입력과 중복 삭제 대상에서 빠집니다. 같은 폴더를 드라이브 경로와 그 PC 의 공유 경로(`\\localhost\C$\...`)로 섞어 쓸 때와, 기록이 8.3 짧은 이름일 때도 같습니다. 보호 때문에 입력에서 뺀 영상이 있으면 그 실행의 `--delete-dups` 는 아무것도 지우지 않습니다. (PR #46, #50, #51, #55, #60)
+  - 동시 실행: 같은 폴더를 두 표기로 동시에 실행해도 원본을 잃지 않도록 잠금을 폴더 번호로 잡습니다. (PR #64)
+  - 보관 처리가 겹칠 때 원본에 이름을 돌려주는 순서, 중단이나 읽기 오류 뒤의 임시 파일 정리도 고쳤습니다. (PR #39, #41, #43)
+- 삭제 경고: `--delete-original`·`--delete-dups` 로 폴더 변환을 시작하면 무엇이 지워지는지와 지우기 전 확인 순서를 담은 `WARNING: this run deletes files.` 경고를 먼저 출력합니다. README 에 "원본을 지우기 전에" 절을 넣었습니다. (PR #67)
+- 바뀐 동작: 실패한 파일이 있으면 종료 코드가 3 입니다(전에는 0). 폴더 변환 끝에 `Result:` 줄을 남기고, `--detach` 로 백그라운드 실행을 띄웁니다. VR 이름 판별이 경로의 `vr` 부분 문자열에서 떨어진 `VR` 과 품번 모양으로 바뀌었습니다. NVENC 가 받지 않는 원본은 같은 실행에서 SVT 로 다시 인코딩하고, 1,000,000 바이트 이하라서 빠진 영상 수를 알려 줍니다. (PR #20, #30)
+- 설치 구성: 스크립트가 `skills/av1batch/scripts/` 로 옮겨졌습니다. 저장소 루트의 `av1batch.py` 는 그대로 쓰고, Windows 점검 스크립트는 `.\skills\av1batch\scripts\setup-windows.ps1` 로 실행합니다. MIT 라이선스를 붙였습니다. (PR #19, #24)
+- 알려진 제한: 아직 고치지 않은 드문 상황(#58, #59, #61, #62, #65)과 피하는 방법을 README 의 "알려진 제한" 절에 적었습니다. (PR #67)
+- 문서: `SKILL.md` 를 짧은 길잡이와 `references/` 참고 문서로 나눴습니다(PR #26). 한국어 README 맨 위에 영어 첫 화면을, 영어 README 에 Linux·WSL·macOS 설치를 넣었고, 플러그인 설치 안내를 실제 동작에 맞췄습니다. 진행 패널(`av1-progress`)은 실험 기능으로 표시했습니다. (PR #67)
 
 ### 추가
 
-- GitHub Actions 로 `tests/` 를 실행합니다. PR 에서는 Windows(Python 3.12)와 Ubuntu(Python 3.8)에서 돌고, 릴리스 태그(`v*`)와 수동 실행(`workflow_dispatch`)에서는 Windows(Python 3.8)까지 셋에서 돕니다. 실제 ffmpeg 로 하는 시험 변환 테스트도 포함합니다. main push 에서는 돌지 않고(PR 에서 통과한 head 를 병합), 테스트가 읽지 않는 파일(`README.md`·`README.en.md`·`skills/` 밖의 Markdown, `docs/`, `LICENSE`)만 바꾼 PR 은 건너뜁니다. 내려받은 ffmpeg 는 빌드 이름을 키로 캐시합니다. (#8)
+- GitHub Actions 로 `tests/` 를 실행합니다. 릴리스 태그(`v*`)와 수동 실행(`workflow_dispatch`)에서 Windows(Python 3.8, 3.12)와 Ubuntu(Python 3.8) 셋에서 돌고, 실제 ffmpeg 로 하는 시험 변환 테스트도 포함합니다. main push 에서는 돌지 않습니다. 내려받은 ffmpeg 는 빌드 이름을 키로 캐시합니다. PR 에서 Windows(Python 3.12)와 Ubuntu(Python 3.8) 두 잡을 도는 트리거는 저장소가 비공개인 동안 Actions 사용량을 아끼려고 꺼 두었습니다(공개하면 되살림). (#8, PR #19, #63, #66)
 - 이 변경 기록(`CHANGELOG.md`)을 추가했습니다. (#8)
 - MIT 라이선스(`LICENSE`)를 추가하고, Claude Code 플러그인 매니페스트(`av1batch`, `av1-progress`)에 `license` 를 적었습니다. (#8)
 - `--detach`: 폴더 변환을 터미널·세션과 떨어진 백그라운드로 다시 띄웁니다. 그 실행이 폴더의 잠금을 잡고 로그를 열면 PID, 로그, 출력 파일(`.av1batch/run.out`) 위치를 보여 주고 0 으로 돌아옵니다. 그 전에 끝나면 그 실행의 출력과 종료 코드를 돌려줍니다. macOS 에서는 끝날 때까지 잠자기를 막습니다. SKILL.md 와 README 의 운영체제별 분리 실행 명령(`nohup`, `setsid`, `caffeinate`, `Start-Process`)을 이 옵션 하나로 바꿨고, Windows 에서 공백이 있는 경로가 둘로 갈리던 문제도 함께 없어졌습니다. (PR #20, #10)
