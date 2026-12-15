@@ -60,6 +60,7 @@ class InProcess(Tmp):
         self.backup = self.tmp / "Videos_orig" / "a.mp4"
 
     def convert(self, *extra, ffmpeg=fake_ffmpeg, root=None):
+        av1batch.RUN_LOG = None  # as a new process starts: the log of a run before may be gone (or in another folder)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = self.run_main(root or self.root, *CONV, *extra, ffmpeg=ffmpeg)
