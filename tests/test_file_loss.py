@@ -104,6 +104,15 @@ def junction(link, target):
         link.symlink_to(target, target_is_directory=True)
 
 
+def remove_junction(link):
+    """Remove a link made by junction(), not what it points to: rmdir for a junction, unlink for a symlink
+    (rmdir on a symlink fails with ENOTDIR)."""
+    if os.name == "nt":
+        os.rmdir(link)
+    else:
+        os.unlink(link)
+
+
 def no_fast_path(src):
     """Make rename/link of src to another folder fail as across volumes, so move_to_backup copies.
     (Renames within src's folder, as when a file is set aside to be checked, still work.)"""
