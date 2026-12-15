@@ -21,8 +21,8 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, junction, no_fast_path, share_of,  # noqa
-                            share_reaches, state_rows)
+from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, junction, no_fast_path,  # noqa
+                            remove_junction, share_of, share_reaches, state_rows)
 
 SITE = HERE / "overlap_site"
 SCRIPT = Path(os.environ.get("AV1BATCH_OVERLAP_SCRIPT") or SCRIPTS / "av1batch.py")
@@ -678,7 +678,7 @@ class RecoveryRules(InProcess):
         self.stop_at("before move", "--backup-dir", self.bk)
         self.assertFalse(self.bk.exists())
         junction(self.bk, self.root)
-        self.addCleanup(os.rmdir, self.bk)  # the junction only, before the folders are removed
+        self.addCleanup(remove_junction, self.bk)  # the link only, before the folders are removed
         self.assertTrue(os.path.samefile(self.bk / "a.mp4", self.src))
         before = videos(self.tmp / "t" / "Videos")
         code = self.convert("--backup-dir", self.bk)
