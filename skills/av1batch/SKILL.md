@@ -74,6 +74,9 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   (renaming it inside those folders is not enough). Never suggest editing `originals.tsv`.
 - An `originals.tsv` that exists but cannot be read (also text that is not UTF-8) stops the run with exit code 1:
   `Cannot read ...; no video, state.tsv or originals.tsv was changed.` A converting run still writes its start line to `av1batch.log`.
+- `.av1batch/moving.json` records an original a run was moving into the backup folder. The next run settles it first, by moving files or writing rows, never deleting.
+  When it cannot be read or belongs to another folder, or the files are not as it says, a run that changes files stops (exit 1) and says what to check.
+  Never suggest deleting or editing `moving.json`; the user follows the message (close what holds it, run on the folder it was written in, or move away the file it names).
 - Not protected, as in earlier versions: an earlier backup or archive folder in the root that the record does not point to
   (no `originals.tsv`, a row cut short in its path, or the root moved or renamed since: the record holds old absolute paths),
   and a folder given to `--try` as `--trial-dir` inside the root (unless named `av1batch-trial`): `--try` leaves no record,
@@ -133,7 +136,12 @@ These hold for every request, whether or not a reference file was read.
 - `--collect-vr` moves VR files of one name spread over several folders into one folder after the group is done. It is off by default (no file changes folder); add it only when the user asks for that regrouping.
 - Never overwrite a file to restore one (steps in `references/originals.md`).
 - To end a run at once, use Ctrl+C or kill it by its PID only. Never use `pkill -f` or `killall`: they can match other processes, including the shell that runs them.
-- Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …". `--dry-run` and `--find-dups` do not hold the lock, so they can run alongside a run in progress.
+- Only one real run per root is allowed. A second one exits with "Another av1batch run is already working on …".
+  The lock goes by the folder's number, so it also holds when the folder is named another way (a drive path and `\\localhost\C$\…`).
+  When that number cannot be read, the run stops (exit 1, "Cannot tell whether another av1batch run is working on …") before it changes any video, `state.tsv` or `originals.tsv`.
+  The lock file is in the user's temp folder, so it only stops runs sharing that temp folder (not another user's, nor another PC's by a share).
+  The user then makes the folder readable, or uses a folder on a file system that gives numbers (NTFS, ext4).
+  `--dry-run` and `--find-dups` do not hold the lock, so they can run alongside a run in progress.
   Exception, checked once when the search starts: when its report lists deleted copies, a search takes the lock for an instant to see whether a run holds it.
   It stops (exit 1) instead of rewriting that report while another run is going on, or when the report cannot be read or the lock cannot be checked, each said in its own words (`references/duplicates.md`).
   A conversion started in that instant ends with "Another av1batch run …": run it again. `--try` takes no lock, so this never stops it.
