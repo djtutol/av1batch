@@ -11,7 +11,7 @@
     {
       "name": "av1-progress",
       "source": "./claude-plugin/av1-progress",
-      "description": "Optional live progress pane for an av1batch run (Claude Code only)."
+      "description": "Experimental, optional live progress pane for an av1batch run (Claude Code only)."
     }
   ]
 }

@@ -126,6 +126,8 @@ These hold for every request, whether or not a reference file was read.
     Damage neither decode gives an error line for is not caught. Say so when asking for the confirmation.
   - `--delete-vr-original`: together with `--delete-original`, deletes VR originals too. On its own it deletes nothing.
   - `--delete-dups`: deletes duplicate copies at run start.
+  A run with either option prints a block starting `WARNING: this run deletes files.` (what it deletes, that it cannot be undone, the checks to do first) and goes on without asking: the block is no confirmation, so ask before adding the option.
+  The checks it names, which the user should have done before `--delete-original`: a `--try`, a default run, several outputs played to the end, `<root>_orig` deleted by hand.
 - Before `--delete-dups`, run `--find-dups`, show its report and ask the user which copy to keep.
 - `--limit 1` is not a one-file trial: it works down a folder's queue (usually largest first) and stops after one file is converted in place, its original moved to the backup folder. A file that is skipped or fails does not count. For one file the user names, use `--try`.
 - `--collect-vr` moves VR files of one name spread over several folders into one folder after the group is done. It is off by default (no file changes folder); add it only when the user asks for that regrouping.

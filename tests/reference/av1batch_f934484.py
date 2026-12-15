@@ -136,8 +136,8 @@ def state_unended(path):
 # - VR on its own ([VR] ..., _VR_, VR/, VR180): no Latin letter or digit before it and no Latin letter after it
 #   (so 한글VR영상 is VR: Korean names often run VR into the word), or
 # - a release code: two Latin letters or more, VR, up to two more letters, then a hyphen and a digit, or two digits
-#   with no hyphen (ABCVR-123, ABCVR123, sivr00123, 13dsvr00123, ABCVRA-123); or VR, one to four letters, then
-#   the same (VRKM-123, VRKM00123).
+#   with no hyphen (ABCVR-123, ABCVR123, xyzvr00123, 13xyvr00123, ABCVRA-123); or VR, one to four letters, then
+#   the same (VRXY-123, VRXY00123).
 # DVR, driver, survival, DVR-123 or DVR2023 are not VR. Taking a file for VR only keeps its original; missing one
 # deletes it under --delete-original, so a code-like name counts.
 VR_NAME = re.compile(r"(?<![a-z0-9])vr(?![a-z])"

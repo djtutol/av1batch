@@ -12,6 +12,10 @@ av1batch 의 버전별 변경 내용입니다. 버전은 `.claude-plugin/plugin.
 - `--detach`: 폴더 변환을 터미널·세션과 떨어진 백그라운드로 다시 띄웁니다. 그 실행이 폴더의 잠금을 잡고 로그를 열면 PID, 로그, 출력 파일(`.av1batch/run.out`) 위치를 보여 주고 0 으로 돌아옵니다. 그 전에 끝나면 그 실행의 출력과 종료 코드를 돌려줍니다. macOS 에서는 끝날 때까지 잠자기를 막습니다. SKILL.md 와 README 의 운영체제별 분리 실행 명령(`nohup`, `setsid`, `caffeinate`, `Start-Process`)을 이 옵션 하나로 바꿨고, Windows 에서 공백이 있는 경로가 둘로 갈리던 문제도 함께 없어졌습니다. (PR #20, #10)
 - 폴더 변환 끝에 이번 실행의 결과를 한 줄로 남깁니다: `Result: N converted, M skipped, K failed; exit code C`. (PR #20, #9)
 - VR 로 판별하면 그 이유를 로그에 `VR by name (...)` 또는 `VR by resolution (...)` 로 남깁니다. (PR #20, #17)
+- `--delete-original`·`--delete-dups` 로 폴더 변환을 시작하면 맨 앞에 `WARNING: this run deletes files.` 로 시작하는 여러 줄 경고를 출력합니다. 무엇이 지워지는지, 되돌릴 수 없다는 점, 원본을 지우기 전에 할 확인 순서(시험 실행 → 기본 실행 → 결과 여러 개 재생 → `_orig` 를 손으로 지워 보기 → `--delete-original`)를 담습니다. 묻지 않고 그대로 실행합니다. `--detach` 는 띄우기 전에 이 터미널에 출력하고, `--dry-run`·`--find-dups`·`--try` 는 출력하지 않습니다.
+- README 에 "원본을 지우기 전에" 절(위 확인 순서)과 "알려진 제한" 절(#58, #59, #61, #62, #65 의 드문 상황과 피하는 방법)을 두 언어로 넣었습니다.
+- 한국어 README 맨 위에 영어 첫 화면(무엇을 하는 도구인지, 설치 한 줄, 가장 짧은 사용 예, `README.en.md` 링크)을 넣었습니다.
+- 영어 README 에 Linux(apt)·WSL·macOS(Homebrew)의 Python·git·ffmpeg 설치와, ffmpeg 에 AV1 인코더(`libsvtav1`, `av1_nvenc`)와 `libdav1d` 가 있는지 확인하는 명령을 넣었습니다.
 
 ### 변경
 
@@ -19,7 +23,12 @@ av1batch 의 버전별 변경 내용입니다. 버전은 `.claude-plugin/plugin.
 - 이번 실행에서 실패한 파일이 하나라도 있으면 종료 코드 3 으로 끝납니다. 전에는 실패가 있어도 0 이었습니다. 종료 코드의 뜻(0, 1, 2, 3, 4, 130)을 README 와 SKILL.md 에 적었습니다. (PR #20, #9)
 - `--try` 가 파일을 변환하지 못하면 1 대신 3 으로 끝납니다. 1 은 시작하지 못한 경우로만 씁니다. (PR #20, #9)
 - `skills/av1batch/SKILL.md` 를 짧은 길잡이로 줄였습니다. 요청→명령 표, 안전 규칙(폴더는 `--dry-run` 먼저, 원본을 지우는 옵션은 사용자 확인 뒤 등), 보고 형식, 참고 문서 표만 남기고, 해당 요청이 올 때만 필요한 내용은 `skills/av1batch/references/` 의 `setup.md`(ffmpeg·설치·인코더 선택), `progress.md`(로그·`state.tsv`), `originals.md`(`originals.tsv`·원본 되돌리기), `duplicates.md`, `background-run.md`(`--detach` 의 다른 결과)로 옮겼습니다. 참고 문서마다 언제 읽을지를 `SKILL.md` 표에 적었고, 긴 문단은 항목으로 나눴습니다. 지시와 규칙은 빠진 것 없이 옮겼고, 본문의 가장 긴 줄은 1174자에서 300자 안쪽이 됐습니다. 실제 동작과 달랐던 설명도 함께 고쳤습니다: `state.tsv` 는 결과마다 행을 덧붙이므로 경로별 마지막 행은 기록된 최신 상태이고, 변환 수와 감소량은 `moved from ` 이 아닌 `done` 행으로 셉니다. `--find-dups` 는 영상은 바꾸지 않지만 보고서와 해시 캐시를 씁니다. 변환 중에 돌린 검색 결과는 잠정적이므로, 지울지 정할 때는 변환이 끝난 뒤 다시 검색합니다. `--limit` 은 변환에 성공한 파일 수를 셉니다. `--delete-vr-original` 은 `--delete-original` 과 함께 써야 합니다. 인코더 자동 선택은 실행을 시작할 때 한 번만 합니다. (#15)
-- VR 이름 판별을 경로의 `vr` 부분 문자열에서, 따로 떨어진 `VR`(`[VR] …`, `_VR_`, `VR180`, 한글이 붙은 `한글VR영상` 포함)과 품번(`ABCVR-123`, `ABCVR123`, `sivr00123`, `VRKM-123`)으로 바꿨습니다. `DVR`, `driver`, `survival`, `DVR-123` 은 더 이상 VR 이 아닙니다. 해상도 조건은 그대로입니다. 그만큼 자동으로 원본을 보존하는 범위가 좁아져, 단어 안에 VR 이 묻힌 이름은 해상도 조건에도 맞지 않으면 `--delete-original` 에서 원본이 지워집니다. (PR #20, #17)
+- VR 이름 판별을 경로의 `vr` 부분 문자열에서, 따로 떨어진 `VR`(`[VR] …`, `_VR_`, `VR180`, 한글이 붙은 `한글VR영상` 포함)과 품번(`ABCVR-123`, `ABCVR123`, `xyzvr00123`, `VRXY-123`)으로 바꿨습니다. `DVR`, `driver`, `survival`, `DVR-123` 은 더 이상 VR 이 아닙니다. 해상도 조건은 그대로입니다. 그만큼 자동으로 원본을 보존하는 범위가 좁아져, 단어 안에 VR 이 묻힌 이름은 해상도 조건에도 맞지 않으면 `--delete-original` 에서 원본이 지워집니다. (PR #20, #17)
+- 진행 패널(`av1-progress`)을 실험 기능으로 표시했습니다: README 두 언어, 플러그인 설명, `/av1` 명령 도움말. 기능은 그대로입니다. (#18)
+- 플러그인 설치 안내를 실제 동작에 맞췄습니다(Windows, Claude Code 2.1.347·Codex CLI 0.177.3 에서 임시 홈 폴더로 확인). `git pull` 뒤 Claude Code 는 다시 시작만 하면 되고(등록한 저장소 폴더를 바로 읽음), Codex CLI 는 플러그인을 지우고 다시 설치합니다(설치할 때 복사한 캐시를 읽음). Codex 에서 skill 이름은 `av1batch:av1batch` 로 보입니다.
+- README 준비물과 빠른 시작에 git 을 넣었습니다.
+- README "원본 되돌리기"의 긴 문단(백업 폴더가 변환 폴더 안에 있을 때, `originals.tsv` 를 읽지 못할 때, 한계)을 뜻은 그대로 두고 항목 목록으로 나눴습니다.
+- VR 품번 예시를 실제 상용 품번과 겹치지 않는 가짜 접두사(`xyzvr00123`, `13xyvr00123`, `VRXY-123`, `VRXY00123`)로 바꿨습니다. README, 코드 주석, 시험 데이터를 같이 바꿨고 판별 규칙은 그대로입니다.
 
 ### 수정
 
