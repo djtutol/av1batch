@@ -74,6 +74,9 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   (renaming it inside those folders is not enough). Never suggest editing `originals.tsv`.
 - An `originals.tsv` that exists but cannot be read (also text that is not UTF-8) stops the run with exit code 1:
   `Cannot read ...; no video, state.tsv or originals.tsv was changed.` A converting run still writes its start line to `av1batch.log`.
+- `.av1batch/moving.json` records an original a run was moving into the backup folder. The next run settles it first, by moving files or writing rows, never deleting.
+  When it cannot be read or belongs to another folder, or the files are not as it says, a run that changes files stops (exit 1) and says what to check.
+  Never suggest deleting or editing `moving.json`; the user follows the message (close what holds it, run on the folder it was written in, or move away the file it names).
 - Not protected, as in earlier versions: an earlier backup or archive folder in the root that the record does not point to
   (no `originals.tsv`, a row cut short in its path, or the root moved or renamed since: the record holds old absolute paths),
   and a folder given to `--try` as `--trial-dir` inside the root (unless named `av1batch-trial`): `--try` leaves no record,

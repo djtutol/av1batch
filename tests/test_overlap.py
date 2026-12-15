@@ -21,7 +21,8 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from test_file_loss import SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, no_fast_path, share_of, share_reaches, state_rows  # noqa
+from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, junction, no_fast_path, share_of,  # noqa
+                            share_reaches, state_rows)
 
 SITE = HERE / "overlap_site"
 SCRIPT = Path(os.environ.get("AV1BATCH_OVERLAP_SCRIPT") or SCRIPTS / "av1batch.py")
@@ -482,7 +483,8 @@ class MoveIsSettled(InProcess):
     def test_locked_originals_tsv_and_no_way_back_keeps_the_backup_out_of_the_input(self):
         """Blocker 3: the output rename and the move back fail too, so the original stays in the backup folder (under
         the folder converted) without a row. A next run (by --delete-original and another backup folder) that cannot
-        write the row nor move it back either does not convert it and delete it; the run after that records it."""
+        write the row nor move it back either stops before it changes anything (review 2, rule 1); the run after that
+        records it."""
         self.backup = self.root / "BK" / "a.mp4"
         patch, release = self.byte_lock(refuse_back=True)
         real_rename, real_open = Path.rename, os.open
@@ -503,13 +505,223 @@ class MoveIsSettled(InProcess):
                 raise PermissionError(13, "Access is denied", str(path))
             return real_open(path, flags, *a, **kw)
         patch, release = self.byte_lock(refuse_back=True)
+        before = videos(self.root)
         with patch, mock.patch.object(os, "open", open_):
-            self.convert("--delete-original", "--backup-dir", self.root / "other")
+            code = self.convert("--delete-original", "--backup-dir", self.root / "other")
+        self.assertIn("can be neither recorded", str(code), self.out)
+        self.assertEqual(videos(self.root), before)
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES, self.out)
-        self.assertFalse(self.backup.with_suffix(".mkv").exists(), self.out)
-        self.assertIn("is left out", self.out)
         self.settled()
         self.next_run_settles("--backup-dir", self.root / "BK", "--retry-failed")  # (its first run failed)
+
+
+OTHER_BYTES = bytes(reversed(SRC_BYTES)) + b"other"  # a second original, of another size
+
+
+def videos(base):
+    """Every file under base but those in a .av1batch folder (logs, records), path -> bytes."""
+    out = {}
+    for d, dirs, names in os.walk(base):
+        dirs[:] = [n for n in dirs if n != ".av1batch"]
+        out.update((Path(d) / n, (Path(d) / n).read_bytes()) for n in names)
+    return out
+
+
+class RecoveryRules(InProcess):
+    """#57 review 2, as three rules. 1: settling a move a run left (moving.json) moves files or writes rows, and deletes
+    nothing; a state it cannot be sure of is left as it is, and the run stops there. 2: a row of originals.tsv is written
+    whole or the run stops; a row cut short or run into the next is never taken as a whole row, and the paths in it stay
+    out of the input. 3: a moving.json that is there but cannot be read or does not belong to this folder stops a run
+    that changes files (exit 1), before it changes any."""
+
+    def tree(self, name, data=SRC_BYTES):
+        """A folder of its own under the test's: name/Videos/a.mp4 (data); its backup folder is name/BK."""
+        self.root = self.tmp / name / "Videos"
+        self.src = self.write(self.root / "a.mp4", data)
+        self.bk = self.tmp / name / "BK"
+        return self.root
+
+    def stop_at(self, point, *extra):
+        """A run that stops at point as a killed run does: the move it wrote down is left as it is, not settled.
+        'before move' (nothing moved yet), 'after move' (the original in the backup folder), 'after output' (and its
+        output at its name; no row yet)."""
+        real_move, real_record = av1batch.move_to_backup, av1batch.Originals.record
+
+        def move(a, b):
+            if Path(a) == self.src and point == "before move":
+                raise KeyboardInterrupt
+            r = real_move(a, b)
+            if Path(a) == self.src and point == "after move":
+                raise KeyboardInterrupt
+            return r
+
+        def record(self_, rel, where, *a, **kw):
+            if where == "backup" and point == "after output":
+                raise KeyboardInterrupt
+            return real_record(self_, rel, where, *a, **kw)
+
+        def settle(*a, **kw):  # the kill: nothing settles it
+            raise KeyboardInterrupt
+        with mock.patch.object(av1batch, "settle_move", settle), mock.patch.object(av1batch, "move_to_backup", move), \
+                mock.patch.object(av1batch.Originals, "record", record), self.assertRaises(KeyboardInterrupt):
+            self.convert(*extra)
+        self.assertIsNotNone(moving(self.root))
+
+    def stops_and_changes_nothing(self, code, base, before):
+        self.assertIsInstance(code, str, self.out)  # sys.exit(message): exit code 1
+        self.assertIn("moving.json", code)
+        self.assertEqual(videos(base), before)
+
+    # ---- rule 2 ----------------------------------------------------------------------------------------------------
+
+    def test_row_cut_short_then_a_run_that_deletes_keeps_every_backup(self):
+        """Two originals, the backup folder in the folder converted. The first row's last byte (its line break) is not
+        written. Before: that row was taken as whole, the next row ran into it, and a later --delete-original run took
+        the second original's backup for an input, converted it and deleted it."""
+        self.tree("t")
+        self.write(self.root / "b.mp4", OTHER_BYTES)
+        bk = self.root / "BK"
+        real_write, cut = os.write, []
+
+        def write(fd, data):
+            if not cut and b"\tbackup\t" in data:
+                cut.append(data)
+                return real_write(fd, data[:-1])
+            return real_write(fd, data)
+        with mock.patch.object(av1batch.os, "write", write):
+            self.convert("--backup-dir", bk)
+        self.assertTrue(cut)
+        first = self.out
+        self.convert("--backup-dir", bk, "--retry-failed")  # the rest, by a run as the user would start it
+        self.convert("--delete-original", "--retry-failed")
+        found = lost(self.root.parent, {self.root / "a.mp4": SRC_BYTES, self.root / "b.mp4": OTHER_BYTES}, [self.root],
+                     True)
+        self.assertEqual(found, [], first + self.out)
+        for name, data in (("a.mp4", SRC_BYTES), ("b.mp4", OTHER_BYTES)):
+            self.assertEqual((bk / name).read_bytes(), data, first + self.out)
+
+    def test_row_cut_short_stops_the_run(self):
+        self.tree("t")
+        self.write(self.root / "b.mp4", OTHER_BYTES)
+        real_write, cut = os.write, []
+
+        def write(fd, data):
+            if not cut and b"\tbackup\t" in data:
+                cut.append(data)
+                return real_write(fd, data[:len(data) // 2])
+            return real_write(fd, data)
+        with mock.patch.object(av1batch.os, "write", write):
+            code = self.convert("--backup-dir", self.bk)
+        self.assertEqual(code, av1batch.FAILED_EXIT, self.out)
+        self.assertIn("written in part", self.out)
+        self.assertEqual(len(ledger(self.root)) and sum(1 for r in ledger(self.root) if len(r) == 5), 1, self.out)
+        self.assertEqual(len(list(self.bk.iterdir())), 1, self.out)  # the second original was not moved
+        self.assertEqual(lost(self.root.parent, {self.src: SRC_BYTES, self.root / "b.mp4": OTHER_BYTES}, [self.root],
+                              False), [], self.out)
+
+    # ---- rule 3 ----------------------------------------------------------------------------------------------------
+
+    def test_moving_record_that_cannot_be_read_stops_a_run_that_deletes(self):
+        """The original in the backup folder (in the folder converted) and its output in place, its row not written,
+        the move written down; then the record cannot be read, or the folder moved. Before: the run went on without it
+        and --delete-original converted the backup and deleted it."""
+        faults = ["cut", "not json", "moved"] + (["locked"] if os.name == "nt" else [])
+        for fault in faults:
+            with self.subTest(fault=fault):
+                self.tree(fault.replace(" ", "_"))
+                bk = self.root / "BK"
+                self.stop_at("after output", "--backup-dir", bk)
+                record = self.root / ".av1batch" / "moving.json"
+                if fault == "cut":
+                    record.write_bytes(record.read_bytes()[:32])
+                elif fault == "not json":
+                    record.write_bytes(b"\xff\xfe not a record")
+                elif fault == "moved":  # the folder that holds it all, renamed
+                    moved = self.root.parent.with_name(self.root.parent.name + "-moved")
+                    self.root.parent.rename(moved)
+                    self.root, bk = moved / "Videos", moved / "Videos" / "BK"
+                else:
+                    import msvcrt
+                    f = open(record, "r+b")
+                    self.addCleanup(f.close)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                base = self.root.parent
+                before = videos(base)
+                code = self.convert("--delete-original", "--retry-failed")
+                self.stops_and_changes_nothing(code, base, before)
+                self.assertEqual((bk / "a.mp4").read_bytes(), SRC_BYTES)
+                if fault == "locked":  # let go: the next run settles it, and the backup stays
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                    f.close()
+                    self.assertIsNone(self.convert("--delete-original", "--retry-failed"), self.out)
+                    self.assertEqual((bk / "a.mp4").read_bytes(), SRC_BYTES, self.out)
+                    self.assertIsNone(moving(self.root))
+                    self.assertEqual([r[:2] for r in ledger(self.root)], [["a.mp4", "backup"]])
+
+    def test_moving_record_read_as_written_is_settled_and_the_backup_stays(self):
+        self.tree("t")
+        bk = self.root / "BK"
+        self.stop_at("after output", "--backup-dir", bk)
+        self.assertIsNone(self.convert("--delete-original", "--retry-failed"), self.out)
+        self.assertEqual((bk / "a.mp4").read_bytes(), SRC_BYTES, self.out)
+        self.assertIsNone(moving(self.root))
+        self.assertEqual([r[:2] for r in ledger(self.root)], [["a.mp4", "backup"]])
+
+    # ---- rule 1 ----------------------------------------------------------------------------------------------------
+
+    def test_backup_path_that_is_the_original_by_a_junction_deletes_nothing(self):
+        """Killed before the move; the backup folder, outside the folder converted, then made a junction to that
+        folder: the backup path names the original itself. Before: settling deleted it as the move's second name."""
+        self.tree("t")
+        self.stop_at("before move", "--backup-dir", self.bk)
+        self.assertFalse(self.bk.exists())
+        junction(self.bk, self.root)
+        self.addCleanup(os.rmdir, self.bk)  # the junction only, before the folders are removed
+        self.assertTrue(os.path.samefile(self.bk / "a.mp4", self.src))
+        before = videos(self.tmp / "t" / "Videos")
+        code = self.convert("--backup-dir", self.bk)
+        self.stops_and_changes_nothing(code, self.tmp / "t" / "Videos", before)
+        self.assertEqual(self.src.read_bytes(), SRC_BYTES)
+
+    def test_backup_path_that_is_the_original_by_the_share_deletes_nothing(self):
+        if not share_reaches(self.tmp):
+            self.skipTest(f"this PC's administrative share (\\\\localhost\\X$, Windows) does not reach {self.tmp}")
+        self.tree("t")
+        self.stop_at("before move", "--backup-dir", self.bk)
+        record = self.root / ".av1batch" / "moving.json"
+        m = json.loads(record.read_text(encoding="utf-8"))
+        m["dst"] = str(share_of(self.src, "plain"))  # the record edited: the original by another path
+        record.write_text(json.dumps(m), encoding="utf-8")
+        before = videos(self.tmp)
+        code = self.convert("--backup-dir", self.bk)
+        self.stops_and_changes_nothing(code, self.tmp, before)
+
+    def test_moving_record_of_another_folder_changes_nothing(self):
+        """A's run killed just after the move, or just after its output took its name; A's moving.json copied into
+        B's .av1batch. Before: B's run moved A's backup back to A's folder, or wrote a row naming it in B's record."""
+        for point in ("after move", "after output"):
+            with self.subTest(point=point):
+                a = self.tree(f"A-{point.replace(' ', '_')}")
+                self.stop_at(point, "--backup-dir", self.bk)
+                b = self.tree(f"B-{point.replace(' ', '_')}", OTHER_BYTES)
+                (b / ".av1batch").mkdir()
+                shutil.copyfile(a / ".av1batch" / "moving.json", b / ".av1batch" / "moving.json")
+                before = videos(self.tmp)
+                code = self.convert("--backup-dir", self.bk)
+                self.stops_and_changes_nothing(code, self.tmp, before)
+                self.assertEqual(ledger(b), [])
+
+    def test_backup_path_holding_another_file_is_not_recorded(self):
+        """Killed just after the output took its name; the file at the backup path then replaced by another one (of
+        another size). Before: it was recorded as the original's backup."""
+        self.tree("t")
+        self.stop_at("after output", "--backup-dir", self.bk)
+        (self.bk / "a.mp4").write_bytes(OTHER_BYTES)
+        before = videos(self.tmp)
+        code = self.convert("--backup-dir", self.bk)
+        self.stops_and_changes_nothing(code, self.tmp, before)
+        self.assertEqual(ledger(self.root), [])
 
 
 # ---- two processes -----------------------------------------------------------------------------------------------
