@@ -71,7 +71,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'av1',
-      description: 'AV1 변환 패널 (/av1 name: 파일명 보기/숨기기, stop: 현재 파일 후 멈춤, cancel: 멈춤 취소)',
+      description: '실험 기능: AV1 변환 패널 (/av1 name: 파일명 보기/숨기기, stop: 현재 파일 후 멈춤, cancel: 멈춤 취소)',
     })
     if (root && (await $.session.info()).platform === 'windows') python = 'python'
     return next(e)

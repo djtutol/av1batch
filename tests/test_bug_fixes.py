@@ -558,6 +558,82 @@ class Detach(Run):
         self.assertNotIn("unrecognized arguments", (self.root / ".av1batch" / "run.out").read_text(encoding="utf-8"))
 
 
+WARNING = "WARNING: this run deletes files."
+
+
+class DeleteWarning(Run):
+    """A run that deletes files prints a block first: what it deletes, that it cannot be undone, and the checks to do
+    before. It asks nothing and goes on as before."""
+
+    detach = Detach.detach
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.write(self.root / "a.mp4", SRC_BYTES)
+        self.backup = self.tmp / "Videos_orig"
+
+    def block(self):
+        lines = self.out.splitlines()
+        start = lines.index(next(l for l in lines if l.startswith(WARNING))) - 1
+        end = lines.index("=" * 78, start + 1)
+        return lines[start:end + 1]
+
+    def test_delete_original_prints_the_block_and_goes_on(self):
+        self.assertIsNone(self.main(self.root, *CONV, "--delete-original"))
+        block = "\n".join(self.block())
+        for text in (f"instead of being moved to {self.backup}", "cannot be brought back",
+                     f"VR originals are still moved to {self.backup}",
+                     "1. Try one file: --try FILE, and play its output.",
+                     f"2. Run without --delete-original: the originals are moved to {self.backup}.",
+                     "3. Play several of that run's outputs yourself, to the end.",
+                     f"4. Delete {self.backup} by hand once you are sure of them.",
+                     "5. Only then use --delete-original.", "This run goes on now, as asked."):
+            self.assertIn(text, block)
+        self.assertNotIn("--delete-dups", block)
+        self.assertLess(self.out.index(WARNING), self.out.index("=== run start"))  # before anything is done
+        self.assertNotIn(WARNING, self.log())
+        # the run itself is as before: converted, original deleted, nothing backed up
+        self.assertEqual(state_rows(self.root)[-1][:2], ["a.mp4", "done"])
+        self.assertFalse(self.src.exists())
+        self.assertTrue((self.root / "a.mkv").is_file())
+        self.assertFalse(self.backup.exists())
+
+    def test_delete_vr_original_and_delete_dups(self):
+        self.assertIsNone(self.main(self.root, *CONV, "--delete-original", "--delete-vr-original", "--delete-dups"))
+        block = "\n".join(self.block())
+        self.assertIn("VR originals are deleted too (--delete-vr-original).", block)
+        self.assertIn("--delete-dups: at the start, of each set of videos with the same content, one is kept", block)
+        self.assertIn(f"run --find-dups and read {self.root / '.av1batch' / 'duplicates.tsv'}", block)
+        self.assertIn("5. Only then use --delete-original.", block)
+
+    def test_delete_dups_alone(self):
+        self.assertIsNone(self.main(self.root, *CONV, "--delete-dups"))
+        block = "\n".join(self.block())
+        self.assertIn("--delete-dups: at the start", block)
+        self.assertNotIn("--delete-original", block)
+        self.assertEqual(state_rows(self.root)[-1][:2], ["a.mp4", "done"])
+        self.assertTrue((self.backup / "a.mp4").is_file())  # originals are backed up as usual
+
+    def test_runs_that_delete_nothing_print_no_block(self):
+        for argv in ((), ("--delete-vr-original",), ("--dry-run", "--delete-original", "--delete-dups"),
+                     ("--find-dups", "--delete-dups")):
+            with self.subTest(argv=argv):
+                self.main(self.root, *CONV, *argv)
+                self.assertNotIn(WARNING, self.out)
+        self.main("--try", self.root / "a.mkv", *CONV, "--delete-original")  # --try never deletes its file
+        self.assertNotIn(WARNING, self.out)
+        self.assertTrue((self.root / "av1batch-trial" / "a.av1.mkv").is_file())
+
+    def test_detach_prints_it_here_and_the_background_run_does_not(self):
+        code, _ = self.detach(self.root, "--delete-original", "--detach")
+        self.assertEqual(code, 0)
+        self.assertLess(self.out.index(WARNING), self.out.index("Started in the background"))
+        with mock.patch.dict(os.environ, {av1batch.DETACHED_ENV: "0123456789ab"}):
+            self.assertIsNone(self.main(self.root, *CONV, "--delete-original", "--detach"))
+        self.assertNotIn(WARNING, self.out)
+        self.assertFalse(self.src.exists())
+
+
 class DupReportDuringRun(Run):
     """#29: a search for duplicates while a run that deleted copies was going on wrote over that run's report. The
     deleted copies stay recorded in state.tsv and av1batch.log, which are only appended to; and a search does not
@@ -738,11 +814,11 @@ class VrName(Run):
         for rel, part in (("ABCVR-123.mp4", "ABCVR-123.mp4"), ("abcvr-123.mp4", "abcvr-123.mp4"),
                           ("x/[VR] some title.mp4", "[VR] some title.mp4"), ("title_VR_.mp4", "title_VR_.mp4"),
                           ("VR/ABC-123 part 1/ABC-123A.mp4", "VR"), ("VR\\clip.mp4", "VR"),
-                          ("title VR180.mp4", "title VR180.mp4"), ("VRKM-123.mp4", "VRKM-123.mp4"),
+                          ("title VR180.mp4", "title VR180.mp4"), ("VRXY-123.mp4", "VRXY-123.mp4"),
                           # codes without a hyphen (#20 review finding 6): main kept these originals too
-                          ("ABCVR123.mp4", "ABCVR123.mp4"), ("sivr00123.mp4", "sivr00123.mp4"),
-                          ("13dsvr00123.mp4", "13dsvr00123.mp4"), ("ABCVRA-123.mp4", "ABCVRA-123.mp4"),
-                          ("VRKM00123.mp4", "VRKM00123.mp4")):
+                          ("ABCVR123.mp4", "ABCVR123.mp4"), ("xyzvr00123.mp4", "xyzvr00123.mp4"),
+                          ("13xyvr00123.mp4", "13xyvr00123.mp4"), ("ABCVRA-123.mp4", "ABCVRA-123.mp4"),
+                          ("VRXY00123.mp4", "VRXY00123.mp4")):
             self.assertEqual(av1batch.is_vr(rel, {"width": 1920, "height": 1080}), f"name ({part})", rel)
 
     def test_korean_letters_next_to_vr_count_as_a_boundary(self):
