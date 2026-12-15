@@ -136,8 +136,8 @@ def state_unended(path):
 # - VR on its own ([VR] ..., _VR_, VR/, VR180): no Latin letter or digit before it and no Latin letter after it
 #   (so 한글VR영상 is VR: Korean names often run VR into the word), or
 # - a release code: two Latin letters or more, VR, up to two more letters, then a hyphen and a digit, or two digits
-#   with no hyphen (ABCVR-123, ABCVR123, sivr00123, 13dsvr00123, ABCVRA-123); or VR, one to four letters, then
-#   the same (VRKM-123, VRKM00123).
+#   with no hyphen (ABCVR-123, ABCVR123, xyzvr00123, 13xyvr00123, ABCVRA-123); or VR, one to four letters, then
+#   the same (VRXY-123, VRXY00123).
 # DVR, driver, survival, DVR-123 or DVR2023 are not VR. Taking a file for VR only keeps its original; missing one
 # deletes it under --delete-original, so a code-like name counts.
 VR_NAME = re.compile(r"(?<![a-z0-9])vr(?![a-z])"
@@ -2379,6 +2379,49 @@ class Archiver:
             self.thread = None
 
 
+def delete_warning(args):
+    """The lines a folder run that deletes files (--delete-original, --delete-dups) prints first: what it deletes,
+    that this cannot be undone, and the checks to do before. Printed only: the run goes on as asked, with no
+    question. Empty for a run that deletes nothing."""
+    if not (args.delete_original or args.delete_dups):
+        return []
+    root = args.root.resolve()
+    backup = (args.backup_dir or root.with_name(root.name + "_orig")).resolve()
+    rule = "=" * 78
+    lines = ["", rule, "WARNING: this run deletes files. A deleted file cannot be brought back: av1batch keeps no",
+             "other copy of it, and it does not go to the Recycle Bin or the Trash."]
+    if args.delete_original:
+        lines += ["  --delete-original: once a file's output passes the checks, its original is deleted (an .mkv",
+                  f"    original is replaced by its output) instead of being moved to {backup}.",
+                  "    VR originals are deleted too (--delete-vr-original)." if args.delete_vr_original else
+                  f"    VR originals are still moved to {backup} (--delete-vr-original deletes them too).",
+                  "    An original that gave errors while it was read stays where it is."]
+    if args.delete_dups:
+        lines += ["  --delete-dups: at the start, of each set of videos with the same content, one is kept and",
+                  "    the other copies are deleted."]
+    if args.delete_original:
+        lines += ["  Before you let av1batch delete originals, check its outputs:",
+                  "    1. Try one file: --try FILE, and play its output.",
+                  f"    2. Run without --delete-original: the originals are moved to {backup}.",
+                  "    3. Play several of that run's outputs yourself, to the end.",
+                  f"    4. Delete {backup} by hand once you are sure of them.",
+                  "    5. Only then use --delete-original."]
+    if args.delete_dups:
+        lines += [f"  Before --delete-dups: run --find-dups and read {root / '.av1batch' / 'duplicates.tsv'}."]
+    lines += ["This run goes on now, as asked.", rule, ""]
+    return lines
+
+
+def show_delete_warning(args):
+    lines = delete_warning(args)
+    if lines:
+        for stream in (sys.stdout, sys.stderr):  # a folder name in any language, even on a cp949/cp1252 console
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="replace")
+        for line in lines:
+            say(line)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", type=Path, nargs="?")
@@ -2470,8 +2513,11 @@ def main():
     if args.detach and not detached:
         if not args.root.is_dir():
             ap.error(f"--detach: not a folder: {args.root}")
+        show_delete_warning(args)  # here, where the user sees it: the background run's output goes to a file
         sys.exit(detach(args.root.resolve()))
     report_only = args.dry_run or args.find_dups
+    if not report_only and not detached:  # a dry run or a report deletes nothing
+        show_delete_warning(args)
     # report-only runs go by the build's encoder list: no test encode, so they stay quick
     asked = args.encoder
     args.encoder, encoder_why, encoder_notes = choose_encoder(args.encoder, test=not report_only)

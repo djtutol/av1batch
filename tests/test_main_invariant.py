@@ -3,8 +3,8 @@
     The fix never deletes or moves a file that main (f934484, before #52) did not delete or move.
 
 Each combination builds one synthetic tree twice and runs main()'s two versions on it in this process: main's script as
-it was (tests/reference/av1batch_f934484.py, byte for byte) and the script now. No ffmpeg: every file is skipped by
---skip-codec h264, so what a version would convert (and, with --delete-original, delete) is the list it picks to
+it was (tests/reference/av1batch_f934484.py, byte for byte but for the made-up release codes in one comment) and the
+script now. No ffmpeg: every file is skipped by --skip-codec h264, so what a version would convert (and, with --delete-original, delete) is the list it picks to
 process (vr_groups_first's result), and what it deletes or moves (--delete-dups, --collect-vr) is read from the tree.
 The files the fix took away from their paths must be within main's, and its list within main's list and the files
 main took away (a file main deleted as a copy may be one the fix keeps, as it leaves the other copy out, and
@@ -35,7 +35,7 @@ sys.path.insert(0, str(HERE))
 from test_file_loss import av1batch, fake_probe, fake_run, reading_a_folder_number, share_of, share_reaches, short_of  # noqa
 import test_overlap  # noqa: E402
 
-REFERENCE = HERE / "reference" / "av1batch_f934484.py"  # main's script before #52, unchanged
+REFERENCE = HERE / "reference" / "av1batch_f934484.py"  # main's script before #52, its code unchanged
 
 
 def load_reference():

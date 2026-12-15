@@ -1,7 +1,7 @@
 {
   "name": "av1-progress",
   "version": "0.2.0",
-  "description": "Live progress pane for an av1batch AV1 conversion: current file, %, speed, time left, files done, space saved. /av1 stop reserves a stop after the current file.",
+  "description": "Experimental: live progress pane for an av1batch AV1 conversion: current file, %, speed, time left, files done, space saved. /av1 stop reserves a stop after the current file.",
   "author": {
     "name": "djtutol"
   },
