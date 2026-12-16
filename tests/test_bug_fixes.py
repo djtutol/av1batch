@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_file_loss import REPO, SCRIPTS, SRC_BYTES, Tmp, fake_probe, state_rows  # noqa: E402
+from test_file_loss import REPO, SCRIPTS, SRC_BYTES, Tmp, delete_on_script, fake_probe, state_rows  # noqa: E402
 from test_release_usability import Run, ledger, status  # noqa: E402
 import av1batch  # noqa: E402
 
@@ -1489,7 +1489,7 @@ class SourceErrorsRealFFmpeg(Tmp):
 
     def test_damaged_mkv_keeps_its_original_and_sound_files_convert(self):
         self.assertNotIn("nb_frames", av1batch.main_video(av1batch.probe(self.broken)))  # MKV: no frame count
-        r = subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), str(self.root), "--encoder", "svt",
+        r = subprocess.run([sys.executable, str(delete_on_script()), str(self.root), "--encoder", "svt",
                             "--preset", "12", "--delete-original", "--no-estimate", "--min-free-gb", "0"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         self.assertEqual(self.broken.read_bytes(), self.broken_bytes, r.stdout)  # before: replaced by the output
@@ -2300,7 +2300,7 @@ class GpuDecodeDamageRealFFmpeg(Tmp):
     def test_damaged_sources_keep_their_originals_and_a_sound_file_converts(self):
         codes = []
         for run in range(2):
-            r = subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), str(self.root), "--delete-original",
+            r = subprocess.run([sys.executable, str(delete_on_script()), str(self.root), "--delete-original",
                                 "--preset", "12", "--no-estimate", "--min-free-gb", "0"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
             codes.append(r.returncode)
@@ -2383,7 +2383,7 @@ class StrictCheckRealFFmpeg(Tmp):
             strict = subprocess.run(av1batch.strict_check_cmd(path, vs), capture_output=True, text=True)
             self.assertEqual(strict.returncode, 0, name)
             self.assertIn("Invalid data found when processing input", strict.stderr, name)
-        r = subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), str(self.root), "--encoder", "svt",
+        r = subprocess.run([sys.executable, str(delete_on_script()), str(self.root), "--encoder", "svt",
                             "--preset", "12", "--delete-original", "--skip-codec", "none", "--no-estimate",
                             "--min-free-gb", "0", "--max-ratio", "2"],  # sizes of so short a file are not the point
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)

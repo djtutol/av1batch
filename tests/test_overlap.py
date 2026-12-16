@@ -21,7 +21,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, junction, no_fast_path,  # noqa
+from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, av1batch, delete_on_script, fake_ffmpeg, junction, no_fast_path,  # noqa
                             remove_junction, share_of, share_reaches, state_rows)
 
 SITE = HERE / "overlap_site"
@@ -246,10 +246,10 @@ class BackupIsRecorded(InProcess):
     def refuse(self, rename=True, unlink=True, restore=False):
         """The temp output held open by another process (WinError 32): its rename to the output name, its removal, and
         (restore) the original's move back fail."""
-        real_rename, real_unlink, real_move = Path.rename, Path.unlink, av1batch.move_to_backup
+        real_rename, real_unlink, real_move = av1batch.rename_no_replace, Path.unlink, av1batch.move_to_backup
         busy = lambda p: PermissionError(13, "The process cannot access the file because it is being used", str(p))
 
-        def rename_(path, target):
+        def rename_(path, target):  # the output's rename to its name (a hard link and an unlink off Windows)
             if rename and str(path).endswith(av1batch.TMP_SUFFIX):
                 raise busy(path)
             return real_rename(path, target)
@@ -263,7 +263,7 @@ class BackupIsRecorded(InProcess):
             if restore and Path(dst) == self.src:
                 raise busy(dst)
             return real_move(src, dst)
-        return mock.patch.object(Path, "rename", rename_), mock.patch.object(Path, "unlink", unlink_), \
+        return mock.patch.object(av1batch, "rename_no_replace", rename_), mock.patch.object(Path, "unlink", unlink_), \
             mock.patch.object(av1batch, "move_to_backup", move)
 
     def test_output_rename_and_removal_refused_puts_the_original_back(self):
@@ -403,14 +403,14 @@ class MoveIsSettled(InProcess):
 
     def test_interrupt_just_before_the_output_rename(self):
         """Blocker 2: the original has moved; the interrupt comes as the temp output takes its name."""
-        real = Path.rename
+        real = av1batch.rename_no_replace
         fire, fired = self.once(lambda p: str(p).endswith(av1batch.TMP_SUFFIX))
 
         def rename(p, target):
             if fire(p):
                 raise KeyboardInterrupt
             return real(p, target)
-        with mock.patch.object(Path, "rename", rename):
+        with mock.patch.object(av1batch, "rename_no_replace", rename):
             self.interrupt()
         self.assertTrue(fired)
         self.settled()
@@ -488,13 +488,13 @@ class MoveIsSettled(InProcess):
         records it."""
         self.backup = self.root / "BK" / "a.mp4"
         patch, release = self.byte_lock(refuse_back=True)
-        real_rename, real_open = Path.rename, os.open
+        real_rename, real_open = av1batch.rename_no_replace, os.open
 
         def rename(p, target):
             if str(p).endswith(av1batch.TMP_SUFFIX):
                 raise PermissionError(13, "The process cannot access the file because it is being used", str(p))
             return real_rename(p, target)
-        with patch, mock.patch.object(Path, "rename", rename):
+        with patch, mock.patch.object(av1batch, "rename_no_replace", rename):
             self.assertEqual(self.convert("--backup-dir", self.root / "BK"), av1batch.FAILED_EXIT, self.out)
         release()
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)
@@ -733,7 +733,9 @@ def start(argv, role, markers, log, pause="", fate="run"):
                AV1FAKE_DIR=str(markers), AV1FAKE_ROLE=role, AV1FAKE_PAUSE=pause, AV1FAKE_FATE=fate,
                AV1BATCH_FFDIR=str(markers / "no ffmpeg here"), PYTHONIOENCODING="utf-8")
     with open(log, "wb") as f:
-        return subprocess.Popen([sys.executable, str(SCRIPT), *map(str, argv)], stdout=f, stderr=subprocess.STDOUT,
+        # --delete-original is turned off in this version: a copy of the script with it on, unless another is given
+        script = delete_on_script() if "--delete-original" in argv and SCRIPT == SCRIPTS / "av1batch.py" else SCRIPT
+        return subprocess.Popen([sys.executable, str(script), *map(str, argv)], stdout=f, stderr=subprocess.STDOUT,
                                 env=env)
 
 

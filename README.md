@@ -4,11 +4,33 @@
 
 - Install: `git clone https://github.com/djtutol/av1batch.git` (also needs Python 3.8 or later, and ffmpeg with an AV1 encoder)
 - Shortest use: `python av1batch.py --try "D:\Videos\clip.mp4"` converts only that file, into a new `av1batch-trial` folder beside it; the original stays as it is.
+- Before you start: AV1 conversion is lossy (each output loses a little quality, and a deleted original cannot be brought back), some older TVs, phones and players cannot play AV1 or MKV, a whole collection can take hours to days, it needs ffmpeg 6.1 or later (7.1 or later for HDR sources), and some things are not kept (Dolby Vision, HDR10+, transparency, interlacing, data tracks and more): [Before you start](README.en.md#before-you-start).
+- In this version (0.4.1) `--delete-original` is turned off: a run given it stops at once and changes nothing. Every original stays in `<folder>_orig`; delete that folder yourself once you have checked the outputs ([#79](https://github.com/djtutol/av1batch/issues/79)).
 - Full guide in English: [README.en.md](README.en.md)
 
 ---
 
 동영상을 AV1(MKV)로 변환해 디스크 용량을 줄이는 Python 스크립트입니다. 먼저 고른 파일 하나만 시험 변환해 보고, 괜찮으면 폴더 전체를 변환합니다. 변환본을 검증한 뒤에만 원본을 옮기며, 기본으로는 원본을 지우지 않습니다.
+
+## 시작하기 전에
+
+- **손실 변환입니다.** 영상을 다시 인코딩하므로 변환본은 원본보다 화질이 조금 떨어지고, 원본을 지운 뒤에는 되돌릴 수 없습니다. 기본 실행은 원본을 `<폴더>_orig` 에 남깁니다.
+- **이 버전(0.4.1)에서는 원본을 지우는 옵션(`--delete-original`, `--delete-vr-original`)이 꺼져 있습니다.** 붙이면 아무것도 읽거나 바꾸지 않고 안내와 함께 종료 코드 2 로 끝납니다. 원본은 `<폴더>_orig` 에 남으니, `_orig` 를 직접 확인한 뒤 손으로 지우세요([원본을 지우기 전에](#원본을-지우기-전에)). 다시 켜는 일은 [#79](https://github.com/djtutol/av1batch/issues/79) 에서 진행 중입니다.
+- **재생 기기를 확인하세요.** 오래된 TV·휴대전화·셋톱박스·재생기는 AV1 이나 MKV 를 재생하지 못할 수 있습니다. `--try` 로 만든 변환본을 쓰려는 기기에서 먼저 재생해 보세요.
+- **ffmpeg 6.1 이상**이 필요합니다. HDR 원본은 7.1 이상을 권합니다(7.1 미만은 HDR10 마스터링 정보를 남기지 못함). 배포판 ffmpeg 은 오래된 경우가 많으니(Ubuntu 22.04 는 4.4, Debian 12 는 5.1) [환경별 설정](#환경별-설정)의 빌드를 쓰세요. 6.1 미만이면 av1batch 가 시작할 때 필요한 버전을 알리고 멈춥니다.
+- **오래 걸립니다.** 큰 영상 모음 전체는 몇 시간에서 며칠 걸릴 수 있습니다. 중간에 멈춰도 다시 실행하면 이어서 합니다.
+- **처리하는 확장자**: `.mp4` `.m4v` `.mov` `.mkv` `.avi` `.wmv` `.flv` `.ts` `.m2ts` `.mpg` `.mpeg` `.webm`. 그 밖의 확장자(`.mts`, `.vob`, `.3gp` 등)는 따로 알리지 않고 건너뜁니다.
+- **남지 않거나 바뀌는 정보**: 아래는 변환본에 남지 않거나 바뀌고, 대부분 av1batch 가 알리지 않습니다. 이런 원본은 지우지 마세요. ([#73](https://github.com/djtutol/av1batch/issues/73))
+  - Dolby Vision, HDR10+ 동적 메타데이터
+  - ffmpeg 7.1 미만: HDR10 마스터링 정보(MaxCLL 등)
+  - 투명(알파) 정보
+  - 인터레이스: 디인터레이스하지 않아 움직이는 부분에 빗살이 보일 수 있음
+  - 데이터 트랙(타임코드, GPS 등)과 폐쇄 자막(CEA-608/708)
+  - 12비트 이상은 10비트로, 4:2:2·4:4:4 는 4:2:0 으로 바뀜
+  - RGB 원본의 색(HD 이상에서 색이 달라질 수 있음)
+  - 비디오 트랙이 둘 이상인 파일(블랙박스 전·후방, 멀티 앵글)은 변환하지 않고 건너뛰며, 실행할 때마다 알립니다. 첫 비디오가 이미 AV1이거나 `--skip-codec` 코덱(기본 `hevc`)이면 그 이유로 먼저 건너뛰므로 트랙 수 안내는 나오지 않습니다.
+- **오디오가 영상보다 긴 파일**: 트랙별 `DURATION` 이 있는 MKV·WebM 과 MP4·MOV 는 원본이 영상의 끝을 적어 두므로 변환됩니다. TS 와 `DURATION` 이 없는 MKV 등은 영상이 중간에 끊긴 변환본과 구별할 수 없어, 영상이 파일 길이보다 1초와 원본 길이의 0.5% 중 큰 값을 넘게 일찍 끝나면 실패로 남기고 원본을 제자리에 둡니다.
+- **영상이 중간에 다른 스트림으로 옮겨 가는 TS**(방송 녹화에서 영상 PID 가 잠시 바뀌는 경우): 변환 중에 ffmpeg 가 새 영상 스트림을 만나면 그 구간이 빠진 변환본이 되므로, 실패로 남기고 원본을 제자리에 둡니다(`a video stream appears partway`).
 
 ## 빠른 시작: AI 에게 한 파일 시험 변환 맡기기
 
@@ -57,16 +79,17 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
 
 - 큰 파일부터 처리하고, 중간에 멈춰도 다시 실행하면 이어서 처리합니다.
 - 샘플을 먼저 인코딩해 보고, 용량이 충분히 줄지 않을 파일은 건너뜁니다.
-- 변환본의 코덱, 길이, 트랙 수, 프레임 수를 확인하고 실제로 디코딩해 본 뒤에만 원본을 옮기거나 지웁니다.
-- 변환본을 만든 인코딩에서 ffmpeg 가 원본을 읽다가 오류 줄을 남겼거나 그 확인을 끝내지 못한 파일은 변환하되, `--delete-original` 이어도 원본을 지우지 않고 알립니다([원본을 읽다 난 오류](#원본을-읽다-난-오류)).
-- 원본은 기본으로 지우지 않고 `<폴더>_orig` 로 옮겨 둡니다. 지우는 것은 옵션을 붙였을 때뿐이고, VR 원본은 그때도 보존합니다. 다른 드라이브로 옮겨 둘 수도 있습니다.
+- 변환본의 코덱, 길이, 트랙 수, 프레임 수를 확인하고 실제로 디코딩해 본 뒤에만 원본을 옮깁니다.
+- 변환본을 만든 인코딩에서 ffmpeg 가 원본을 읽다가 오류 줄을 남겼거나 그 확인을 끝내지 못한 파일은 변환하되 알립니다([원본을 읽다 난 오류](#원본을-읽다-난-오류)).
+- 원본은 지우지 않고 `<폴더>_orig` 로 옮겨 둡니다. 이 버전에서는 원본을 지우는 옵션이 꺼져 있습니다. 다른 드라이브로 옮겨 둘 수도 있습니다.
 - 쓸 수 있는 인코더를 짧은 시험 인코딩으로 확인해 NVIDIA GPU(NVENC)나 CPU(SVT-AV1)를 자동으로 고릅니다.
 - 끝나면 영상 크기가 줄어든 양과 디스크 여유 공간의 실제 변화를 따로 보여 줍니다.
 - 내용이 같은 중복 파일을 찾아 리포트하고, 원하면 하나만 남기고 지웁니다.
 
 ### 목차
 
-1. [폴더 전체 변환 (Windows)](#폴더-전체-변환-windows) · [원본을 지우기 전에](#원본을-지우기-전에---delete-original) · [원본 되돌리기](#원본-되돌리기)
+0. [시작하기 전에](#시작하기-전에)
+1. [폴더 전체 변환 (Windows)](#폴더-전체-변환-windows) · [원본을 지우기 전에](#원본을-지우기-전에) · [원본 되돌리기](#원본-되돌리기)
 2. [준비물](#준비물)
 3. [환경별 설정](#환경별-설정): [Windows](#windows) · [WSL](#wsl-windows-의-linux) · [Linux](#linux) · [macOS](#macos)
 4. [설치 확인](#설치-확인)
@@ -102,21 +125,21 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
    python av1batch.py D:\Videos --detach
    ```
    `--detach` 는 변환을 터미널과 떨어진 백그라운드 프로세스로 띄우고, 그 실행이 폴더의 잠금을 잡고 로그를 열 때까지 기다린 뒤(그 전의 인코더 시험에 1~2분 걸릴 수 있음) PID 와 로그(`<폴더>\.av1batch\av1batch.log`)·출력 파일(`<폴더>\.av1batch\run.out`) 위치를 보여 주고 0 으로 돌아옵니다. 이 0 은 변환이 시작됐다는 뜻이지 변환이 성공했다는 뜻이 아닙니다. 최종 결과는 로그에서 그 PID 의 `=== run start (pid <PID>)` 줄 아래 마지막 `Result:` 줄로 확인합니다. 터미널을 닫아도 계속 돌고, 경로에 공백이 있으면 `'D:\My Videos'` 처럼 따옴표로 한 번만 감싸면 됩니다. 같은 폴더의 다른 실행이 있거나 인코더가 없어 변환 전에 끝나면 그 출력과 종료 코드를 대신 보여 주고(같은 `run.out` 에 쓰는 다른 실행의 줄은 빼고 보여 줍니다. 백그라운드 실행은 `run.out` 의 줄마다 맨 앞에 머리 줄 `=== ... --detach <토큰>:` 의 토큰을 `[<토큰>] ` 으로 붙이고, 줄이 끝날 때 한 줄을 통째로 씁니다), 5분 안에 시작을 확인하지 못하면 `Could not confirm that the background run started` 와 함께 1 로 끝납니다.
-   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 직접 고르세요([원본을 지우기 전에](#원본을-지우기-전에---delete-original)). `--delete-original` 을 더하면 검증을 통과한 원본을 지웁니다(VR 원본과, 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일의 원본은 그래도 보존). 되돌릴 수 없습니다. 지울 원본은 NVENC 로 인코딩할 때도 CPU 로 디코드해 오류를 확인하고, 그 인코딩에 오류가 없으면 지우기 전에 더 엄격한 디코드(`-err_detect explode`)로 영상을 한 번 더 읽습니다. 두 디코드가 모두 오류 줄을 남기지 않는 손상(합성 HEVC 에서 남음)은 놓칩니다([잡지 못하는 경우](#원본을-읽다-난-오류)).
-   이 CPU 디코드로 4K HEVC 10-bit 같은 원본은 인코딩이 크게 느려지고, 지우기 전의 디코드도 시간을 더합니다([측정값](#원본을-읽다-난-오류)). 속도가 중요하면 원본을 백업에 남기는 기본 실행을 쓰세요.
-   NVENC 로 인코딩하고 `--no-hwdec` 가 없으면 `--try` 와 기본 백업은 GPU 가 디코드하는 코덱을 GPU 로 디코드하므로, 그 종료 코드 0 은 삭제 실행의 결과를 미리 보여 주지 않습니다. 원본이나 백업을 지우기 전에 시험하려면 `--try <파일> --no-hwdec` 로 CPU 디코드 검사를 같이 보세요. `--try` 는 지우기 전의 `-err_detect explode` 디코드는 하지 않습니다.
+   원본을 지워 공간을 확보하려면, 변환본을 확인한 뒤에 `D:\Videos_orig` 의 원본을 직접 지우세요([원본을 지우기 전에](#원본을-지우기-전에)). 이 버전에서는 `--delete-original` 이 꺼져 있습니다.
+   NVENC 로 인코딩하고 `--no-hwdec` 가 없으면 `--try` 와 기본 실행은 GPU 가 디코드하는 코덱을 GPU 로 디코드합니다. GPU 디코더는 CPU 디코더가 오류 줄을 남기는 손상 일부를 오류 없이 지나가므로, 백업을 지우기 전에 더 확인하려면 `--try <파일> --no-hwdec` 로 CPU 디코드 검사를 같이 보세요.
 
-### 원본을 지우기 전에 (`--delete-original`)
+### 원본을 지우기 전에
 
-`--delete-original` 로 지운 원본은 되돌릴 수 없습니다. 아래 순서를 마친 뒤에만 붙이세요.
+이 버전(0.4.1)에서는 `--delete-original` 이 꺼져 있어, av1batch 는 원본을 지우지 않고 `<폴더>_orig` 로 옮기기만 합니다. 공간을 확보하려면 아래 순서를 마친 뒤 `_orig` 의 원본을 직접 지우세요. 지운 원본은 되돌릴 수 없습니다.
 
 1. 시험 실행: `python av1batch.py --try 'D:\Videos\여름 휴가.mp4'` 로 파일 하나를 변환하고 결과를 재생해 봅니다.
 2. 기본 실행: `python av1batch.py D:\Videos` 로 변환합니다. 원본은 지워지지 않고 `D:\Videos_orig` 로 옮겨집니다.
-3. 결과 확인: 변환본(`.mkv`) 여러 개를 직접 끝까지 재생해 봅니다.
-4. `_orig` 를 손으로 지워 보기: 확인이 끝나면 `D:\Videos_orig` 를 직접 지웁니다.
-5. 그다음 실행부터 `--delete-original` 을 붙입니다.
+3. 결과 확인: 변환본(`.mkv`) 여러 개를 직접 끝까지 재생해 봅니다. 마지막 `Result:` 줄의 종료 코드가 0 인지도 봅니다([종료 코드](#종료-코드와-마지막-줄)).
+4. `_orig` 를 직접 확인한 뒤 지우기: 변환본과 짝이 맞는지 확인하고, 확인이 끝난 원본만 `D:\Videos_orig` 에서 손으로 지웁니다.
 
-`--delete-original`·`--delete-dups` 를 붙인 실행은 시작할 때 `WARNING: this run deletes files.` 로 시작하는 여러 줄 경고를 출력합니다. 무엇이 지워지는지, 되돌릴 수 없다는 점, 위 순서를 담고 있습니다. 묻지는 않고 그대로 실행을 계속합니다. `--dry-run`·`--find-dups` 는 아무것도 지우지 않으므로 이 경고를 내지 않습니다.
+`--delete-original`·`--delete-vr-original` 을 붙이면 아무것도 읽거나 바꾸지 않고 `turned off in this version` 안내와 함께 종료 코드 2 로 끝납니다. 다시 켜는 일은 [#79](https://github.com/djtutol/av1batch/issues/79) 에서 진행 중입니다.
+
+`--delete-dups` 를 붙인 실행은 시작할 때 `WARNING: this run deletes files.` 로 시작하는 여러 줄 경고를 출력합니다. 무엇이 지워지는지, 되돌릴 수 없다는 점, 지우기 전에 볼 것을 담고 있습니다. 묻지는 않고 그대로 실행을 계속합니다. `--dry-run`·`--find-dups` 는 아무것도 지우지 않으므로 이 경고를 내지 않습니다.
 
 ### 원본 되돌리기
 
@@ -204,10 +227,10 @@ Linux·WSL·macOS 에서는 `root` 와 `rel` 만 바꿔 붙여 넣습니다. 기
   - `--try` 에 `--trial-dir` 로 지정한 시험 폴더는 이름이 `av1batch-trial` 이 아니면 그 폴더를 담은 폴더 변환의 입력입니다: `--try` 는 기록을 남기지 않아 나중의 폴더 변환은 그 폴더를 알 수 없습니다. 그 안의 시험 결과(AV1)는 건너뛰지만, 거기 둔 다른 영상은 `--delete-original` 이면 변환된 뒤 지워집니다.
     - 폴더 변환에 `--trial-dir` 를 함께 주면 아무것도 바꾸지 않고 `--trial-dir goes with --try FILE only; …` 로 알리고 종료 코드 2 로 끝납니다(전에는 그 옵션을 무시하고 변환했습니다).
     - 이 폴더를 입력에서 빼는 쪽은 고르지 않았습니다: 나중의 실행이 알려면 `--try` 가 기록을 남겨야 하는데, `--try` 는 상태 폴더를 만들지 않습니다.
-- `--delete-original` 이나 `--delete-dups` 를 쓰기 전에 변환 폴더 안에 기록이 가리키지 않는 옛 백업 폴더나 보관 폴더, `av1batch-trial` 이 아닌 시험 출력 폴더가 없는지 확인하고, 있으면 변환 폴더 밖으로 옮기세요(옛 백업 폴더 하나라면 그 폴더를 `--backup-dir` 로, 옛 보관 폴더 하나라면 `--archive-dir` 로 지정해도 빠집니다). 백업 폴더와 보관 위치는 변환 폴더 밖에 두기를 권합니다(기본값 `<폴더>_orig` 는 밖입니다).
+- `--delete-dups` 를 쓰기 전에 변환 폴더 안에 기록이 가리키지 않는 옛 백업 폴더나 보관 폴더, `av1batch-trial` 이 아닌 시험 출력 폴더가 없는지 확인하고, 있으면 변환 폴더 밖으로 옮기세요(옛 백업 폴더 하나라면 그 폴더를 `--backup-dir` 로, 옛 보관 폴더 하나라면 `--archive-dir` 로 지정해도 빠집니다). 백업 폴더와 보관 위치는 변환 폴더 밖에 두기를 권합니다(기본값 `<폴더>_orig` 는 밖입니다).
 - `<폴더>\.av1batch` 와 `av1batch-trial` 안의 영상은 이전 버전에서도 입력에서 빠졌습니다.
-- `deleted` 는 `--delete-original` 로 지운 원본이라 되돌릴 수 없습니다. 이 기록 파일이 생기기 전에 변환한 파일은 로그의 `original:` 줄과 그 뒤의 `archive:` 줄로 찾습니다.
-- `source` 는 원본을 읽다 오류가 나서 `--delete-original` 이어도 원본을 제자리에 둔 경우입니다. 원본은 기록된 위치(원래 경로)에 있으니 되돌릴 것이 없습니다. 변환본은 그 옆에 있습니다(`state.tsv` 메모의 `output=`). 위 명령은 이 상태에서 멈춥니다.
+- `deleted` 는 이전 버전의 `--delete-original` 로 지운 원본이라 되돌릴 수 없습니다. 이 기록 파일이 생기기 전에 변환한 파일은 로그의 `original:` 줄과 그 뒤의 `archive:` 줄로 찾습니다.
+- `source` 는 이전 버전에서 원본을 읽다 오류가 나서 `--delete-original` 이어도 원본을 제자리에 둔 경우입니다. 원본은 기록된 위치(원래 경로)에 있으니 되돌릴 것이 없습니다. 변환본은 그 옆에 있습니다(`state.tsv` 메모의 `output=`). 위 명령은 이 상태에서 멈춥니다.
 
 ## 준비물
 
@@ -215,7 +238,7 @@ Linux·WSL·macOS 에서는 `root` 와 `rel` 만 바꿔 붙여 넣습니다. 기
 |---|---|---|
 | Python | 3.8 이상 | 표준 라이브러리만 씀. 추가 설치 패키지 없음 |
 | git | 저장소 받기(`git clone`)와 갱신(`git pull`) | Windows `winget install -e --id Git.Git`, Ubuntu·WSL `sudo apt install git`, macOS `brew install git` |
-| ffmpeg / ffprobe | `av1_nvenc` 또는 `libsvtav1` 인코더, `libdav1d` 디코더가 들어 있는 빌드 | 아래 환경별 설치 참고. 시스템 기본 ffmpeg 에는 `av1_nvenc` 가 없는 경우가 많음 |
+| ffmpeg / ffprobe | 6.1 이상(HDR 원본은 7.1 이상 권장). `av1_nvenc` 또는 `libsvtav1` 인코더, `libdav1d` 디코더가 들어 있는 빌드 | 아래 환경별 설치 참고. 시스템 기본 ffmpeg 에는 `av1_nvenc` 가 없거나 버전이 6.1 미만인 경우가 많음. 6.1 미만이면 `--check-encoder` 와 모든 실행이 `is too old: av1batch needs ffmpeg 6.1 or newer` 로 멈춤 |
 | GPU (선택) | AV1 인코딩을 지원하는 NVIDIA GPU (RTX 40 시리즈 이상) + 최신 드라이버 | 없거나 시험 인코딩이 실패하면 자동으로 `svt`(CPU, 약 4배 느림)를 씀. RTX 30 이하는 AV1 하드웨어 인코더가 없음. AMD(RX 7000 이상)·Intel(Arc, 최근 내장 GPU)에도 AV1 하드웨어 인코더가 있지만 av1batch 는 아직 쓰지 않으므로 이 PC 들에서도 `svt` 로 변환 |
 | 여유 공간 | 변환 중인 파일 크기만큼 + `--min-free-gb`(기본 30 GB) | 부족하면 자동으로 멈춤. 원본을 같은 드라이브의 `<폴더>_orig` 에 보관하는 기본 설정에서는 변환할수록 여유 공간이 변환본 크기만큼 줄어듦 |
 | PowerShell (선택) | `--archive-dir` 를 쓸 때만 | Windows·WSL 전용 |
@@ -225,7 +248,7 @@ ffmpeg 위치는 이렇게 정합니다.
 1. 환경 변수 `AV1BATCH_FFDIR` 에 폴더를 주면, 그 폴더의 `ffmpeg`·`ffprobe` 를 씁니다.
 2. 없으면 PATH 에 있는 것을 씁니다.
 3. 기본(`--encoder auto`)은 실행을 시작할 때 생성한 시험 화면을 0.5초 인코딩해 봅니다. NVENC 가 되면 NVENC, 안 되면 SVT 를 쓰고, 고른 인코더와 이유를 로그에 남깁니다. 둘 다 안 되면 할 일을 알려 주고 종료합니다.
-   - `--dry-run`·`--find-dups` 는 빠르게 끝나도록 시험 인코딩 없이 ffmpeg 의 인코더 목록으로만 판단합니다.
+   - `--dry-run`·`--find-dups` 는 빠르게 끝나도록 시험 인코딩 없이 ffmpeg 의 인코더 목록으로만 판단합니다. 다만 ffmpeg 가 6.1 이상인지 보려고, 만들어 낸 64x64 그림 한 장을 출력 없이 처리하는 기능 검사를 한 번 합니다(영상 파일은 읽지도 쓰지도 않음).
    - `--encoder nvenc`·`--encoder svt` 로 정하면 시험 없이 그대로 씁니다. 그 인코더가 ffmpeg 에 없을 때만 바로 종료합니다. 파일이 줄줄이 실패로 기록되지 않게 하기 위해서입니다.
    - 자동 선택이 NVENC 를 고르고 ffmpeg 에 `libsvtav1` 도 있으면, NVENC 인코딩이 ffmpeg 오류로 끝난 파일을 같은 실행 안에서 SVT 로 한 번 더 인코딩합니다(폴더 변환과 `--try` 모두). 로그에 `retrying with libsvtav1 (CPU)` 가 남고, `encoder choice:` 줄 끝에 `a file NVENC cannot encode is tried again with libsvtav1 (CPU)` 가 붙습니다. 출력 검증에서 실패한 파일은 다시 인코딩하지 않습니다. SVT 도 실패하면 전처럼 `fail` 로 기록합니다.
      - 흔한 경우는 4:2:2·4:4:4 원본(캠코더, 화면 녹화, 편집용 중간 파일)입니다. RTX 4060 의 AV1 NVENC 는 둘 다 받지 않았습니다.
@@ -233,7 +256,7 @@ ffmpeg 위치는 이렇게 정합니다.
      - ffmpeg 에 `libsvtav1` 이 없으면 NVENC 가 실패한 파일에 그 사실과 할 일(`--check-encoder` 로 확인, `libsvtav1` 이 든 빌드를 `AV1BATCH_FFDIR` 로 지정, `--retry-failed --encoder svt`)을 한 줄로 알립니다.
      - 알려진 한계: SVT 재시도 중에는 진행 패널이 실패한 NVENC 시도의 속도와 진행률을 보여 줍니다.
 4. SVT(`libsvtav1`)는 4:2:0 만 인코딩하므로 4:2:2·4:4:4 원본은 4:2:0 으로 바뀝니다. 색 정보가 줄고, 비트 깊이는 10-bit 까지 그대로입니다. 자동 대체와 `--encoder svt` 모두 그렇습니다. 그런 파일이 변환되면(`done`, `--try` 는 출력이 생긴 뒤) 로그에 `note: source pixel format <형식> is not 4:2:0` 이 남습니다. 건너뛰거나 실패한 파일, 회색조 원본, ffprobe 가 픽셀 형식을 주지 않는 원본에는 남지 않습니다.
-   - 기본 설정은 원본을 백업 폴더에 보관합니다. 편집 등으로 원래 색 정보가 필요하면 `--delete-original` 을 쓰지 말고 원본을 보관하세요.
+   - 기본 설정은 원본을 백업 폴더에 보관합니다. 편집 등으로 원래 색 정보가 필요하면 `_orig` 의 원본을 지우지 말고 보관하세요.
 
 ## 환경별 설정
 
@@ -264,7 +287,7 @@ PowerShell 에서 진행합니다.
    ```powershell
    python av1batch.py D:\Videos --detach
    ```
-   - 원본을 지우려면 변환본을 확인한 뒤 `--delete-original` 을 직접 더합니다.
+   - 원본은 `D:\Videos_orig` 에 남습니다. 지우려면 변환본을 확인한 뒤 직접 지우세요(이 버전에서는 `--delete-original` 이 꺼져 있음).
    - 멈추려면 `New-Item D:\Videos\.av1batch\STOP` 을 실행합니다. 현재 파일까지 처리하고 멈춥니다.
    - 진행 상황은 `Get-Content D:\Videos\.av1batch\av1batch.log -Tail 20 -Wait` 로 봅니다.
 
@@ -296,7 +319,7 @@ GPU 를 쓸 때 가장 잘 시험된 환경입니다.
    python3 av1batch.py /mnt/d/Videos --dry-run
    # 오래 걸리는 변환: 터미널을 닫아도 계속 돌게 백그라운드로 실행. 원본은 /mnt/d/Videos_orig 로 옮겨짐
    python3 av1batch.py /mnt/d/Videos --detach
-   # 원본을 지우려면 변환본을 확인한 뒤 --delete-original 을 직접 붙임
+   # 원본은 _orig 에 남음. 변환본을 확인한 뒤 직접 지움 (이 버전에서는 --delete-original 이 꺼져 있음)
    ```
 6. VR 원본을 다른 드라이브로 옮기려면 `--archive-dir 'E:\Videos_orig'` 를 붙입니다. USB 드라이브처럼 WSL 에 마운트되지 않은 드라이브도 됩니다([원본을 다른 드라이브로 옮기기](#원본을-다른-드라이브로-옮기기---archive-dir)).
 
@@ -304,7 +327,7 @@ GPU 를 쓸 때 가장 잘 시험된 환경입니다.
 
 1. NVIDIA GPU 가 있으면 배포판의 최신 드라이버를 설치합니다. 예를 들어 Ubuntu 는 `sudo ubuntu-drivers install` 후 재부팅합니다. `nvidia-smi` 로 확인합니다.
 2. ffmpeg 는 위 WSL 3번과 같은 방법으로 BtbN 정적 빌드를 받습니다.
-   - 배포판 패키지(`apt install ffmpeg`)를 쓸 수도 있습니다. 다만 `av1_nvenc` 나 `libsvtav1` 이 빠져 있을 수 있으니, [설치 확인](#설치-확인)으로 먼저 확인하세요.
+   - 배포판 패키지(`apt install ffmpeg`)를 쓸 수도 있습니다. 다만 버전이 6.1 미만이거나(Ubuntu 22.04 는 4.4, Debian 12 는 5.1) `av1_nvenc` 나 `libsvtav1` 이 빠져 있을 수 있으니, `ffmpeg -version` 과 [설치 확인](#설치-확인)으로 먼저 확인하세요. Ubuntu 24.04 의 6.1 은 변환은 되지만 HDR 원본의 마스터링 정보를 남기지 못합니다.
 3. 실행은 WSL 5번과 같습니다. 경로만 Linux 경로로 줍니다(예: `/srv/videos`).
 
 ### macOS
@@ -321,7 +344,7 @@ macOS 에는 NVENC 가 없으므로 자동으로 CPU 인코더(SVT)를 씁니다
    python3 av1batch.py ~/Movies/Videos --encoder svt --dry-run
    # 오래 걸리는 변환: 백그라운드로 실행. 끝날 때까지 잠자기 방지(caffeinate)도 함께. 원본은 ~/Movies/Videos_orig 로 옮겨짐
    python3 av1batch.py ~/Movies/Videos --encoder svt --detach
-   # 원본을 지우려면 변환본을 확인한 뒤 --delete-original 을 직접 붙임
+   # 원본은 _orig 에 남음. 변환본을 확인한 뒤 직접 지움 (이 버전에서는 --delete-original 이 꺼져 있음)
    ```
 3. 원본 백업을 외장 디스크에 두려면 `--backup-dir /Volumes/<디스크>/Videos_orig` 를 붙입니다. `--archive-dir` 는 Windows 전용입니다.
 4. 속도가 너무 느리면 `--preset 8` 처럼 숫자를 올리세요. 빨라지는 대신 용량이 조금 커집니다.
@@ -364,15 +387,14 @@ python3 av1batch.py /mnt/d/Videos --limit 1
 # 3. 결과(.mkv)를 재생해 보고 괜찮으면 전체 실행. 원본은 계속 /mnt/d/Videos_orig 로 옮김
 python3 av1batch.py /mnt/d/Videos
 
-# 4. (선택) 공간을 확보하려면, 확인한 뒤 직접 고름: 검증을 통과한 원본 삭제 (VR 원본은 보존)
-python3 av1batch.py /mnt/d/Videos --delete-original
+# 4. (선택) 공간을 확보하려면: 변환본을 확인한 뒤 /mnt/d/Videos_orig 의 원본을 직접 지움
 ```
 
-- 4번(`--delete-original`)은 [원본을 지우기 전에](#원본을-지우기-전에---delete-original)의 순서를 마친 뒤에 하세요.
+- 4번은 [원본을 지우기 전에](#원본을-지우기-전에)의 순서를 마친 뒤에 하세요. 이 버전에서는 `--delete-original` 이 꺼져 있습니다.
 - `--dry-run` 은 영상 파일을 바꾸거나 옮기지 않고, 로그도 쓰지 않습니다.
   - `<폴더>/.av1batch/` 상태 폴더가 없으면 만들지 않습니다. 있으면 `state.tsv` 를 읽기만 합니다.
   - `--delete-dups` 를 함께 주면 지우지는 않고 중복 리포트(`duplicates.tsv`, `hash_cache.json`)만 그 폴더에 씁니다.
-  - 인코더는 시험 인코딩 없이 목록으로만 판단해 `encoder choice:` 줄에 보여 줍니다.
+  - 인코더는 시험 인코딩 없이 목록으로만 판단해 `encoder choice:` 줄에 보여 줍니다. ffmpeg 버전 확인을 위한 한 프레임 기능 검사(64x64, 출력 없음)만 합니다.
   - 1,000,000 바이트 이하라서 빠지는 영상 파일이 있으면 그 수를 `left out` 줄로 보여 줍니다. 목록에는 나오지 않습니다.
 - 진행 기록은 `<폴더>/.av1batch/` 에 남습니다.
   - `av1batch.log`: 처리 기록
@@ -386,7 +408,8 @@ python3 av1batch.py /mnt/d/Videos --delete-original
 `skills/av1batch/SKILL.md` 는 Claude Code 와 Codex CLI 가 함께 쓰는 형식의 skill 입니다. `SKILL.md` 는 요청별 명령, 안전 규칙, 보고 형식만 담은 짧은 길잡이이고, 진행 기록 읽기·원본 되돌리기·중복 파일·설치와 인코더·백그라운드 실행의 자세한 내용은 `references/` 의 참고 문서에 있어 해당 요청이 올 때만 읽습니다. 설치해 두면 "D:\Videos 를 AV1 으로 변환해 줘", "변환 얼마나 됐어?", "중복 파일 찾아 줘" 같은 요청을 받았을 때, AI 가 이 스크립트를 안전한 순서로 실행합니다.
 
 - 항상 `--dry-run` 부터 실행합니다.
-- 원본을 지우는 옵션(`--delete-original`, `--delete-vr-original`, `--delete-dups`)은 사용자가 확인한 뒤에만 붙입니다.
+- `--delete-original`·`--delete-vr-original` 은 이 버전에서 꺼져 있어 쓰지 않습니다. 원본을 지워 달라는 요청에는 기본 실행으로 원본을 `_orig` 에 남기고, 사용자가 변환본을 확인한 뒤 직접 지우도록 안내합니다.
+- 중복 사본을 지우는 `--delete-dups` 는 사용자가 확인한 뒤에만 붙입니다.
 - 진행 상황은 `state.tsv` 와 로그를 읽어 요약합니다.
 
 ### 설치
@@ -448,7 +471,7 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 - `D:\Videos 를 AV1 으로 바꾸면 얼마나 줄어들지 먼저 보여 줘` → `--dry-run` 결과를 요약
 - `D:\Videos\여름 휴가.mp4 하나만 시험 변환해 줘` → `--try` (원본과 다른 파일은 그대로)
-- `전체 변환 시작하고 원본은 지워 줘` → 확인을 받은 뒤 `--delete-original` 로 터미널과 분리해 실행
+- `전체 변환 시작하고 원본은 지워 줘` → 이 버전에서는 원본 삭제가 꺼져 있다고 알리고, 원본을 `_orig` 에 남기는 기본 실행을 터미널과 분리해 시작한 뒤 확인하고 직접 지우는 방법을 안내
 - `변환 어디까지 됐어?` → 로그와 `state.tsv` 를 요약
 - `지금 파일 끝나면 멈춰 줘` → `STOP` 파일 생성
 - `중복 영상 찾아 줘` → `--find-dups` 리포트를 보여 주고, 지울지 물어봄
@@ -505,7 +528,7 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 1,000,000 바이트 이하인 영상 파일은 처리하지 않습니다. 그 수를 `--dry-run` 과 실제 실행의 `N files to process` 줄 아래 `N video files of 1,000,000 bytes or less left out` 줄과 `Result:` 줄에 알립니다. 이전 실행에서 변환한 결과물(`state.tsv` 에 `done` 으로 기록된 원본과 같은 경로의 `.mkv`. `--collect-vr` 로 옮겨진 결과물은 셀 수 있음)과 `state.tsv` 의 마지막 상태가 `done` 이나 `skip_` 으로 시작하는 파일은 세지 않습니다. 이런 파일 하나는 `--try` 로 변환할 수 있습니다.
 
-1. 큰 파일부터 처리합니다. 이미 AV1이거나 `--skip-codec` 코덱(기본 `hevc`)이면 건너뜁니다. VR 은 파일명이 같은 계열끼리 묶습니다(확인·정리하기 쉽게):
+1. 큰 파일부터 처리합니다. 이미 AV1이거나 `--skip-codec` 코덱(기본 `hevc`)이면 건너뜁니다(첫 비디오 트랙 기준이며, 이때는 트랙 수 안내 없이 건너뜀). 그 밖에 비디오 트랙(커버 제외)이 둘 이상이면 하나만 변환하면 나머지를 잃으므로 변환하지 않고 건너뜁니다(`skip: N video tracks: ...`). `state.tsv` 에 기록하지 않아 실행할 때마다 다시 알리고, `Result:` 줄에도 `N with more than one video track left as ...` 로 셉니다. VR 은 파일명이 같은 계열끼리 묶습니다(확인·정리하기 쉽게):
    - 파일명의 기본 이름(영문자+숫자 부분, 예: `ABC-123A`·`ABC-123_B` → `ABC-123`)이 같으면 폴더가 달라도(`part 1 of 2` / `part 2 of 2` 등) 한 묶음, 기본 이름이 없으면 폴더 단위
    - 일부가 이미 변환된 묶음을 먼저, 나머지 묶음은 가장 큰 파일 차례에 파일명 순으로 이어서 처리
    - 처리 순서만 바꾸며, 기본 실행은 파일을 다른 폴더로 옮기지 않습니다.
@@ -515,23 +538,29 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
      - 이번 실행이 보호 때문에 입력에서 뺀 영상(백업·보관 폴더나 `originals.tsv` 가 원본 자리로 적은 영상, 폴더를 원본 자리와 가릴 수 없는 영상)이 하나라도 있으면, 그 실행에서는 VR 모으기를 건너뜁니다. 시작할 때 `collect: skipped this run (N file(s) left out for safety; …)` 한 줄로 알리고 마지막 `Result:` 줄에도 `VR collect skipped: …` 를 붙입니다. `--dry-run` 도 같은 판단을 미리 보여 줍니다. 뺀 영상이 어느 묶음인지는 따지지 않습니다: 뺀 영상은 `--delete-dups` 가 남길 사본과 묶음에 남는 파일을 바꿔 다른 묶음의 대상 폴더까지 바꿀 수 있기 때문입니다. 그래서 변환 폴더 안에 백업 폴더를 두면 `--collect-vr` 는 모으지 않습니다. `--delete-dups` 도 같은 경우에 그 실행에서 아무것도 지우지 않습니다(`delete-dups: skipped this run …`). 빠진 영상을 정리한 뒤(경로를 한 표기로 쓰기, 백업 폴더를 변환 폴더 밖으로 옮기기) 다시 실행하세요.
      - 비게 된 폴더는 지웁니다.
 2. 5분 이상 영상은 3곳에서 20초씩 샘플을 인코딩해 압축률을 예측합니다. `--max-ratio`+5% 를 넘으면 원본을 그대로 둡니다.
-3. `<이름>.<잠금 키>-<실행 번호>.av1tmp.mkv` 로 인코딩합니다(실행마다 다른 이름). GPU 디코딩이 실패하면 CPU 디코딩으로 다시 시도합니다. `--delete-original` 로 원본을 지우거나 교체할 파일은 처음부터 CPU 로 디코드합니다([원본을 읽다 난 오류](#원본을-읽다-난-오류)). 자동 선택으로 NVENC 를 쓰는 실행에서 그래도 실패하면, ffmpeg 에 `libsvtav1` 이 있을 때 SVT 로 한 번 더 시도합니다([준비물](#준비물)의 인코더 설명).
+3. `<이름>.<잠금 키>-<실행 번호>.av1tmp.mkv` 로 인코딩합니다(실행마다 다른 이름). GPU 디코딩이 실패하면 CPU 디코딩으로 다시 시도합니다. 자동 선택으로 NVENC 를 쓰는 실행에서 그래도 실패하면, ffmpeg 에 `libsvtav1` 이 있을 때 SVT 로 한 번 더 시도합니다([준비물](#준비물)의 인코더 설명).
 4. 다음 항목으로 검증합니다. 하나라도 어긋나면 원본을 그대로 둡니다.
    - AV1 인지
-   - 재생 길이(±0.5%)
+   - 비디오 트랙 수(커버 제외)
+   - 재생 길이(±0.5%, 1초 이상 허용)
+   - 영상 트랙의 끝 시각: 컨테이너 길이가 아니라 변환본의 영상 트랙 자체가 끝나는 시각. 허용치는 재생 길이와 같이 1초와 원본 길이의 0.5% 중 큰 값입니다. 원본이 영상 트랙의 끝을 적어 두는 MKV·WebM(트랙별 `DURATION` 이 있을 때)과 MP4·MOV 는 원본 영상의 끝과 비교하므로, 오디오가 영상보다 긴 정상 파일도 변환됩니다. TS 나 `DURATION` 이 없는 MKV 처럼 원본이 영상 끝을 적지 않는 파일은 파일 전체 길이와 비교합니다. 그래서 오디오가 끝까지 있어도 영상이 일찍 끝나면 실패하고, 원본 자체의 영상이 오디오보다 그 허용치 넘게 일찍 끝나는 TS 도 실패로 남기고 원본을 둡니다(`output video ends early: ... (or the source's own video ends before its audio ...)`). 변환본 영상의 끝을 읽을 수 없으면 알림만 남깁니다(원본은 백업 폴더에 있음).
+   - 화면 크기: 인코딩 중에 원본의 화면 크기가 바뀌면(SD 광고 뒤 HD 본편 등) ffmpeg 는 전체를 처음 크기로 줄여 저장하므로 실패로 남깁니다(`picture size changes partway (720x480 -> 1920x1080)`). ffmpeg 의 보고서(`FFREPORT`)를 임시 폴더에 받아 필터 입력 줄만 줄 단위로 읽고(원본의 제목·주석에 든 문구는 크기로 읽지 않음) 지웁니다. 보고서를 읽을 수 없거나(다른 프로그램이 잡고 있음), 끝까지 쓰이지 않았거나, 그 영상의 크기를 찾지 못하면 확인할 수 없으므로 기본 실행에서도 실패로 남깁니다(`picture size could not be checked: ...`). 보고서 폴더를 지우지 못하면 그 파일 로그에 경로를 남깁니다.
+   - 새 영상 스트림: 인코딩 중에 ffmpeg 가 파일 중간에서 새 영상 스트림을 찾으면(같은 보고서의 `New video stream` 줄. 방송 TS 에서 영상 PID 가 잠시 다른 번호로 바뀌었다 돌아오는 경우) 그 구간이 빠진 변환본이 되므로 실패로 남기고 원본을 제자리에 둡니다(`a video stream appears partway`). 이런 파일은 처음 탐색에서 영상 트랙이 하나로 보이고, 변환본의 길이·끝 시각도 원본과 같아 다른 검사로는 잡히지 않습니다.
    - 오디오·자막 트랙 수
    - 첨부파일(MKV 글꼴 등)·커버 이미지 수. 커버는 MKV 규칙에 따라 첨부파일로 옮기고, BMP 등은 PNG 로 바꿉니다.
    - 10-bit 이상 원본이면 출력도 10-bit 인지, HDR·BT.2020 색 태그가 유지됐는지
-   - 프레임 수(±1%)
+   - 프레임 수(±1%, 적어도 두 장 허용). 원본 헤더에 프레임 수가 있을 때만 비교합니다(MKV·TS 는 보통 없음).
    - 앞·중간·끝 디코딩
    - 용량 비율(`--max-ratio`, 기본 0.85)
-5. 통과하면 `<이름>.mkv` 로 확정하고(수정 시각 보존) 원본을 옮기거나 지웁니다. 확정 직전에 임시 파일이 쓰고 검사한 그 파일 그대로인지(파일 번호, 크기, 수정 시각) 다시 보고, 그 사이 비었거나 바뀌었으면 실패로 남기고 원본을 둡니다. 백업 폴더로 옮긴 원본은 `originals.tsv` 에 기록하고, 기록할 수 없으면 원본을 제자리로 되돌립니다. 옮기기 전에 어느 원본을 어디로 옮기는지 `.av1batch\moving.json` 에 적어 두고, 옮기는 중에 오류가 나거나 Ctrl+C 로 끊기면 파일이 실제로 어디 있는지를 보고 기록과 맞춥니다(원본이 제자리에 있으면 기록하지 않고, 백업 폴더에만 있으면 기록하거나 되돌림). 기록도 되돌리기도 할 수 없으면 `moving.json` 을 남기고, 다음 실행이 입력을 읽기 전에 먼저 맞춥니다(강제 종료로 끊겨도 같음). 맞출 때는 파일을 옮기거나 기록하기만 하고 지우지 않습니다. 원본 자리와 백업 자리에 둘 다 파일이 있거나(정션·공유로 같은 파일인 경우 포함) 백업 자리의 파일이 옮긴 것과 크기·수정 시각이 다르면, 손대지 않고 무엇을 확인할지 알린 뒤 멈춥니다. `moving.json` 은 손으로 지우거나 고치지 않습니다. 이 파일을 읽을 수 없으면(다른 프로그램이 잡고 있음, 잘림, 다른 폴더의 것, 폴더를 옮기거나 이름을 바꿈) 바꾸는 실행은 아무것도 바꾸지 않고 종료 코드 1 로 멈춥니다(`--dry-run`, `--delete-dups` 없는 `--find-dups` 는 계속함). `originals.tsv` 의 행을 끝까지 쓰지 못하면 그 실행은 다음 파일로 가지 않고 멈춥니다. 줄바꿈으로 끝나지 않았거나 두 행이 붙어 형식이 맞지 않는 줄은 행으로 읽지 않고, 그 안의 경로는 모두 입력에서 뺍니다. 변환본을 먼저 확정하므로 중간에 죽어도 둘 다 잃지 않습니다. 마지막 성공 시도에서 원본을 읽다 난 오류 줄이 있거나 그 확인을 끝내지 못한 파일은 `--delete-original` 이어도 원본을 지우지 않습니다(지우기 전의 엄격한 디코드 검사 포함, 아래).
+5. 통과하면 `<이름>.mkv` 로 확정하고(수정 시각 보존) 원본을 백업 폴더로 옮깁니다. 확정 직전에 임시 파일이 쓰고 검사한 그 파일 그대로인지(파일 번호, 크기, 수정 시각) 다시 보고, 그 사이 비었거나 바뀌었으면 실패로 남기고 원본을 둡니다. 백업 폴더로 옮긴 원본은 `originals.tsv` 에 기록하고, 기록할 수 없으면 원본을 제자리로 되돌립니다. 옮기기 전에 어느 원본을 어디로 옮기는지 `.av1batch\moving.json` 에 적어 두고, 옮기는 중에 오류가 나거나 Ctrl+C 로 끊기면 파일이 실제로 어디 있는지를 보고 기록과 맞춥니다(원본이 제자리에 있으면 기록하지 않고, 백업 폴더에만 있으면 기록하거나 되돌림). 기록도 되돌리기도 할 수 없으면 `moving.json` 을 남기고, 다음 실행이 입력을 읽기 전에 먼저 맞춥니다(강제 종료로 끊겨도 같음). 맞출 때는 파일을 옮기거나 기록하기만 하고 지우지 않습니다. 원본 자리와 백업 자리에 둘 다 파일이 있거나(정션·공유로 같은 파일인 경우 포함) 백업 자리의 파일이 옮긴 것과 크기·수정 시각이 다르면, 손대지 않고 무엇을 확인할지 알린 뒤 멈춥니다. `moving.json` 은 손으로 지우거나 고치지 않습니다. 이 파일을 읽을 수 없으면(다른 프로그램이 잡고 있음, 잘림, 다른 폴더의 것, 폴더를 옮기거나 이름을 바꿈) 바꾸는 실행은 아무것도 바꾸지 않고 종료 코드 1 로 멈춥니다(`--dry-run`, `--delete-dups` 없는 `--find-dups` 는 계속함). `originals.tsv` 의 행을 끝까지 쓰지 못하면 그 실행은 다음 파일로 가지 않고 멈춥니다. 줄바꿈으로 끝나지 않았거나 두 행이 붙어 형식이 맞지 않는 줄은 행으로 읽지 않고, 그 안의 경로는 모두 입력에서 뺍니다. 변환본을 먼저 확정하므로 프로세스가 중간에 죽거나 Ctrl+C 로 끊겨도 둘 다 잃지 않습니다. 변환본은 마지막 상태 확인 전에, 다른 드라이브로 복사한 백업 사본은 원본을 지우기 전에 디스크에 기록합니다(Windows `FlushFileBuffers`, Linux `fsync`, macOS `F_FULLFSYNC`). Linux·macOS 에서는 새 이름이 생긴 폴더, 새로 만든 백업 폴더가 들어간 상위 폴더, `moving.json` 의 폴더도 기록합니다. Windows 는 폴더를 따로 기록할 수 없어 NTFS 저널에 맡깁니다. 폴더 기록을 지원하지 않는 파일 시스템(`EINVAL`, `ENOTSUP` 등)은 건너뜁니다. 백업 쪽 이름을 기록하다 입출력 오류가 나면 원본과 백업 사본, `moving.json` 을 그대로 두고 그 파일을 실패로 남긴 뒤 실행을 멈춥니다. 확정한 변환본의 폴더를 기록하다 입출력 오류가 나면 파일은 그 자리에 두고(변환본은 원래 폴더, 원본은 백업 폴더에 기록) `WARNING: cannot write <폴더>'s names to the disk` 를 남기며, `Result:` 줄에 따로 세고 종료 코드 3 으로 끝냅니다. 이렇게 해도 정전이나 드라이브 분리 직후의 상태는 장치에 달려 있어, 쓰기 캐시를 비우라는 요청을 지키지 않는 장치(일부 USB 드라이브 등)에서는 보장하지 못합니다. 변환본을 기록하지 못하면 실패로 남기고 원본을 둡니다. 확정할 이름(`<이름>.mkv`)에는 덮어쓰지 않는 방법으로만 확정합니다: Windows 는 이름 바꾸기, Linux 는 `renameat2(RENAME_NOREPLACE)`, macOS 는 `renamex_np(RENAME_EXCL)`, 그것이 안 되면 하드 링크 뒤 임시 이름 지우기. 어느 것도 안 되는 파일 시스템에서는 확정하지 않고 실패로 남기며 원본을 둡니다(`cannot rename without risk of replacing ...`). 그래서 변환하는 동안 그 이름에 다른 파일이 생겼으면 그 파일과 원본을 모두 둔 채 실패로 남깁니다. 하드 링크 뒤 임시 이름을 지우지 못하면 확정한 이름은 두고 남은 임시 이름을 알립니다. 확정 직전에 다른 프로그램이 임시 출력을 바꾸는 경우는 알려진 제한입니다([#65](https://github.com/djtutol/av1batch/issues/65)).
 
 실패하거나 검증을 통과하지 못하면 임시 파일만 지우고 원본은 그대로 둡니다.
 
 ### 원본을 읽다 난 오류
 
-ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 인코딩을 끝내며 0 을 돌려줄 수 있습니다. 위 검증의 프레임 수 비교는 원본 헤더에 프레임 수가 있을 때만 하므로(MKV 는 보통 없음) 짧아진 출력이 검증을 통과할 수 있습니다. 그래서 변환본을 만든 **마지막 성공 시도**의 인코딩에서 ffmpeg 가 원본을 읽거나 디코딩하다 남긴 오류 줄(`-loglevel error`)이 하나라도 있거나, 그 줄을 끝까지 확인하지 못했으면 이렇게 합니다.
+> 이 절에서 `--delete-original` 에 관한 설명(지울 원본의 CPU 디코드, 지우기 전의 엄격한 디코드 검사, 원본을 제자리에 남기는 처리)은 그 옵션을 다시 켤 때의 동작입니다. 이 버전에서는 꺼져 있어([#79](https://github.com/djtutol/av1batch/issues/79)), 원본을 읽다 오류가 난 파일의 원본도 다른 파일처럼 백업 폴더로 옮겨지고 `original=backup` 으로 표시됩니다.
+
+ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 인코딩을 끝내며 0 을 돌려줄 수 있습니다. 기본 실행의 프레임 수 비교는 원본 헤더에 프레임 수가 있을 때만 하므로(MKV 는 보통 없음) 짧아진 출력이 검증을 통과할 수 있습니다(`--delete-original` 은 엄격한 디코드 검사가 센 프레임 수와도 비교합니다). 영상 트랙의 끝 시각 비교는 끝부분이 빠진 출력을 잡지만, 중간이 빠진 출력은 잡지 못합니다. 그래서 변환본을 만든 **마지막 성공 시도**의 인코딩에서 ffmpeg 가 원본을 읽거나 디코딩하다 남긴 오류 줄(`-loglevel error`)이 하나라도 있거나, 그 줄을 끝까지 확인하지 못했으면 이렇게 합니다.
 
 - 오류 줄은 av1batch 가 인코딩하는 동안 ffmpeg 의 출력에서 셉니다. 같은 내용이 그 파일 로그(`.av1batch/logs/`)에 남지만, 판정에 로그 파일을 다시 열지 않으므로 다른 프로그램이 로그를 열고 있거나 지워도 판정은 같습니다.
 - 변환이 중단됨: ffmpeg 의 출력을 읽다가 실패하면(파이프 읽기 오류) 그 인코딩 시도를 멈추고 ffmpeg 오류와 같은 실패로 칩니다. ffmpeg 를 끝내고, 그 시도의 임시 출력은 확정하지 않으며(다음 시도가 덮어쓰거나 실패로 끝나면 지움), 원본은 건드리지 않습니다. 화면과 로그에 `reading ffmpeg's messages failed` 를 남깁니다. 다음 시도(GPU 디코드 다음의 CPU 디코드, 자동 선택 NVENC 다음의 SVT)가 있으면 이어 가고, 모두 실패하면 `fail`(종료 코드 3)로 남긴 뒤 다음 파일로 넘어갑니다. 실패하는 것은 그 시도입니다. 다음 시도가 성공하면 그 파일은 다른 파일과 같이 처리됩니다: 성공한 시도의 변환본으로 원래의 삭제·백업을 하고, 다른 문제가 없으면 종료 코드는 0 입니다.
@@ -588,7 +617,7 @@ ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 �
 
 ### VR 원본 보존
 
-VR 로 판별한 파일은 `--delete-original` 이어도 원본을 `<root>_orig` 로 옮깁니다. 원본까지 지우려면 `--delete-vr-original` 을 붙입니다. 판별 기준은 다음 둘 중 하나입니다.
+VR 로 판별한 파일은 `--delete-original` 이어도 원본을 `<root>_orig` 로 옮깁니다. 원본까지 지우려면 `--delete-vr-original` 을 붙입니다(이 버전에서는 두 옵션 모두 꺼져 있어 모든 원본을 옮깁니다). 판별 기준은 다음 둘 중 하나입니다.
 
 - 이름: 변환 폴더 아래 경로의 파일이나 폴더 이름에 `VR` 이 따로 떨어져 있습니다. 앞에 영문자·숫자가 없고 뒤에 영문자가 없어야 합니다(예: `[VR] 제목.mp4`, `제목_VR_.mp4`, `VR\제목.mp4`, `제목 VR180.mp4`). 영문자만 보므로 한글이 붙은 `한글VR영상.mp4`, `VR한글.mp4`, `한글VR.mp4` 도 VR 입니다(띄어 쓰지 않은 한국어 이름의 원본을 남기는 쪽). 또는 품번입니다. 영문자 두 개 이상 + `VR` + 영문자 0~2개 뒤에 `-숫자` 나, 하이픈 없이 숫자 두 자리 이상이 이어지는 이름(`ABCVR-123`, `ABCVR123`, `xyzvr00123`, `13xyvr00123`, `ABCVRA-123`), 그리고 `VR` + 영문자 1~4개 뒤에 같은 것이 이어지는 이름(`VRXY-123`, `VRXY00123`)입니다. 대소문자는 가리지 않습니다. `DVR\clip.mp4`, `driver.mp4`, `survival.mp4`, `DVR-123.mp4`, `DVR2023.mp4`, `2VR.mp4` 는 이름으로는 VR 이 아닙니다. VR 로 잘못 보면 원본이 남아 공간이 덜 줄 뿐이지만, VR 을 놓치면 `--delete-original` 에서 원본이 지워지므로 품번처럼 보이는 이름은 VR 로 봅니다(예: `MyDVR-123` 도 VR).
 - 해상도: 2:1 비율에 가로 3840 이상이거나, 2160 이상 정사각형입니다.
@@ -644,14 +673,14 @@ Windows·WSL 전용입니다. `--archive-dir 'E:\Videos_orig'` 를 주면, `<roo
 Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above)
 ```
 
-`--limit`·`STOP`·여유 공간 부족으로 멈춰 남은 파일이 있으면 `, N not started` 가, 이전 실행에서 실패해 이번에 다시 시도하지 않은 파일이 있으면 `(N failed in earlier runs, not retried: add --retry-failed)` 가, 원본을 읽다 오류가 난 파일을 변환했으면 `(N converted from a source with errors reading it, original(s) kept)` 가, 그 확인을 끝내지 못한 파일을 변환했으면 `(N converted without a check for errors reading the source, original(s) kept)` 가, 이전 실행에서 그렇게 변환한 파일이 있으면 `(N converted in earlier runs from a source with errors reading it, listed at the start)` 가, 1,000,000 바이트 이하라서 빠진 영상 파일이 있으면 `(N files of 1,000,000 bytes or less left out)` 이 붙습니다. 여럿이면 한 괄호 안에 `;` 로 이어 적습니다.
+`--limit`·`STOP`·여유 공간 부족으로 멈춰 남은 파일이 있으면 `, N not started` 가, 이전 실행에서 실패해 이번에 다시 시도하지 않은 파일이 있으면 `(N failed in earlier runs, not retried: add --retry-failed)` 가, 원본을 읽다 오류가 난 파일을 변환했으면 `(N converted from a source with errors reading it, original(s) kept)` 가, 그 확인을 끝내지 못한 파일을 변환했으면 `(N converted without a check for errors reading the source, original(s) kept)` 가, 이전 실행에서 그렇게 변환한 파일이 있으면 `(N converted in earlier runs from a source with errors reading it, listed at the start)` 가, 1,000,000 바이트 이하라서 빠진 영상 파일이 있으면 `(N files of 1,000,000 bytes or less left out)` 이, 변환한 파일의 폴더를 디스크에 기록하지 못했으면 `(N converted whose folder could not be written to the disk)` 가 붙습니다. 여럿이면 한 괄호 안에 `;` 로 이어 적습니다.
 
 | 종료 코드 | 뜻 |
 |---|---|
 | 0 | 끝까지 실행했고 이번 실행에서 실패한 파일도, 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일도 없음. 건너뛴 파일, 멈춰서 남은 파일, 다시 시도하지 않은 이전 실패가 있어도 0 |
 | 1 | 시작하지 못함: 쓸 수 있는 인코더 없음, 같은 폴더의 다른 실행, `--archive-dir` 조건, 있는데 읽지 못한 `originals.tsv` 등. `--check-encoder` 는 쓸 수 있는 인코더가 없을 때 1 |
-| 2 | 옵션이나 인자가 잘못됨 |
-| 3 | 끝까지 실행했지만 이번 실행에서 실패한 파일(`state.tsv` 의 `fail`)이 하나 이상 있음. `--try` 는 그 파일을 변환하지 못했을 때 3 |
+| 2 | 옵션이나 인자가 잘못됨. 이 버전에서 꺼진 `--delete-original`·`--delete-vr-original` 을 붙였을 때도 2(아무것도 읽거나 바꾸지 않음) |
+| 3 | 끝까지 실행했지만 이번 실행에서 실패한 파일(`state.tsv` 의 `fail`)이 하나 이상 있음, 또는 변환한 파일의 폴더를 디스크에 기록하다 입출력 오류가 남(`WARNING: cannot write ... to the disk`, 파일은 제자리). `--try` 는 그 파일을 변환하지 못했을 때 3 |
 | 4 | 끝까지 실행했고 실패한 파일은 없지만, 이번 실행에서 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일을 변환함(원본은 남김, [원본을 읽다 난 오류](#원본을-읽다-난-오류)). 실패한 파일도 있으면 3. `--try` 는 출력을 만들었지만 같은 판정이었을 때 4 |
 | 130 | Ctrl+C 로 중단 |
 
@@ -670,13 +699,13 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 | `--skip-codec` | `hevc` | 이 코덱 원본은 건드리지 않음. `none` 이면 모두 변환 |
 | `--max-ratio` | 0.85 | 출력이 원본의 이 비율보다 크면 원본 유지 |
 | `--backup-dir` | `<root>_orig` | 원본(삭제하지 않는 경우) 백업 위치 |
-| `--delete-original` | 꺼짐 | 검증 통과 시 원본 삭제 (VR 과 원본을 읽다 오류가 난 파일 제외). 지울 원본은 NVENC 로 인코딩할 때도 CPU 로 디코드해 오류를 확인하고, 오류가 없으면 지우기 전에 `-err_detect explode` 로 한 번 더 디코드(시간이 더 듦). 두 디코드 모두 오류 줄을 남기지 않는 손상(합성 HEVC 에서 남음)은 놓침([원본을 읽다 난 오류](#원본을-읽다-난-오류)) |
-| `--delete-vr-original` | 꺼짐 | VR 원본도 삭제 |
+| `--delete-original` | 이 버전에서 사용 불가 | 이 버전에서는 꺼져 있음. 붙이면 아무것도 읽거나 바꾸지 않고 안내와 함께 종료 코드 2 로 끝남. 원본은 백업 폴더에서 직접 확인하고 지움([원본을 지우기 전에](#원본을-지우기-전에), [#79](https://github.com/djtutol/av1batch/issues/79)) |
+| `--delete-vr-original` | 이 버전에서 사용 불가 | `--delete-original` 과 같이 꺼져 있음 |
 | `--archive-dir` | 없음 | 백업된 원본을 옮길 Windows 폴더 (Windows·WSL) |
 | `--min-free-gb` | 30 | 여유 공간이 이보다 작아지면 멈춤 |
 | `--limit` | 0 | N개 변환 후 멈춤 (건너뛴 파일은 세지 않음) |
 | `--retry-failed` | 꺼짐 | 실패 기록된 파일 다시 시도 |
-| `--no-hwdec` | 꺼짐 | NVENC 사용 시에도 CPU 디코딩 (`--delete-original` 로 지울 원본은 이 옵션 없이도 CPU 디코딩) |
+| `--no-hwdec` | 꺼짐 | NVENC 사용 시에도 CPU 디코딩 |
 | `--no-estimate` | 꺼짐 | 샘플 압축률 예측 생략 |
 | `--dry-run` | 꺼짐 | 대상 목록만 출력. 파일·상태 폴더를 만들거나 바꾸지 않음 |
 | `--find-dups` | 꺼짐 | 중복 리포트만 작성 |
@@ -711,9 +740,11 @@ NVENC 공통 설정:
 드물게 생기는 상황이고, 고칠 때까지 아래처럼 피할 수 있습니다.
 
 - 영상이 이름이 공백으로 끝나는 폴더에 있거나, 변환 폴더 안의 정션 때문에 같은 파일이 두 경로로 보이면 실행이 `FileNotFoundError` 로 중간에 끝날 수 있습니다. 원본은 지워지지 않습니다. 폴더 이름 끝에 공백을 두지 말고, 변환 폴더 안에 그 안의 다른 폴더를 가리키는 정션을 두지 마세요. ([#58](https://github.com/djtutol/av1batch/issues/58))
-- 원본 기록(`originals.tsv`)에 공유 폴더 경로로 적힌 백업 폴더가 실행 중에 잠깐 없다고 나오면(공유 자체는 응답하는 경우), `--delete-original` 실행에서 원본을 잃을 수 있습니다. 실행 중에는 공유 폴더 연결을 끊거나 공유 폴더를 옮기지 말고, 백업 폴더를 공유 경로로 둔 변환 폴더에는 `--delete-original` 을 쓰지 마세요. ([#59](https://github.com/djtutol/av1batch/issues/59))
-- 실행 중에 변환 폴더의 파일 이름을 바꾸면, Windows 의 8.3 짧은 이름(`LONGVI~1.MP4`)이 다른 파일로 넘어가 `--delete-original`·`--delete-dups` 가 보존해야 할 파일을 지울 수 있습니다. 실행 중에는 변환 폴더의 파일 이름을 바꾸지 마세요. ([#61](https://github.com/djtutol/av1batch/issues/61))
+- (`--delete-original` 을 다시 켤 때의 항목. 이 버전에서는 꺼져 있음) 원본 기록(`originals.tsv`)에 공유 폴더 경로로 적힌 백업 폴더가 실행 중에 잠깐 없다고 나오면(공유 자체는 응답하는 경우), `--delete-original` 실행에서 원본을 잃을 수 있습니다. 실행 중에는 공유 폴더 연결을 끊거나 공유 폴더를 옮기지 말고, 백업 폴더를 공유 경로로 둔 변환 폴더에는 `--delete-original` 을 쓰지 마세요. ([#59](https://github.com/djtutol/av1batch/issues/59))
+- 실행 중에 변환 폴더의 파일 이름을 바꾸면, Windows 의 8.3 짧은 이름(`LONGVI~1.MP4`)이 다른 파일로 넘어가 `--delete-dups` 가 보존해야 할 파일을 지울 수 있습니다. 실행 중에는 변환 폴더의 파일 이름을 바꾸지 마세요. ([#61](https://github.com/djtutol/av1batch/issues/61))
 - 원본 기록이 공유 경로로 적혀 있고 그 폴더를 읽지 못하는 경우, `--find-dups`·`--dry-run --delete-dups` 가 보여 주는 삭제 대상과 실제 `--delete-dups` 가 지우는 파일이 다를 수 있습니다. 경로를 드라이브 경로나 공유 경로 한 가지로만 쓰세요. ([#62](https://github.com/djtutol/av1batch/issues/62))
+- exFAT 드라이브(외장 디스크에 흔함)에서는 `--delete-dups` 가 파일마다 실패하고, 둘 다 남습니다. 백업 폴더가 exFAT 인 다른 드라이브면, 원본을 옮기다 끊긴 뒤 다음 실행이 계속 멈출 수 있습니다. 원본은 잃지 않습니다. exFAT 에서는 기본 실행을 쓰고, 백업 폴더는 NTFS 드라이브에 두세요. ([#72](https://github.com/djtutol/av1batch/issues/72))
+- 하위 폴더(`D:\Media\Trip`)를 먼저 기본 실행으로 변환한 뒤 상위 폴더(`D:\Media`)를 실행하면, `D:\Media\Trip_orig` 에 보관한 원본도 입력이 되어 다시 변환됩니다. 상위 폴더를 변환하기 전에 하위 폴더의 `_orig` 폴더를 변환 폴더 밖으로 옮기세요. ([#74](https://github.com/djtutol/av1batch/issues/74))
 - 실행 중에 다른 프로그램이 변환 중인 파일(원본이나 임시 출력 `<이름>.av1tmp.mkv`)을 바꾸면, 손상된 결과가 완료로 기록되거나(MKV 원본은 그 결과로 바뀜) 바뀐 다른 파일이 지워질 수 있습니다. 실행 중에는 변환 폴더의 영상을 다른 프로그램으로 덮어쓰거나 바꾸지 마세요. ([#65](https://github.com/djtutol/av1batch/issues/65))
 
 ## 문제 해결
@@ -721,6 +752,7 @@ NVENC 공통 설정:
 | 증상 | 원인과 해결 |
 |---|---|
 | 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |
+| `... is too old: av1batch needs ffmpeg 6.1 or newer` | 쓰는 ffmpeg 가 6.1 미만이라 모든 변환이 쓰는 `-enc_time_base:v demux` 를 받지 않음(전에는 인코더 확인은 통과하고 파일마다 `Invalid time base: demux` 로 실패). Windows 는 `winget install -e --id Gyan.FFmpeg`, Linux·WSL 은 BtbN 빌드를 받고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정. HDR 원본은 7.1 이상 |
 | `No usable AV1 encoder` | NVENC·SVT 모두 시험 인코딩 실패. 출력의 이유를 보고 `Fix:` 를 따름: libsvtav1 이 든 ffmpeg(Gyan full, BtbN)를 설치하고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정 |
 | `... has no av1_nvenc encoder` | `--encoder nvenc` 로 정했는데 쓰는 ffmpeg 에 NVENC AV1 이 없음. BtbN·Gyan 빌드로 바꾸고 `AV1BATCH_FFDIR` 지정, 또는 `--encoder` 를 빼서 자동 선택 |
 | 로그에 `Provided device doesn't support required NVENC features` 뒤 `retrying with libsvtav1` | NVENC 가 받지 않는 픽셀 형식(4:2:2·4:4:4)의 원본. 자동 선택이고 ffmpeg 에 `libsvtav1` 이 있으면 그 파일만 SVT 로 다시 인코딩하고, 출력은 4:2:0 이 됨(`note: source pixel format ...`). `libsvtav1` 이 없으면 FAIL 줄 아래 할 일을 알려 줌. `--encoder nvenc` 로 정했으면 대체 없이 `fail` 로 남으므로 `--retry-failed --encoder svt` 로 다시 시도 |

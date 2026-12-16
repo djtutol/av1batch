@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_file_loss import SRC_BYTES, Tmp, as_ffmpeg, fake_ffmpeg, fake_probe, state_rows  # noqa: E402
+from test_file_loss import FAKE_FRAMES, SRC_BYTES, Tmp, as_ffmpeg, fake_ffmpeg, fake_probe, state_rows  # noqa: E402
 import av1batch  # noqa: E402
 
 GB = 10 ** 9
@@ -20,10 +20,13 @@ STATUS_PY = Path(__file__).resolve().parents[1] / "claude-plugin" / "av1-progres
 
 
 class FakeFFmpeg:
-    """subprocess.run stand-in: lists the given encoders and answers test encodes as told."""
+    """subprocess.run stand-in: lists the given encoders and answers test encodes as told. old: an ffmpeg before 6.1,
+    which refuses -enc_time_base:v demux (every command that has it fails as ffmpeg 6.0 does), as version."""
 
-    def __init__(self, listed=("av1_nvenc", "libsvtav1"), works=("av1_nvenc", "libsvtav1"), dav1d=True):
+    def __init__(self, listed=("av1_nvenc", "libsvtav1"), works=("av1_nvenc", "libsvtav1"), dav1d=True, old=False,
+                 version="n9.1"):
         self.listed, self.works, self.dav1d, self.tests = set(listed), set(works), dav1d, []
+        self.old, self.version = old, version
 
     def __call__(self, cmd, *a, **kw):
         if "-encoders" in cmd:
@@ -31,6 +34,13 @@ class FakeFFmpeg:
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         if "-decoders" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=" V....D libdav1d  x\n" if self.dav1d else "", stderr="")
+        if "-version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"ffmpeg version {self.version} Copyright (c)\n", stderr="")
+        if self.old and "-enc_time_base:v" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=(
+                "[Eval @ 0x1] Undefined constant or missing '(' in 'demux'\n[vost#0:0 @ 0x2] Invalid time base: demux\n"))
+        if "lavfi" in cmd and "-c:v" not in cmd:  # the check of what conversions need (ffmpeg_too_old)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "lavfi" in cmd:
             enc = cmd[cmd.index("-c:v") + 1]
             self.tests.append(enc)
@@ -46,7 +56,8 @@ class Run(Tmp):
         self.root = self.tmp / "Videos"
         self.ff = FakeFFmpeg()
 
-    def main(self, *argv, volumes=None, ffmpeg=fake_ffmpeg, probe=fake_probe, covers=lambda *a: []):
+    def main(self, *argv, volumes=None, ffmpeg=fake_ffmpeg, probe=fake_probe, covers=lambda *a: [],
+             packets=lambda *a: FAKE_FRAMES):
         out = io.StringIO()
         patches = [mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]),
                    mock.patch.object(sys, "stderr", sys.stderr),  # put back: a run --detach started tags its own
@@ -54,6 +65,7 @@ class Run(Tmp):
                    mock.patch.object(av1batch, "probe", probe),
                    mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(ffmpeg)),
                    mock.patch.object(av1batch, "extract_covers", covers),
+                   mock.patch.object(av1batch, "packet_count", packets),
                    mock.patch.object(av1batch, "decode_errors", lambda *a: None)]
         if volumes:
             patches.append(mock.patch.object(av1batch, "volume_of", volumes))
@@ -475,6 +487,7 @@ class ArchiveOutcome(Run):
                 mock.patch.object(av1batch, "probe", fake_probe), \
                 mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(fake_ffmpeg)), \
                 mock.patch.object(av1batch, "extract_covers", lambda *a: []), \
+                mock.patch.object(av1batch, "packet_count", lambda *a: FAKE_FRAMES), \
                 mock.patch.object(av1batch, "decode_errors", lambda *a: None), redirect_stdout(out):
             av1batch.main()
         self.out = out.getvalue()

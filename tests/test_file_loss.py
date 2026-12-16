@@ -3,7 +3,7 @@
 ffmpeg/ffprobe are replaced by stubs, so no real video, encoder or batch folder is needed.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import contextlib, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
+import atexit, contextlib, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from stat import S_ISDIR
 from pathlib import Path
 from unittest import mock
@@ -16,6 +16,27 @@ import av1batch  # noqa: E402
 # the script itself, not the repository root's launcher of the same name
 assert Path(av1batch.__file__).resolve() == SCRIPTS / "av1batch.py", av1batch.__file__
 
+# --delete-original is turned off in this version (#79). Its code stays, to be turned back on, and so do its tests: they
+# run with it on (DELETE_ORIGINAL_ON) in this process, and as a process with delete_on_script(). The tests of its being
+# off (test_public_review.DeleteOriginalOff) turn it off for themselves
+DELETE_SWITCH = "\nDELETE_ORIGINAL_ON = False\n"
+av1batch.DELETE_ORIGINAL_ON = True
+_delete_on = []
+
+
+def delete_on_script():
+    """A copy of av1batch.py with DELETE_ORIGINAL_ON = True, for the tests of --delete-original that run the script as a
+    process. Made once, in a temp folder removed when the tests end."""
+    if not _delete_on:
+        text = (SCRIPTS / "av1batch.py").read_text(encoding="utf-8")
+        assert text.count(DELETE_SWITCH) == 1, "the switch of --delete-original is not where the tests expect it"
+        folder = Path(tempfile.mkdtemp(prefix="av1batch-delete-on-"))
+        atexit.register(shutil.rmtree, folder, True)
+        p = folder / "av1batch.py"
+        p.write_text(text.replace(DELETE_SWITCH, DELETE_SWITCH.replace("False", "True")), encoding="utf-8")
+        _delete_on.append(p)
+    return _delete_on[0]
+
 SRC_BYTES = os.urandom(1_100_000)  # above the 1 MB floor for files main() picks up
 OLD_BACKUP = b"an earlier, different original that must survive" * 1000
 
@@ -24,7 +45,25 @@ def fake_probe(path):
     av1 = str(path).endswith(av1batch.TMP_SUFFIX)
     return {"format": {"duration": "10.0"},
             "streams": [{"index": 0, "codec_type": "video", "codec_name": "av1" if av1 else "h264",
-                         "width": 640, "height": 360, "pix_fmt": "yuv420p"}]}
+                         "width": 640, "height": 360, "pix_fmt": "yuv420p",
+                         # where the video ends, as ffmpeg's MKV muxer writes it for each track
+                         **({"tags": {"DURATION": "00:00:10.000000000"}} if av1 else {})}]}
+
+
+FAKE_FRAMES = 300  # the frames of a stand-in's source and output: 10 s at 30 fps
+
+
+def fake_report(cmd, logfile, sizes=((640, 360),), frames=FAKE_FRAMES):
+    """What run_ffmpeg records from a real ffmpeg, for a stand-in that plays it: its report (FRAME_SIZES: the picture
+    sizes of the video stream the command maps, and ffmpeg's summary of it, written once it is done) and the frame count
+    of its final statistics line (FRAMES). Left as they are when the stand-in recorded them itself (a child process
+    playing ffmpeg through the real run_ffmpeg writes no report: that is recorded as above)."""
+    if av1batch.FRAME_SIZES.get(str(logfile)) == "ffmpeg wrote no report":  # a child process that plays ffmpeg
+        del av1batch.FRAME_SIZES[str(logfile)]
+    maps = [str(cmd[i + 1]) for i, a in enumerate(cmd[:-1]) if a == "-map" and re.fullmatch(r"0:\d+", str(cmd[i + 1]))]
+    stream = maps[0] if maps else "0:0"
+    av1batch.FRAME_SIZES.setdefault(str(logfile), {"sizes": {stream: list(sizes)}, "ended": {stream}})
+    av1batch.FRAMES.setdefault(str(logfile), frames)
 
 
 def fake_ffmpeg(cmd, logfile):
@@ -39,11 +78,15 @@ def as_ffmpeg(stand_in):
     to the stand-in only if it has strict_check = True; otherwise it finds nothing (exit code 0, no line)."""
     def run(cmd, logfile):
         av1batch.SOURCE_ERRORS.pop(str(logfile), None)
+        av1batch.FRAME_SIZES.pop(str(logfile), None)
+        av1batch.FRAMES.pop(str(logfile), None)
         if "-err_detect" in cmd and not getattr(stand_in, "strict_check", False):
             Path(logfile).write_text(" ".join(map(str, cmd)) + "\n\n", encoding="utf-8")
             av1batch.SOURCE_ERRORS[str(logfile)] = [0, "", True]
+            fake_report(cmd, logfile)
             return 0
         rc = stand_in(cmd, logfile)
+        fake_report(cmd, logfile)
         if str(logfile) not in av1batch.SOURCE_ERRORS:
             seen = av1batch.SOURCE_ERRORS[str(logfile)] = [0, "", True]
             try:
@@ -86,6 +129,7 @@ class Tmp(unittest.TestCase):
                 mock.patch.object(av1batch, "probe", fake_probe), \
                 mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(ffmpeg)), \
                 mock.patch.object(av1batch, "extract_covers", lambda *a: []), \
+                mock.patch.object(av1batch, "packet_count", lambda *a: FAKE_FRAMES), \
                 mock.patch.object(av1batch, "decode_errors", lambda *a: None):
             try:
                 av1batch.main()
@@ -206,13 +250,13 @@ class BackupCollision(Tmp):
         self.assertEqual(state_rows(self.root)[-1][:2], ["sample.mp4", "done"])
 
     def refuse_output_rename(self):
-        real = Path.rename
+        real = av1batch.rename_no_replace  # the output's rename to its name (a hard link and an unlink off Windows)
 
         def refuse_final(path, target):
             if Path(target) == self.root / "sample.mkv":
                 raise PermissionError(13, "output in use")
             return real(path, target)
-        return mock.patch.object(Path, "rename", refuse_final)
+        return mock.patch.object(av1batch, "rename_no_replace", refuse_final)
 
     def test_failed_output_rename_puts_original_back_then_retry(self):
         # the original was already in the backup when publishing the output failed: it goes back to
