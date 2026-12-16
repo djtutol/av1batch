@@ -3,7 +3,7 @@
 ffmpeg/ffprobe are replaced by stubs, so no real video, encoder or batch folder is needed.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import contextlib, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
+import atexit, contextlib, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from stat import S_ISDIR
 from pathlib import Path
 from unittest import mock
@@ -15,6 +15,27 @@ import av1batch  # noqa: E402
 
 # the script itself, not the repository root's launcher of the same name
 assert Path(av1batch.__file__).resolve() == SCRIPTS / "av1batch.py", av1batch.__file__
+
+# --delete-original is turned off in this version (#79). Its code stays, to be turned back on, and so do its tests: they
+# run with it on (DELETE_ORIGINAL_ON) in this process, and as a process with delete_on_script(). The tests of its being
+# off (test_public_review.DeleteOriginalOff) turn it off for themselves
+DELETE_SWITCH = "\nDELETE_ORIGINAL_ON = False\n"
+av1batch.DELETE_ORIGINAL_ON = True
+_delete_on = []
+
+
+def delete_on_script():
+    """A copy of av1batch.py with DELETE_ORIGINAL_ON = True, for the tests of --delete-original that run the script as a
+    process. Made once, in a temp folder removed when the tests end."""
+    if not _delete_on:
+        text = (SCRIPTS / "av1batch.py").read_text(encoding="utf-8")
+        assert text.count(DELETE_SWITCH) == 1, "the switch of --delete-original is not where the tests expect it"
+        folder = Path(tempfile.mkdtemp(prefix="av1batch-delete-on-"))
+        atexit.register(shutil.rmtree, folder, True)
+        p = folder / "av1batch.py"
+        p.write_text(text.replace(DELETE_SWITCH, DELETE_SWITCH.replace("False", "True")), encoding="utf-8")
+        _delete_on.append(p)
+    return _delete_on[0]
 
 SRC_BYTES = os.urandom(1_100_000)  # above the 1 MB floor for files main() picks up
 OLD_BACKUP = b"an earlier, different original that must survive" * 1000

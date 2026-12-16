@@ -21,7 +21,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, av1batch, fake_ffmpeg, junction, no_fast_path,  # noqa
+from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, av1batch, delete_on_script, fake_ffmpeg, junction, no_fast_path,  # noqa
                             remove_junction, share_of, share_reaches, state_rows)
 
 SITE = HERE / "overlap_site"
@@ -733,7 +733,9 @@ def start(argv, role, markers, log, pause="", fate="run"):
                AV1FAKE_DIR=str(markers), AV1FAKE_ROLE=role, AV1FAKE_PAUSE=pause, AV1FAKE_FATE=fate,
                AV1BATCH_FFDIR=str(markers / "no ffmpeg here"), PYTHONIOENCODING="utf-8")
     with open(log, "wb") as f:
-        return subprocess.Popen([sys.executable, str(SCRIPT), *map(str, argv)], stdout=f, stderr=subprocess.STDOUT,
+        # --delete-original is turned off in this version: a copy of the script with it on, unless another is given
+        script = delete_on_script() if "--delete-original" in argv and SCRIPT == SCRIPTS / "av1batch.py" else SCRIPT
+        return subprocess.Popen([sys.executable, str(script), *map(str, argv)], stdout=f, stderr=subprocess.STDOUT,
                                 env=env)
 
 

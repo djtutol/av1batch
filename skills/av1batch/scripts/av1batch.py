@@ -2,8 +2,8 @@
 """Batch-convert a directory tree of videos to AV1 (MKV), in place.
 
 Per file: encode to <name>.<lock key>-<run>.av1tmp.mkv next to the source -> verify (AV1,
-duration, audio count, size ratio) -> move original to backup dir (or delete
-with --delete-original) -> rename result to <name>.mkv (mtime preserved).
+duration, audio count, size ratio) -> move original to backup dir -> rename
+result to <name>.mkv (mtime preserved). --delete-original is turned off in this version.
 Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
 """
 import argparse, atexit, base64, collections, errno, hashlib, json, ntpath, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
@@ -36,7 +36,8 @@ FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe
 # a folder run leaves out video files of this many bytes or less, and says how many (--try takes any size)
 MIN_BYTES = 1_000_000
 # exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
-# 2 wrong arguments (argparse); FAILED_EXIT finished, but a file failed; SOURCE_ERRORS_EXIT finished with no failed
+# 2 wrong arguments (argparse, or --delete-original, turned off); FAILED_EXIT finished, but a file failed (or a converted
+# file's folder could not be written to the disk: an I/O error); SOURCE_ERRORS_EXIT finished with no failed
 # file, but a file was converted from a source that gave errors while it was read (source_errors): its original is
 # kept, even with --delete-original; 130 interrupted (Ctrl+C)
 FAILED_EXIT = 3
@@ -45,6 +46,12 @@ SOURCE_ERRORS_EXIT = 4
 # that run creates <root>/.av1batch/detach-<token>.ready (a new file only). A value of another form is ignored,
 # and a run without --detach ignores it whatever it is
 DETACHED_ENV = "AV1BATCH_DETACHED"
+# --delete-original (with --delete-vr-original) is turned off in this version: a run given either stops before it reads
+# or changes anything, and says why (delete_original_off). The code of that path stays, to be turned back on once the
+# cases of #79 are fixed. Only this line turns it on: no other option or environment variable does (the tests of that
+# path run a copy of this script with it set to True)
+DELETE_ORIGINAL_ON = False
+DELETE_ORIGINAL_ISSUE = "https://github.com/djtutol/av1batch/issues/79"
 DETACH_TOKEN = re.compile(r"[0-9a-f]{12}")
 # --detach waits this long for that file (the encoder test before the lock takes up to a minute per encoder)
 DETACH_START_SECS = 300
@@ -1197,8 +1204,10 @@ FRAMES = {}
 # str(log) -> what ffmpeg's report (FFREPORT, run_ffmpeg) says of the last run written to that log: a dict with "sizes",
 # {"<file>:<stream>": [(w, h), ...]}, the sizes ffmpeg set each video filter graph input up for, in order, and "ended",
 # the streams ("<file>:<stream>") of the summary ffmpeg writes of each video stream it read once it is done (REPORT_END):
-# a report that has it for a stream was written and read to its end; or a str, why it could not be read. ffmpeg sets the graph up from the first frame and, when a later frame has another size, sets it up again and
-# scales every frame to the first size: a source that goes from 720x480 to 1920x1080 partway becomes 720x480 throughout
+# a report that has it for a stream was written and read to its end; and "new", the index of each video stream the
+# demuxer found only partway through (REPORT_NEW_VIDEO); or a str, why it could not be read. ffmpeg sets the graph up
+# from the first frame and, when a later frame has another size, sets it up again and scales every frame to the first
+# size: a source that goes from 720x480 to 1920x1080 partway becomes 720x480 throughout
 FRAME_SIZES = {}
 # a line of the report that gives a size: the filter graph's input as it is set up (verbose; ffmpeg 6.1 numbers the
 # graph from 0, 7.0 and later write -1). Only at the start of a line: text from the source (a title, a comment) is
@@ -1206,6 +1215,9 @@ FRAME_SIZES = {}
 REPORT_SIZE = re.compile(r"\[graph -?\d+ input from stream (\d+:\d+) @ [0-9A-Fa-fx]+\] w:(\d+) h:(\d+) pixfmt:")
 # the summary of an input video stream ffmpeg writes to the report once it is done (verbose; 6.1 to 9.1 alike)
 REPORT_END = re.compile(r"\[in#(\d+)/[^\]]*\] +Input stream #\d+:(\d+) \(video\): \d+ packets read .*\d+ frames decoded")
+# a video stream the demuxer finds only partway through the file (warning; 6.1 to 9.1 write "with index N", older ones
+# "0:N"): a TS whose video moves to another PID for a while (PMT change), whose frames there the output leaves out
+REPORT_NEW_VIDEO = re.compile(r"\[[^\]]* @ [0-9A-Fa-fx]+\] New video stream (?:with index (\d+)|\d+:(\d+))")
 STATS_END = re.compile(r"frame=\s*\d+ .*\bLsize=")  # ffmpeg's final statistics line on stderr (not one on the way)
 REPORT_LEVEL = 40  # verbose: the level of the graph-input line above
 REPORT_NAME = "ffreport.log"  # in a temp folder of its own (run_ffmpeg): an ASCII name, as FFREPORT wants
@@ -1215,27 +1227,39 @@ NO_SIZE_CHECK = "picture size could not be checked"
 def read_report(path):
     """What the ffmpeg report at path says (see FRAME_SIZES), read line by line (a line ends at \\r or \\n: ffmpeg
     ends a statistics line with \\r). Raises OSError when it cannot be read."""
-    sizes, ended = {}, set()
+    sizes, ended, new = {}, set(), []
     with open(path, encoding="utf-8", errors="replace", newline="") as f:
         for line in f:
+            m = REPORT_NEW_VIDEO.match(line)
+            if m:
+                new.append(m.group(1) or m.group(2))
             m = REPORT_SIZE.match(line)
             if m:
                 sizes.setdefault(m.group(1), []).append((int(m.group(2)), int(m.group(3))))
             m = REPORT_END.match(line)
             if m:
                 ended.add(f"{m.group(1)}:{m.group(2)}")
-    return {"sizes": sizes, "ended": ended}
+    return {"sizes": sizes, "ended": ended, "new": new}
 
 
-def size_change(log, vindex):
-    """Why the last run written to log is not taken, or None: the picture of the source's video stream vindex changed
-    size partway (FRAME_SIZES), or that cannot be told (no report, one that cannot be read or is not whole, or one that
-    gives no size for that stream): the output is not taken then either."""
+def new_video_problem(new):
+    """Why a run whose report found the video streams new (indexes) only partway through is not taken, or None."""
+    return new and (f"a video stream appears partway (ffmpeg: New video stream, index {', '.join(new)}): the video may "
+                    "move to another stream for a while (a TS whose video PID changes), and the output would leave "
+                    "those frames out")
+
+
+def report_problem(log, vindex):
+    """Why the last run written to log is not taken, or None (FRAME_SIZES): a video stream appeared partway, or the
+    picture of the source's video stream vindex changed size partway, or that cannot be told (no report, one that
+    cannot be read or is not whole, or one that gives no size for that stream): the output is not taken then either."""
     rec = FRAME_SIZES.get(str(log))
     if rec is None:
         return f"{NO_SIZE_CHECK}: ffmpeg wrote no report"
     if isinstance(rec, str):
         return f"{NO_SIZE_CHECK}: {rec}"
+    if new_video_problem(rec.get("new")):
+        return new_video_problem(rec["new"])
     if f"0:{vindex}" not in rec["ended"]:
         return f"{NO_SIZE_CHECK}: ffmpeg's report ends before its summary of video stream {vindex} (cut short)"
     sizes = list(dict.fromkeys(rec["sizes"].get(f"0:{vindex}") or []))
@@ -1337,7 +1361,7 @@ def frames_problem(src_frames, tmp, oindex, what="src"):
 
 def check_output(args, info, vs, tmp, log=None, delete=False):
     """Why the encoded tmp does not match the source, or None if it does. log: the encode's log, whose run_ffmpeg
-    record says whether the picture size changed during the encode (size_change). delete: the original is to be
+    record says whether a video stream appeared or the picture size changed during the encode (report_problem). delete: the original is to be
     deleted or replaced after: a check that cannot be made (where the output's video ends) fails the output then, and
     is only noted otherwise (the original stays in the backup folder)."""
     oinfo = probe(tmp)
@@ -1355,8 +1379,8 @@ def check_output(args, info, vs, tmp, log=None, delete=False):
     problem = None
     if not ovs or ovs.get("codec_name") != "av1":
         problem = "output has no AV1 video"
-    elif log is not None and size_change(log, vs["index"]):
-        problem = size_change(log, vs["index"])
+    elif log is not None and report_problem(log, vs["index"]):
+        problem = report_problem(log, vs["index"])
     elif len(video_streams(oinfo)) != len(video_streams(info)):
         problem = f"video stream count differs src={len(video_streams(info))} out={len(video_streams(oinfo))}"
     elif d_src and (not d_out or abs(d_out - d_src) > tol):
@@ -1542,8 +1566,8 @@ def run_ffmpeg(cmd, logfile):
     encode counts as failed: the exit code returned is never 0 then (#35). Writing the log or the terminal failing is
     not that: ffmpeg is ended and the error goes on, as before #35 (#42).
     ffmpeg also writes a report (FFREPORT) at verbose level into a temp folder of its own, its working folder, which is
-    removed after: the sizes the picture was set up for are read from it (FRAME_SIZES). A report that cannot be read is
-    recorded as such, and the output is then not taken (size_change). The command's own messages stay at the level it
+    removed after: the sizes the picture was set up for, and video streams found partway, are read from it (FRAME_SIZES). A report that cannot be read is
+    recorded as such, and the output is then not taken (report_problem). The command's own messages stay at the level it
     gives, so the lines counted as errors are the same."""
     seen = SOURCE_ERRORS[str(logfile)] = [0, "", False]  # filled from the stderr read below
     FRAMES.pop(str(logfile), None)
@@ -1560,7 +1584,7 @@ def run_ffmpeg(cmd, logfile):
         rec = FRAME_SIZES[str(logfile)]
         notes = [f"{NO_SIZE_CHECK}: {rec}"] if isinstance(rec, str) else [
             f"picture size changes partway in stream {k} ({' -> '.join(f'{w}x{h}' for w, h in dict.fromkeys(s))})"
-            for k, s in rec["sizes"].items() if len(set(s)) > 1]
+            for k, s in rec["sizes"].items() if len(set(s)) > 1] + [n for n in [new_video_problem(rec["new"])] if n]
         if notes:
             with open(logfile, "ab") as log:
                 log.write("".join(f"\nav1batch: {n}\n" for n in notes).encode())
@@ -2760,6 +2784,20 @@ def delete_warning(args):
     return lines
 
 
+def delete_original_off(args):
+    """What a run given --delete-original or --delete-vr-original says when it stops at once (DELETE_ORIGINAL_ON is
+    off), or None for a run given neither."""
+    if DELETE_ORIGINAL_ON or not (args.delete_original or args.delete_vr_original):
+        return None
+    given = " and ".join(o for o, on in (("--delete-original", args.delete_original),
+                                         ("--delete-vr-original", args.delete_vr_original)) if on)
+    return (f"av1batch: {given}: turned off in this version. Nothing was read or changed.\n"
+            "  Run without it: each original is moved to <folder>_orig (or --backup-dir) once its output passes the "
+            "checks,\n  and stays there until you delete it yourself. Play several outputs to the end, then delete "
+            "that folder by hand.\n"
+            f"  Turning --delete-original back on is worked on in {DELETE_ORIGINAL_ISSUE}")
+
+
 def show_delete_warning(args):
     lines = delete_warning(args)
     if lines:
@@ -2794,11 +2832,11 @@ def main():
                     help="keep original if output/original size is above this (default 0.85)")
     ap.add_argument("--backup-dir", type=Path, help="where originals go (default: <root>_orig)")
     ap.add_argument("--delete-original", action="store_true",
-                    help="delete originals instead of moving them (an original to delete is decoded on the CPU, also with "
-                         "nvenc, and if that gives no error, once more with -err_detect explode; it is kept if either "
-                         "gives errors. Damage that gives no error line in either is not caught: README)")
+                    help="turned off in this version: a run given it stops at once and changes nothing. Originals are "
+                         "moved to the backup folder; delete it by hand once you have checked the outputs (%s)"
+                         % DELETE_ORIGINAL_ISSUE)
     ap.add_argument("--delete-vr-original", action="store_true",
-                    help="with --delete-original, delete VR originals too (default: VR originals are moved to backup)")
+                    help="turned off in this version, as --delete-original is")
     ap.add_argument("--archive-dir", metavar="WINPATH",
                     help="move backed-up originals on to this Windows folder (e.g. 'E:\\Videos_orig'), "
                          "in the background while the next file encodes")
@@ -2823,6 +2861,10 @@ def main():
                          "prints its PID and where its log and output (<root>/.av1batch/run.out) are. "
                          "On macOS it also keeps the machine awake until the run ends")
     args = ap.parse_args()
+    off = delete_original_off(args)
+    if off:  # before any other step: no folder is read, no encoder tested, no file made
+        print(off, file=sys.stderr, flush=True)
+        sys.exit(2)
     if args.detach and (args.check_encoder or args.trial or args.dry_run or args.find_dups):
         ap.error("--detach starts a folder conversion in the background; "
                  "leave out --check-encoder, --try, --dry-run and --find-dups")
@@ -2850,7 +2892,7 @@ def main():
     if args.trial_dir:  # a folder run would not leave it out of its input (#47)
         ap.error("--trial-dir goes with --try FILE only; a folder run does not leave that folder out, so videos in it "
                  f"under the folder converted are converted (only folders named {TRIAL_DIR} are left out). "
-                 "Leave out --trial-dir, and before a run with --delete-original or --delete-dups move the other videos "
+                 "Leave out --trial-dir, and before a run with --delete-dups move the other videos "
                  "in that folder out of the folder converted")
     token = os.environ.pop(DETACHED_ENV, "")  # (not passed on to ffmpeg)
     # a run --detach started: it has --detach and a token of the form detach() makes. Anything else is ignored: a
@@ -3330,14 +3372,16 @@ def main():
 
     def to_backup(src, rel, tmp, final, size):
         """Move the original src to the backup folder, its output tmp to final, and record the original's move in
-        originals.tsv, in that order. Returns (None, 'backup') when all are done; else (why, where the original is, as
-        settle_move says). The move is written down first (moving_write), and any failure or interrupt from the move
+        originals.tsv, in that order. Returns (None, 'backup', unsynced) when all are done, unsynced being why the
+        folder of final could not be written to the disk after the output took its name (an I/O error: the files are
+        in place, but a power cut before the system writes them could undo that), or None; else (why, where the
+        original is, as settle_move says, None). The move is written down first (moving_write), and any failure or interrupt from the move
         on is settled by where the files are (settle_move): an original moved is recorded, or moved back (#57)."""
         dst = backup / rel
         if os.path.lexists(dst):  # checked again by the move itself
-            return BACKUP_TAKEN, "src"
+            return BACKUP_TAKEN, "src", None
         if os.path.lexists(work / MOVING):  # one written down before is not settled: it is not written over
-            return f"an earlier move into the backup folder is not settled yet ({work / MOVING})", "src"
+            return f"an earlier move into the backup folder is not settled yet ({work / MOVING})", "src", None
         m = {"rel": rel, "src": str(src), "dst": str(dst), "state": file_state(src), "final": str(final),
              "root": str(root), "key": key}
         try:
@@ -3345,8 +3389,9 @@ def main():
                 raise OSError(f"cannot read {src}")
             moving_write(work, m)
         except OSError as e:
-            return f"cannot write down the move in {work / MOVING} ({e})", "src"
+            return f"cannot write down the move in {work / MOVING} ({e})", "src", None
         output_at_final = False
+        unsynced = None
         # originals.lock is held until the row is written: an archive pass already running cannot pick the file up
         # (and record its move) before the record of the move into the backup is written
         with originals.lock:
@@ -3367,23 +3412,26 @@ def main():
                         if second_name:
                             say(f"    note: {tmp} could not be removed ({second_name}); it is a second name of "
                                 f"{final.name}, delete it")
-                        sync_folder(final.parent)
                     except OSError as e:  # the original goes back
-                        why = (f"cannot write {final.parent}'s names to the disk: {e}" if output_at_final
-                               else f"output rename failed: {e}")
+                        why = f"output rename failed: {e}"
+                if why is None:
+                    try:
+                        sync_folder(final.parent)  # an error here is an I/O error: one of no support is passed over
+                    except OSError as e:  # both files are in place: the move is recorded, and the error told
+                        unsynced = f"cannot write {final.parent}'s names to the disk ({e})"
                 if why is None:
                     kept = file_state(dst)  # the archive pass cannot have taken it yet
                     try:  # unreadable: no later step can match it, the record stays as written
                         originals.record(rel, "backup", dst, size, kept[3] if kept else "")
                         moving_clear(work)
-                        return None, "backup"
+                        return None, "backup", unsynced
                     except OSError as e:
                         why = f"cannot write {originals.path} ({e})"
                 where = settle_move(originals, work, m, prefer_back=not output_at_final,
                                     out=(tmp, final) if output_at_final else None, moved=moved)
                 if where == "backup" and output_at_final and final.exists():  # its row was written after all
-                    return None, "backup"
-                return why, where
+                    return None, "backup", unsynced
+                return why, where, None
             except BaseException:  # an interrupt: settled as it is, then it goes on
                 settle_move(originals, work, m, prefer_back=not output_at_final,
                             out=(tmp, final) if output_at_final else None)
@@ -3393,6 +3441,7 @@ def main():
     multi_video = 0  # this run's files left as they are for more than one video track
     source_errors_done = 0  # this run's files converted from a source that gave errors while it was read
     unchecked_done = 0  # this run's files converted whose encode could not be checked for such errors
+    not_on_disk = 0  # this run's files converted whose folder's names could not be written to the disk (I/O error)
     prev = None
     stopped = None  # why the run stops before its next file (#57 review 2), or None
     cut_stop = lambda: (f"{originals.cut}. The line is left as it is: it is not read as a row, and every path in it "
@@ -3453,7 +3502,8 @@ def main():
         if free - size < args.min_free_gb * 1e9:
             say(f"\nStopping: only {free / 1e9:.0f} GB free on target disk "
                   f"(need {size / 1e9:.1f} GB + {args.min_free_gb:.0f} GB margin). "
-                  f"Clear {backup} or use --delete-original, then re-run.")
+                  f"Free some space (once you have checked their outputs, delete originals you no longer need from {backup}), "
+                  "then re-run.")
             break
 
         if not args.no_estimate:
@@ -3564,7 +3614,7 @@ def main():
                 check_rc = None  # the note tells only that case apart from messages not all read
             # the strict check decodes the whole video stream: its frame count checks an output whose source header
             # gives none (MKV, TS), and its picture sizes a change the encode did not show
-            problem = size_change(err_log, vs["index"])
+            problem = report_problem(err_log, vs["index"])
             if problem and problem.startswith(NO_SIZE_CHECK) and (n_err or not checked):
                 problem = None  # its original is kept anyway (flagged below); the encode's own report was checked
             if not problem and not n_err and checked and not str(vs.get("nb_frames", "")).isdigit():
@@ -3667,7 +3717,11 @@ def main():
                     os.chmod(src, 0o666)  # Windows refuses to delete a read-only file
                     src.unlink()
         else:
-            why, where = to_backup(src, rel, tmp, final, size)
+            why, where, unsynced = to_backup(src, rel, tmp, final, size)
+            if unsynced:  # converted and moved, but not known to be on the disk: told, and in the exit code
+                say(f"    WARNING: {unsynced}. The output {final.name} and the original in {backup / rel} are both "
+                    "in place, but a power cut before the system writes them could undo the move; check the disk")
+                not_on_disk += 1
             if why:
                 discard(tmp)
                 if where == "src":
@@ -3730,7 +3784,8 @@ def main():
         say(line)
     say(f"Finished. Video size -{(space.src - space.out) / 1e9:.1f} GB this run (not the same as free space: "
         f"see above). State: {state_path}")
-    code = FAILED_EXIT if counts["fail"] or stopped else SOURCE_ERRORS_EXIT if source_errors_done or unchecked_done else 0
+    code = FAILED_EXIT if counts["fail"] or stopped or not_on_disk \
+        else SOURCE_ERRORS_EXIT if source_errors_done or unchecked_done else 0
     left = len(todo) - sum(counts.values())
     n, k, m = source_errors_done, unchecked_done, len(earlier_errors)
     notes = ([f"{earlier_fail} failed in earlier runs, not retried: add --retry-failed"] if earlier_fail else []) \
@@ -3741,12 +3796,15 @@ def main():
         + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else []) \
         + ([f"{multi_video} with more than one video track left as {'they are' if multi_video != 1 else 'it is'}"]
            if multi_video else []) \
+        + ([f"{not_on_disk} converted whose folder could not be written to the disk"]
+           if not_on_disk else []) \
         + ([f"VR collect skipped: {held_says}"] if collect_skip else []) \
         + ([f"delete-dups skipped: {held_says}"] if dups_skip else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
         + (f", {left} not started" if left else "")
         + (f" ({'; '.join(notes)})" if notes else "")
-        + f"; exit code {code}" + (" (see the FAIL lines above)" if code == FAILED_EXIT
+        + f"; exit code {code}" + (" (see the FAIL lines above)" if code == FAILED_EXIT and (counts["fail"] or stopped)
+                                   else " (see the WARNING lines above)" if code == FAILED_EXIT
                                    else " (see the 'errors reading the source' notes above)" if code else ""))
     if code:
         sys.exit(code)

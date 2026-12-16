@@ -13,6 +13,11 @@ hard link is never removed; a folder sync that fails with an I/O error stops bef
 synced before its last look; a file made for the output is never removed. An MKV or MP4 source whose own video ends before
 its audio converts (its video end is compared).
 
+PR #77 review 2: --delete-original is turned off in this version (#79): a run given it stops at once (DeleteOriginalOff);
+its tests run with it on (test_file_loss.delete_on_script). A video stream found only partway through the file (a TS
+whose video goes to another PID for a while) fails the file; in a default run an I/O error writing the output's folder
+to the disk is told, in the Result line and the exit code.
+
 Most tests use the stand-ins of test_file_loss and test_release_usability. The classes that need real ffmpeg (ffmpeg and
 ffprobe on PATH or in AV1BATCH_FFDIR, with libx264 and libsvtav1) make short synthetic videos (lavfi) in a temp folder
 and are skipped without it. RealOldFFmpeg runs only when AV1BATCH_TEST_OLD_FFDIR names the folder of an ffmpeg before 6.1.
@@ -24,7 +29,8 @@ from stat import S_ISDIR
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_file_loss import SCRIPTS, SRC_BYTES, Tmp, fake_ffmpeg, fake_probe, no_fast_path, state_rows  # noqa: E402
+from test_file_loss import (SCRIPTS, SRC_BYTES, Tmp, delete_on_script, fake_ffmpeg, fake_probe, no_fast_path,  # noqa
+                            state_rows)
 from test_release_usability import FakeFFmpeg, Run  # noqa: E402
 import av1batch  # noqa: E402
 
@@ -53,8 +59,10 @@ def make(*args):
 
 
 def run_script(*argv, env=None):
-    """The script as a user runs it; (exit code, stdout + stderr)."""
-    r = subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), *map(str, argv)], capture_output=True,
+    """The script as a user runs it; (exit code, stdout + stderr). With --delete-original, turned off in this version,
+    a copy of it with that option on (delete_on_script)."""
+    script = delete_on_script() if "--delete-original" in argv else SCRIPTS / "av1batch.py"
+    r = subprocess.run([sys.executable, str(script), *map(str, argv)], capture_output=True,
                        text=True, encoding="utf-8", errors="replace", timeout=600, env=env)
     return r.returncode, r.stdout + r.stderr
 
@@ -75,6 +83,20 @@ def pid_change_ts(path, tmp):
          "-itsoffset", "2", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30:duration=4",
          "-f", "lavfi", "-i", "sine=duration=6", "-map", "0", "-map", "1", "-map", "2", *X264, "-qp", "0",
          "-c:a", "aac", "-streamid", "0:256", "-streamid", "1:300", "-streamid", "2:257", path)
+
+
+def pid_away_and_back_ts(path, tmp):
+    """The review 2 sample (1): 12 s at 30 fps, its video on PID 256 for 7 s, on PID 300 (with a new PMT) for 2 s, then
+    back on PID 256 for 3 s: three TS files put end to end. ffprobe lists PID 256 only, 300 of the 360 frames."""
+    parts = []
+    for start, secs, pid, version in ((0, 7, 256, 0), (7, 2, 300, 1), (9, 3, 256, 2)):
+        part = tmp / f"part{version}.ts"
+        make("-f", "lavfi", "-threads", "4", "-i", f"testsrc2=size=640x360:rate=30:duration={secs}", "-map", "0:v",
+             *X264, "-qp", "0", "-streamid", f"0:{pid}", "-tables_version", str(version),
+             "-mpegts_flags", "+initial_discontinuity", "-muxdelay", "0", "-muxpreload", "0",
+             "-output_ts_offset", str(start), part)
+        parts.append(part.read_bytes())
+    path.write_bytes(b"".join(parts))
 
 
 def size_change(path, tmp):
@@ -385,14 +407,14 @@ class ReportSizes(Tmp):
         try:
             if rec is not None:
                 av1batch.FRAME_SIZES[log] = rec
-            return av1batch.size_change(log, vindex)
+            return av1batch.report_problem(log, vindex)
         finally:
             av1batch.FRAME_SIZES.pop(log, None)
 
     def test_report_lines_of_each_version(self):
         for text in (V61, V91):
             rec = av1batch.read_report(self.report(text + SUMMARY))
-            self.assertEqual(rec, {"sizes": {"0:0": [(320, 240), (640, 480)]}, "ended": {"0:0"}})
+            self.assertEqual(rec, {"sizes": {"0:0": [(320, 240), (640, 480)]}, "ended": {"0:0"}, "new": []})
             self.assertEqual(self.size_change(rec), "picture size changes partway (320x240 -> 640x480): the output "
                                                     "would keep the first size throughout")
         self.assertIsNone(self.size_change(av1batch.read_report(self.report(ONE_SIZE + SUMMARY))))
@@ -430,6 +452,39 @@ class ReportSizes(Tmp):
             finally:
                 f.seek(0)
                 msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1 << 20)
+
+
+NEW_91 = "[in#0/mpegts @ 000002092693c580] New video stream with index 1 at pos:4248236 and DTS:7s\n"  # 6.1 to 9.1
+NEW_51 = "[mpegts @ 0000022570a9b9c0] New video stream 0:1 at pos:4248236 and DTS:7s\n"  # before 6.1
+
+
+class NewVideoStream(Tmp):
+    """Review 2, 1: a video stream ffmpeg's demuxer finds only partway through (a TS whose video goes to another PID
+    for a while and comes back) fails the file: the output has only the stream ffprobe listed. Before: 60 of 360 frames
+    left out, and the file done."""
+
+    def problem(self, text):
+        log = str(self.tmp / "x.log")
+        p = self.tmp / "ffreport.log"
+        p.write_bytes(text.encode())
+        av1batch.FRAME_SIZES[log] = av1batch.read_report(p)
+        try:
+            return av1batch.report_problem(log, 0)
+        finally:
+            av1batch.FRAME_SIZES.pop(log, None)
+
+    def test_new_video_stream_line_fails(self):
+        for label, line in (("6.1 to 9.1", NEW_91), ("before 6.1", NEW_51)):
+            with self.subTest(label):
+                problem = self.problem(ONE_SIZE + line + SUMMARY)
+                self.assertTrue(problem and problem.startswith("a video stream appears partway"), problem)
+                self.assertIn("index 1", problem)
+
+    def test_other_lines_are_no_new_video_stream(self):
+        for label, line in (("audio", NEW_91.replace("video", "audio")), ("source's text", "    COMMENT : " + NEW_91),
+                            ("subtitle", NEW_51.replace("video", "subtitle"))):
+            with self.subTest(label):
+                self.assertIsNone(self.problem(ONE_SIZE + line + SUMMARY))
 
 
 # a child process that plays ffmpeg for the real run_ffmpeg: writes the output (argv 1), and a report in its working
@@ -579,6 +634,76 @@ class SizeChangeRealFFmpeg(Tmp):
         code, out = run_script(root, *CONV, "--preset", "12", "--max-ratio", "2", "--delete-original")
         self.assertEqual(code, 0, out)
         self.assertEqual(av1batch.main_video(av1batch.probe(src))["codec_name"], "av1")
+
+
+@unittest.skipUnless(REAL, NEEDS_REAL)
+class NewVideoStreamRealFFmpeg(Tmp):
+    """Review 2, 1 with real ffmpeg, the review's own sample (pid_away_and_back_ts). The file fails and stays where it
+    is: in a default run (before: converted with 300 of its 360 frames, the original moved to the backup folder, exit
+    code 0), with --try, and with --delete-original (a copy of the script with it on: before, the TS was deleted)."""
+
+    def test_video_on_another_pid_for_a_while_fails(self):
+        root = self.tmp / "Videos"
+        root.mkdir()
+        src = root / "only.ts"
+        pid_away_and_back_ts(src, self.tmp)
+        self.assertGreater(src.stat().st_size, av1batch.MIN_BYTES)
+        data = src.read_bytes()
+        for extra in ((), ("--delete-original", "--retry-failed")):
+            with self.subTest(extra=extra):
+                code, out = run_script(root, *CONV, "--preset", "12", "--max-ratio", "2", *extra)
+                self.assertEqual(src.read_bytes(), data, out)
+                self.assertEqual(code, av1batch.FAILED_EXIT, out)
+                self.assertIn("FAIL verify: a video stream appears partway", out)
+                self.assertFalse((self.tmp / "Videos_orig").exists())
+                self.assertFalse((root / "only.mkv").exists())
+        code, out = run_script("--try", src, "--encoder", "svt", "--preset", "12")
+        self.assertEqual(code, av1batch.FAILED_EXIT, out)
+        self.assertIn("FAIL: a video stream appears partway", out)
+        self.assertEqual(list((root / av1batch.TRIAL_DIR).glob("*.mkv")), [])
+
+
+# ---- --delete-original turned off in this version -------------------------------------------------------------------
+
+class DeleteOriginalOff(Tmp):
+    """Review 2: --delete-original (and --delete-vr-original) is turned off in this version, until #79 is fixed. A run
+    given it, in any form, says so and stops with exit code 2 before it reads or changes anything: no state folder, no
+    backup folder, no ffmpeg (none is found here, which would stop the run with exit code 1 later)."""
+
+    def test_the_script_has_it_off(self):
+        from test_file_loss import DELETE_SWITCH
+        self.assertEqual((SCRIPTS / "av1batch.py").read_text(encoding="utf-8").count(DELETE_SWITCH), 1)
+
+    def test_a_run_given_it_stops_first(self):
+        root = self.tmp / "Videos"
+        src = self.write(root / "a.mp4", SRC_BYTES)
+        env = {**os.environ, "AV1BATCH_FFDIR": str(self.tmp / "no ffmpeg here")}
+        env.pop(av1batch.DETACHED_ENV, None)
+        for argv in ((root, "--delete-original"), (root, "--delete-orig"), (root, "--delete-vr-original"),
+                     (root, "--delete-original", "--delete-vr-original", "--encoder", "svt"),
+                     (root, "--delete-original", "--dry-run"), (root, "--delete-original", "--detach"),
+                     ("--try", src, "--delete-original"), ("--check-encoder", "--delete-original")):
+            with self.subTest(argv=argv[1:] if argv[0] == root else argv):
+                r = subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), *map(str, argv)], capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 2, out)
+                self.assertIn("turned off in this version. Nothing was read or changed.", out)
+                self.assertIn("https://github.com/djtutol/av1batch/issues/79", out)
+                self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["Videos"])
+                self.assertEqual([p.name for p in root.iterdir()], ["a.mp4"])
+                self.assertEqual(src.read_bytes(), SRC_BYTES)
+
+    def test_main_stops_before_anything(self):
+        root = self.tmp / "Videos"
+        self.write(root / "a.mp4", SRC_BYTES)
+        called = mock.Mock(side_effect=AssertionError("ran"))
+        with mock.patch.object(av1batch, "DELETE_ORIGINAL_ON", False), \
+                mock.patch.object(av1batch, "choose_encoder", called), mock.patch.object(av1batch, "probe", called), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_main(root, *CONV, "--delete-original"), 2)
+        self.assertIn("--delete-original: turned off in this version", err.getvalue())
+        self.assertEqual([p.name for p in root.iterdir()], ["a.mp4"])
 
 
 # ---- H3: synced to the disk before the original goes ----------------------------------------------------------------
@@ -770,6 +895,36 @@ class FolderSync(Tmp):
         self.assertTrue((root / ".av1batch" / av1batch.MOVING).exists())
         self.assertFalse((root / "a.mkv").exists())
         self.assertIn("cannot write", state_rows(root)[-1][-1])
+
+    def test_output_folder_not_written_is_told(self):
+        """Review 2, 3: a default run, the output renamed to its name, then that folder's fsync fails. With an I/O error
+        the file is done (the original is recorded in the backup folder, the output in place) but the run says so
+        (WARNING and Result) and ends with exit code 3. Before: exit code 0, nothing said. A folder sync not supported
+        (EINVAL) is passed over as before."""
+        root = self.tmp / "Videos"
+        real = av1batch.sync_folder
+        for err, code in ((errno.EIO, av1batch.FAILED_EXIT), (errno.EINVAL, None)):
+            name = errno.errorcode[err]
+            with self.subTest(name):
+                self.write(root / f"{name}.mp4", SRC_BYTES)
+
+                def sync(path):
+                    with self.folder_ops(fsync_error=err, only=root) if Path(path) == root else contextlib.nullcontext():
+                        return real(path)
+                with mock.patch.object(av1batch, "sync_folder", sync), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(self.run_main(root, *CONV), code, out.getvalue())
+                out = out.getvalue()
+                self.assertEqual((self.tmp / "Videos_orig" / f"{name}.mp4").read_bytes(), SRC_BYTES)
+                self.assertTrue((root / f"{name}.mkv").exists())
+                self.assertFalse((root / ".av1batch" / av1batch.MOVING).exists())
+                self.assertEqual(state_rows(root)[-1][1], "done")
+                if err == errno.EIO:
+                    self.assertIn(f"WARNING: cannot write {root}'s names to the disk", out)
+                    self.assertIn("Result: 1 converted, 0 skipped, 0 failed (1 converted whose folder could not be "
+                                  "written to the disk); exit code 3 (see the WARNING lines above)", out)
+                else:
+                    self.assertNotIn("WARNING", out)
+                    self.assertIn("; exit code 0", out)
 
     def test_moving_record_not_written_moves_nothing(self):
         """moving.json renamed into place, then its folder's fsync fails: the original does not move. Before: no fsync
