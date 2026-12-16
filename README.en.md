@@ -4,6 +4,8 @@
 
 av1batch converts videos to AV1 (`.mkv`) to save disk space. Try one file you pick first; if you like the result, convert the whole folder. It checks every output before it touches an original, and it never deletes one: in this version `--delete-original` is turned off.
 
+Install in Claude Code: `claude plugin marketplace add djtutol/av1batch`, then `claude plugin install av1batch@av1batch`. Codex CLI, and the rest of the first trial: [Quick start](#quick-start-let-your-ai-try-one-file).
+
 ## Before you start
 
 - **The conversion is lossy.** Each video is encoded again, so the output has a little less quality than the original, and an original that is deleted cannot be brought back. A default run keeps every original in `<folder>_orig`.
@@ -31,19 +33,17 @@ av1batch converts videos to AV1 (`.mkv`) to save disk space. Try one file you pi
 
 Install the plugin in Claude Code or Codex CLI, pick one video, and ask. Commands are for Windows PowerShell.
 
-1. Get the repository and install the plugin. Run only the lines for the tool you use. Without git, install it first with `winget install -e --id Git.Git` and open a new window.
+1. Add the GitHub repository `djtutol/av1batch` as a marketplace and install the plugin. Run only the lines for the tool you use. Without git, install it first with `winget install -e --id Git.Git` and open a new window.
    ```powershell
-   git clone https://github.com/djtutol/av1batch.git $HOME\av1batch
-
    # Claude Code
-   claude plugin marketplace add $HOME\av1batch
+   claude plugin marketplace add djtutol/av1batch
    claude plugin install av1batch@av1batch
 
    # Codex CLI
-   codex plugin marketplace add $HOME\av1batch
+   codex plugin marketplace add djtutol/av1batch
    codex plugin add av1batch@av1batch
    ```
-   Then start Claude Code or Codex CLI again. The plugin carries the script and the setup check.
+   Then start Claude Code or Codex CLI again. The plugin carries the script and the setup check. To install only the skill (`npx skills add`) and to update, see [Plugin details](#plugin-details).
 2. Ask like this; change only the path.
    ```text
    Convert just this one file to AV1 as a trial: D:\Videos\summer trip.mp4. Leave the original and the other files in that folder alone, and ask me before installing anything that is missing.
@@ -56,6 +56,7 @@ Next requests: `How much smaller would D:\Videos get? Show me first` → `Start 
 ## Without an AI (Windows)
 
 ```powershell
+git clone https://github.com/djtutol/av1batch.git $HOME\av1batch   # without git: winget install -e --id Git.Git first
 cd $HOME\av1batch
 powershell -ExecutionPolicy Bypass -File .\skills\av1batch\scripts\setup-windows.ps1            # check only, changes nothing
 powershell -ExecutionPolicy Bypass -File .\skills\av1batch\scripts\setup-windows.ps1 -Install   # install only what is missing, via winget; then open a new window
@@ -76,16 +77,19 @@ Claude Code and Codex CLI use the same skill (`skills/av1batch`) and the same sc
 
 | | Claude Code | Codex CLI |
 |---|---|---|
-| add the marketplace | `claude plugin marketplace add <repo folder>` | `codex plugin marketplace add <repo folder>` |
+| add the marketplace | `claude plugin marketplace add djtutol/av1batch` | `codex plugin marketplace add djtutol/av1batch` |
 | install | `claude plugin install av1batch@av1batch` | `codex plugin add av1batch@av1batch` |
 | check | `claude plugin list` | `codex plugin list` |
+| update | `claude plugin marketplace update av1batch`, then `claude plugin update av1batch@av1batch` | `codex plugin marketplace upgrade av1batch`, then `codex plugin remove av1batch@av1batch` and `codex plugin add av1batch@av1batch` |
 | remove | `claude plugin uninstall av1batch@av1batch` | `codex plugin remove av1batch@av1batch` |
 
-- Manifests: `.claude-plugin/marketplace.json` and `.claude-plugin/plugin.json` (Claude Code), `.agents/plugins/marketplace.json` and `.codex-plugin/plugin.json` (Codex CLI). Tested by adding a cloned repository folder (Windows, Claude Code 2.1.347, Codex CLI 0.177.3). After `git pull`:
+- Manifests: `.claude-plugin/marketplace.json` and `.claude-plugin/plugin.json` (Claude Code), `.agents/plugins/marketplace.json` and `.codex-plugin/plugin.json` (Codex CLI). Tested by adding the GitHub repository `djtutol/av1batch` (Windows, Claude Code 2.1.347, Codex CLI 0.177.3: installed with the two lines above into empty settings folders, then `--try` run with the script in the plugin's cache). Both copy the plugin into a cache at install time (`~/.claude/plugins/cache`, `~/.codex/plugins/cache`) and read that copy, so get a new version with the update commands above and start the CLI again.
+- The plugin installs nothing by itself. Missing programs are installed only when you agree, through `setup-windows.ps1 -Install`.
+- For development, you can add a cloned repository folder instead (`claude plugin marketplace add <repo folder>`, `codex plugin marketplace add <repo folder>`). After `git pull`:
   - Claude Code reads `skills/` straight from the folder you added: start Claude Code again.
   - Codex CLI reads the copy it made in `~/.codex/plugins/cache` at install time: run `codex plugin remove av1batch@av1batch`, then `codex plugin add av1batch@av1batch`, and start Codex CLI again.
-- The plugin installs nothing by itself. Missing programs are installed only when you agree, through `setup-windows.ps1 -Install`.
-- Without the plugin, you can link or copy the `skills/av1batch` folder into `~/.claude/skills` or `~/.agents/skills` instead (Korean README, "AI CLI에서 쓰기"). A copy carries the script in its `scripts/` folder and the reference files in `references/`, and needs no environment variable; copy it again after an update. An `AV1BATCH_SCRIPT` set for an earlier copy still works: the skill uses the script it names (the repository's `av1batch.py` runs the moved script). Remove it to use the copy's own script.
+- Only the skill, without the plugin, with the skills CLI (needs Node.js): `npx skills add djtutol/av1batch -g -a claude-code -a codex -y`. It puts the skill folder (script and reference files included) in `~/.agents/skills/av1batch`, where Codex CLI reads it, and a link to it in `~/.claude/skills/av1batch`, where Claude Code reads it: the same places as a link install. The script is found with no environment variable (tested on Windows with skills CLI 1.11.0: installed into an empty home folder, then `--try` run with the script there). Update: `npx skills update -g -y`; remove: `npx skills remove av1batch -g -y`.
+- Without the plugin, you can also link or copy the `skills/av1batch` folder into `~/.claude/skills` or `~/.agents/skills` instead (Korean README, "AI CLI에서 쓰기"). A copy carries the script in its `scripts/` folder and the reference files in `references/`, and needs no environment variable; copy it again after an update. An `AV1BATCH_SCRIPT` set for an earlier copy still works: the skill uses the script it names (the repository's `av1batch.py` runs the moved script). Remove it to use the copy's own script.
 - The progress pane for Claude Code is an experimental, optional extra: `claude plugin install av1-progress@av1batch`, then set the video folder in `/config`. Its text is in Korean only, and how it is set up and what it shows may change or go away in a later version ([#18](https://github.com/djtutol/av1batch/issues/18)).
 
 ## Convert a whole folder (Windows)
