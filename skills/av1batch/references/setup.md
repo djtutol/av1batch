@@ -6,6 +6,8 @@ Read this when `--check-encoder` fails, a program is missing, or the user asks a
 
 - The script uses `$AV1BATCH_FFDIR/ffmpeg` if that variable is set, else `ffmpeg` on PATH.
 - It needs `av1_nvenc` (NVIDIA RTX 40 or newer) or `libsvtav1` (any CPU), plus `libdav1d`.
+- It needs ffmpeg 6.1 or newer; for HDR sources 7.1 or newer, which keeps the HDR10 mastering data. Before 6.1, `--check-encoder` and every run stop with `is too old: av1batch needs ffmpeg 6.1 or newer` (exit code 1).
+  A distribution's ffmpeg is often older (Ubuntu 22.04: 4.4, Debian 12: 5.1): install a newer build as below (Linux and WSL: a BtbN FFmpeg-Builds release) and point `AV1BATCH_FFDIR` at it.
 
 ## Check and install on Windows
 

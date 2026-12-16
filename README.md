@@ -4,11 +4,29 @@
 
 - Install: `git clone https://github.com/djtutol/av1batch.git` (also needs Python 3.8 or later, and ffmpeg with an AV1 encoder)
 - Shortest use: `python av1batch.py --try "D:\Videos\clip.mp4"` converts only that file, into a new `av1batch-trial` folder beside it; the original stays as it is.
+- Before you start: AV1 conversion is lossy (each output loses a little quality, and a deleted original cannot be brought back), some older TVs, phones and players cannot play AV1 or MKV, a whole collection can take hours to days, it needs ffmpeg 6.1 or later (7.1 or later for HDR sources), and some things are not kept (Dolby Vision, HDR10+, transparency, interlacing, data tracks and more): [Before you start](README.en.md#before-you-start).
 - Full guide in English: [README.en.md](README.en.md)
 
 ---
 
 동영상을 AV1(MKV)로 변환해 디스크 용량을 줄이는 Python 스크립트입니다. 먼저 고른 파일 하나만 시험 변환해 보고, 괜찮으면 폴더 전체를 변환합니다. 변환본을 검증한 뒤에만 원본을 옮기며, 기본으로는 원본을 지우지 않습니다.
+
+## 시작하기 전에
+
+- **손실 변환입니다.** 영상을 다시 인코딩하므로 변환본은 원본보다 화질이 조금 떨어지고, 원본을 지운 뒤에는 되돌릴 수 없습니다. 기본 실행은 원본을 `<폴더>_orig` 에 남깁니다.
+- **재생 기기를 확인하세요.** 오래된 TV·휴대전화·셋톱박스·재생기는 AV1 이나 MKV 를 재생하지 못할 수 있습니다. `--try` 로 만든 변환본을 쓰려는 기기에서 먼저 재생해 보세요.
+- **ffmpeg 6.1 이상**이 필요합니다. HDR 원본은 7.1 이상을 권합니다(7.1 미만은 HDR10 마스터링 정보를 남기지 못함). 배포판 ffmpeg 은 오래된 경우가 많으니(Ubuntu 22.04 는 4.4, Debian 12 는 5.1) [환경별 설정](#환경별-설정)의 빌드를 쓰세요. 6.1 미만이면 av1batch 가 시작할 때 필요한 버전을 알리고 멈춥니다.
+- **오래 걸립니다.** 큰 영상 모음 전체는 몇 시간에서 며칠 걸릴 수 있습니다. 중간에 멈춰도 다시 실행하면 이어서 합니다.
+- **처리하는 확장자**: `.mp4` `.m4v` `.mov` `.mkv` `.avi` `.wmv` `.flv` `.ts` `.m2ts` `.mpg` `.mpeg` `.webm`. 그 밖의 확장자(`.mts`, `.vob`, `.3gp` 등)는 따로 알리지 않고 건너뜁니다.
+- **남지 않거나 바뀌는 정보**: 아래는 변환본에 남지 않거나 바뀌고, 대부분 av1batch 가 알리지 않습니다. 이런 원본은 지우지 마세요. ([#73](https://github.com/djtutol/av1batch/issues/73))
+  - Dolby Vision, HDR10+ 동적 메타데이터
+  - ffmpeg 7.1 미만: HDR10 마스터링 정보(MaxCLL 등)
+  - 투명(알파) 정보
+  - 인터레이스: 디인터레이스하지 않아 움직이는 부분에 빗살이 보일 수 있음
+  - 데이터 트랙(타임코드, GPS 등)과 폐쇄 자막(CEA-608/708)
+  - 12비트 이상은 10비트로, 4:2:2·4:4:4 는 4:2:0 으로 바뀜
+  - RGB 원본의 색(HD 이상에서 색이 달라질 수 있음)
+  - 비디오 트랙이 둘 이상인 파일(블랙박스 전·후방, 멀티 앵글)은 변환하지 않고 건너뛰며, 실행할 때마다 알립니다.
 
 ## 빠른 시작: AI 에게 한 파일 시험 변환 맡기기
 
@@ -66,6 +84,7 @@ python av1batch.py D:\Videos                        # 폴더 전체. 원본은 D
 
 ### 목차
 
+0. [시작하기 전에](#시작하기-전에)
 1. [폴더 전체 변환 (Windows)](#폴더-전체-변환-windows) · [원본을 지우기 전에](#원본을-지우기-전에---delete-original) · [원본 되돌리기](#원본-되돌리기)
 2. [준비물](#준비물)
 3. [환경별 설정](#환경별-설정): [Windows](#windows) · [WSL](#wsl-windows-의-linux) · [Linux](#linux) · [macOS](#macos)
@@ -215,7 +234,7 @@ Linux·WSL·macOS 에서는 `root` 와 `rel` 만 바꿔 붙여 넣습니다. 기
 |---|---|---|
 | Python | 3.8 이상 | 표준 라이브러리만 씀. 추가 설치 패키지 없음 |
 | git | 저장소 받기(`git clone`)와 갱신(`git pull`) | Windows `winget install -e --id Git.Git`, Ubuntu·WSL `sudo apt install git`, macOS `brew install git` |
-| ffmpeg / ffprobe | `av1_nvenc` 또는 `libsvtav1` 인코더, `libdav1d` 디코더가 들어 있는 빌드 | 아래 환경별 설치 참고. 시스템 기본 ffmpeg 에는 `av1_nvenc` 가 없는 경우가 많음 |
+| ffmpeg / ffprobe | 6.1 이상(HDR 원본은 7.1 이상 권장). `av1_nvenc` 또는 `libsvtav1` 인코더, `libdav1d` 디코더가 들어 있는 빌드 | 아래 환경별 설치 참고. 시스템 기본 ffmpeg 에는 `av1_nvenc` 가 없거나 버전이 6.1 미만인 경우가 많음. 6.1 미만이면 `--check-encoder` 와 모든 실행이 `is too old: av1batch needs ffmpeg 6.1 or newer` 로 멈춤 |
 | GPU (선택) | AV1 인코딩을 지원하는 NVIDIA GPU (RTX 40 시리즈 이상) + 최신 드라이버 | 없거나 시험 인코딩이 실패하면 자동으로 `svt`(CPU, 약 4배 느림)를 씀. RTX 30 이하는 AV1 하드웨어 인코더가 없음. AMD(RX 7000 이상)·Intel(Arc, 최근 내장 GPU)에도 AV1 하드웨어 인코더가 있지만 av1batch 는 아직 쓰지 않으므로 이 PC 들에서도 `svt` 로 변환 |
 | 여유 공간 | 변환 중인 파일 크기만큼 + `--min-free-gb`(기본 30 GB) | 부족하면 자동으로 멈춤. 원본을 같은 드라이브의 `<폴더>_orig` 에 보관하는 기본 설정에서는 변환할수록 여유 공간이 변환본 크기만큼 줄어듦 |
 | PowerShell (선택) | `--archive-dir` 를 쓸 때만 | Windows·WSL 전용 |
@@ -304,7 +323,7 @@ GPU 를 쓸 때 가장 잘 시험된 환경입니다.
 
 1. NVIDIA GPU 가 있으면 배포판의 최신 드라이버를 설치합니다. 예를 들어 Ubuntu 는 `sudo ubuntu-drivers install` 후 재부팅합니다. `nvidia-smi` 로 확인합니다.
 2. ffmpeg 는 위 WSL 3번과 같은 방법으로 BtbN 정적 빌드를 받습니다.
-   - 배포판 패키지(`apt install ffmpeg`)를 쓸 수도 있습니다. 다만 `av1_nvenc` 나 `libsvtav1` 이 빠져 있을 수 있으니, [설치 확인](#설치-확인)으로 먼저 확인하세요.
+   - 배포판 패키지(`apt install ffmpeg`)를 쓸 수도 있습니다. 다만 버전이 6.1 미만이거나(Ubuntu 22.04 는 4.4, Debian 12 는 5.1) `av1_nvenc` 나 `libsvtav1` 이 빠져 있을 수 있으니, `ffmpeg -version` 과 [설치 확인](#설치-확인)으로 먼저 확인하세요. Ubuntu 24.04 의 6.1 은 변환은 되지만 HDR 원본의 마스터링 정보를 남기지 못합니다.
 3. 실행은 WSL 5번과 같습니다. 경로만 Linux 경로로 줍니다(예: `/srv/videos`).
 
 ### macOS
@@ -505,7 +524,7 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 
 1,000,000 바이트 이하인 영상 파일은 처리하지 않습니다. 그 수를 `--dry-run` 과 실제 실행의 `N files to process` 줄 아래 `N video files of 1,000,000 bytes or less left out` 줄과 `Result:` 줄에 알립니다. 이전 실행에서 변환한 결과물(`state.tsv` 에 `done` 으로 기록된 원본과 같은 경로의 `.mkv`. `--collect-vr` 로 옮겨진 결과물은 셀 수 있음)과 `state.tsv` 의 마지막 상태가 `done` 이나 `skip_` 으로 시작하는 파일은 세지 않습니다. 이런 파일 하나는 `--try` 로 변환할 수 있습니다.
 
-1. 큰 파일부터 처리합니다. 이미 AV1이거나 `--skip-codec` 코덱(기본 `hevc`)이면 건너뜁니다. VR 은 파일명이 같은 계열끼리 묶습니다(확인·정리하기 쉽게):
+1. 큰 파일부터 처리합니다. 이미 AV1이거나 `--skip-codec` 코덱(기본 `hevc`)이면 건너뜁니다. 비디오 트랙(커버 제외)이 둘 이상이면 하나만 변환하면 나머지를 잃으므로 변환하지 않고 건너뜁니다(`skip: N video tracks: ...`). `state.tsv` 에 기록하지 않아 실행할 때마다 다시 알리고, `Result:` 줄에도 `N with more than one video track left as ...` 로 셉니다. VR 은 파일명이 같은 계열끼리 묶습니다(확인·정리하기 쉽게):
    - 파일명의 기본 이름(영문자+숫자 부분, 예: `ABC-123A`·`ABC-123_B` → `ABC-123`)이 같으면 폴더가 달라도(`part 1 of 2` / `part 2 of 2` 등) 한 묶음, 기본 이름이 없으면 폴더 단위
    - 일부가 이미 변환된 묶음을 먼저, 나머지 묶음은 가장 큰 파일 차례에 파일명 순으로 이어서 처리
    - 처리 순서만 바꾸며, 기본 실행은 파일을 다른 폴더로 옮기지 않습니다.
@@ -518,20 +537,23 @@ ffmpeg 를 PATH 가 아닌 곳에 두었다면 `AV1BATCH_FFDIR` 도 같은 방�
 3. `<이름>.<잠금 키>-<실행 번호>.av1tmp.mkv` 로 인코딩합니다(실행마다 다른 이름). GPU 디코딩이 실패하면 CPU 디코딩으로 다시 시도합니다. `--delete-original` 로 원본을 지우거나 교체할 파일은 처음부터 CPU 로 디코드합니다([원본을 읽다 난 오류](#원본을-읽다-난-오류)). 자동 선택으로 NVENC 를 쓰는 실행에서 그래도 실패하면, ffmpeg 에 `libsvtav1` 이 있을 때 SVT 로 한 번 더 시도합니다([준비물](#준비물)의 인코더 설명).
 4. 다음 항목으로 검증합니다. 하나라도 어긋나면 원본을 그대로 둡니다.
    - AV1 인지
-   - 재생 길이(±0.5%)
+   - 비디오 트랙 수(커버 제외)
+   - 재생 길이(±0.5%, 1초 이상 허용)
+   - 영상 트랙의 끝 시각: 컨테이너 길이가 아니라 변환본의 영상 트랙 자체가 원본 길이만큼 이어지는지. 오디오가 끝까지 있어도 영상이 일찍 끝나면(방송 TS 에서 영상 PID 가 중간에 바뀐 경우 등) 실패합니다. 원본 자체의 영상이 오디오보다 짧게 끝나는 파일도 같은 이유로 실패하고 원본을 남깁니다.
+   - 화면 크기: 인코딩 중에 원본의 화면 크기가 바뀌면(SD 광고 뒤 HD 본편 등) ffmpeg 는 전체를 처음 크기로 줄여 저장하므로 실패로 남깁니다(`picture size changes partway (720x480 -> 1920x1080)`). ffmpeg 의 보고서(`FFREPORT`)를 임시 폴더에 받아 확인하고 지웁니다. `--delete-original` 의 엄격한 디코드 검사에서도 같은 것을 봅니다.
    - 오디오·자막 트랙 수
    - 첨부파일(MKV 글꼴 등)·커버 이미지 수. 커버는 MKV 규칙에 따라 첨부파일로 옮기고, BMP 등은 PNG 로 바꿉니다.
    - 10-bit 이상 원본이면 출력도 10-bit 인지, HDR·BT.2020 색 태그가 유지됐는지
-   - 프레임 수(±1%)
+   - 프레임 수(±1%). 원본 헤더에 프레임 수가 없으면(MKV·TS 는 보통 없음) `--delete-original` 실행에서 엄격한 디코드 검사가 센 원본 프레임 수와 비교합니다.
    - 앞·중간·끝 디코딩
    - 용량 비율(`--max-ratio`, 기본 0.85)
-5. 통과하면 `<이름>.mkv` 로 확정하고(수정 시각 보존) 원본을 옮기거나 지웁니다. 확정 직전에 임시 파일이 쓰고 검사한 그 파일 그대로인지(파일 번호, 크기, 수정 시각) 다시 보고, 그 사이 비었거나 바뀌었으면 실패로 남기고 원본을 둡니다. 백업 폴더로 옮긴 원본은 `originals.tsv` 에 기록하고, 기록할 수 없으면 원본을 제자리로 되돌립니다. 옮기기 전에 어느 원본을 어디로 옮기는지 `.av1batch\moving.json` 에 적어 두고, 옮기는 중에 오류가 나거나 Ctrl+C 로 끊기면 파일이 실제로 어디 있는지를 보고 기록과 맞춥니다(원본이 제자리에 있으면 기록하지 않고, 백업 폴더에만 있으면 기록하거나 되돌림). 기록도 되돌리기도 할 수 없으면 `moving.json` 을 남기고, 다음 실행이 입력을 읽기 전에 먼저 맞춥니다(강제 종료로 끊겨도 같음). 맞출 때는 파일을 옮기거나 기록하기만 하고 지우지 않습니다. 원본 자리와 백업 자리에 둘 다 파일이 있거나(정션·공유로 같은 파일인 경우 포함) 백업 자리의 파일이 옮긴 것과 크기·수정 시각이 다르면, 손대지 않고 무엇을 확인할지 알린 뒤 멈춥니다. `moving.json` 은 손으로 지우거나 고치지 않습니다. 이 파일을 읽을 수 없으면(다른 프로그램이 잡고 있음, 잘림, 다른 폴더의 것, 폴더를 옮기거나 이름을 바꿈) 바꾸는 실행은 아무것도 바꾸지 않고 종료 코드 1 로 멈춥니다(`--dry-run`, `--delete-dups` 없는 `--find-dups` 는 계속함). `originals.tsv` 의 행을 끝까지 쓰지 못하면 그 실행은 다음 파일로 가지 않고 멈춥니다. 줄바꿈으로 끝나지 않았거나 두 행이 붙어 형식이 맞지 않는 줄은 행으로 읽지 않고, 그 안의 경로는 모두 입력에서 뺍니다. 변환본을 먼저 확정하므로 중간에 죽어도 둘 다 잃지 않습니다. 마지막 성공 시도에서 원본을 읽다 난 오류 줄이 있거나 그 확인을 끝내지 못한 파일은 `--delete-original` 이어도 원본을 지우지 않습니다(지우기 전의 엄격한 디코드 검사 포함, 아래).
+5. 통과하면 `<이름>.mkv` 로 확정하고(수정 시각 보존) 원본을 옮기거나 지웁니다. 확정 직전에 임시 파일이 쓰고 검사한 그 파일 그대로인지(파일 번호, 크기, 수정 시각) 다시 보고, 그 사이 비었거나 바뀌었으면 실패로 남기고 원본을 둡니다. 백업 폴더로 옮긴 원본은 `originals.tsv` 에 기록하고, 기록할 수 없으면 원본을 제자리로 되돌립니다. 옮기기 전에 어느 원본을 어디로 옮기는지 `.av1batch\moving.json` 에 적어 두고, 옮기는 중에 오류가 나거나 Ctrl+C 로 끊기면 파일이 실제로 어디 있는지를 보고 기록과 맞춥니다(원본이 제자리에 있으면 기록하지 않고, 백업 폴더에만 있으면 기록하거나 되돌림). 기록도 되돌리기도 할 수 없으면 `moving.json` 을 남기고, 다음 실행이 입력을 읽기 전에 먼저 맞춥니다(강제 종료로 끊겨도 같음). 맞출 때는 파일을 옮기거나 기록하기만 하고 지우지 않습니다. 원본 자리와 백업 자리에 둘 다 파일이 있거나(정션·공유로 같은 파일인 경우 포함) 백업 자리의 파일이 옮긴 것과 크기·수정 시각이 다르면, 손대지 않고 무엇을 확인할지 알린 뒤 멈춥니다. `moving.json` 은 손으로 지우거나 고치지 않습니다. 이 파일을 읽을 수 없으면(다른 프로그램이 잡고 있음, 잘림, 다른 폴더의 것, 폴더를 옮기거나 이름을 바꿈) 바꾸는 실행은 아무것도 바꾸지 않고 종료 코드 1 로 멈춥니다(`--dry-run`, `--delete-dups` 없는 `--find-dups` 는 계속함). `originals.tsv` 의 행을 끝까지 쓰지 못하면 그 실행은 다음 파일로 가지 않고 멈춥니다. 줄바꿈으로 끝나지 않았거나 두 행이 붙어 형식이 맞지 않는 줄은 행으로 읽지 않고, 그 안의 경로는 모두 입력에서 뺍니다. 변환본을 먼저 확정하므로 프로세스가 중간에 죽거나 Ctrl+C 로 끊겨도 둘 다 잃지 않습니다. 원본을 지우거나 다른 드라이브로 옮긴 원본을 지우기 전에 변환본과 백업 사본을 디스크에 기록하고(`fsync`), Linux·macOS 에서는 그 폴더도 기록합니다(Windows 는 폴더를 따로 기록할 수 없어 NTFS 저널에 맡김). 그래서 정전이나 드라이브 분리 직후에 남은 파일이 비어 있을 가능성을 크게 줄이지만, 쓰기 캐시를 비우라는 요청을 지키지 않는 장치(일부 USB 드라이브 등)에서는 보장하지 못합니다. 기록하지 못하면 실패로 남기고 원본을 둡니다. 확정할 이름(`<이름>.mkv`)에 변환하는 동안 다른 파일이 생겼으면 덮어쓰지 않고 그 파일과 원본을 모두 둔 채 실패로 남깁니다. MKV 원본이 자기 이름을 변환본에 넘겨주는 경우만 교체합니다. 마지막 성공 시도에서 원본을 읽다 난 오류 줄이 있거나 그 확인을 끝내지 못한 파일은 `--delete-original` 이어도 원본을 지우지 않습니다(지우기 전의 엄격한 디코드 검사 포함, 아래).
 
 실패하거나 검증을 통과하지 못하면 임시 파일만 지우고 원본은 그대로 둡니다.
 
 ### 원본을 읽다 난 오류
 
-ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 인코딩을 끝내며 0 을 돌려줄 수 있습니다. 위 검증의 프레임 수 비교는 원본 헤더에 프레임 수가 있을 때만 하므로(MKV 는 보통 없음) 짧아진 출력이 검증을 통과할 수 있습니다. 그래서 변환본을 만든 **마지막 성공 시도**의 인코딩에서 ffmpeg 가 원본을 읽거나 디코딩하다 남긴 오류 줄(`-loglevel error`)이 하나라도 있거나, 그 줄을 끝까지 확인하지 못했으면 이렇게 합니다.
+ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 인코딩을 끝내며 0 을 돌려줄 수 있습니다. 위 검증의 프레임 수 비교는 원본 헤더에 프레임 수가 있을 때만 하므로(MKV 는 보통 없음) 짧아진 출력이 검증을 통과할 수 있습니다. 영상 트랙의 끝 시각 비교는 끝부분이 빠진 출력을 잡지만, 중간이 빠진 출력은 잡지 못합니다. 그래서 변환본을 만든 **마지막 성공 시도**의 인코딩에서 ffmpeg 가 원본을 읽거나 디코딩하다 남긴 오류 줄(`-loglevel error`)이 하나라도 있거나, 그 줄을 끝까지 확인하지 못했으면 이렇게 합니다.
 
 - 오류 줄은 av1batch 가 인코딩하는 동안 ffmpeg 의 출력에서 셉니다. 같은 내용이 그 파일 로그(`.av1batch/logs/`)에 남지만, 판정에 로그 파일을 다시 열지 않으므로 다른 프로그램이 로그를 열고 있거나 지워도 판정은 같습니다.
 - 변환이 중단됨: ffmpeg 의 출력을 읽다가 실패하면(파이프 읽기 오류) 그 인코딩 시도를 멈추고 ffmpeg 오류와 같은 실패로 칩니다. ffmpeg 를 끝내고, 그 시도의 임시 출력은 확정하지 않으며(다음 시도가 덮어쓰거나 실패로 끝나면 지움), 원본은 건드리지 않습니다. 화면과 로그에 `reading ffmpeg's messages failed` 를 남깁니다. 다음 시도(GPU 디코드 다음의 CPU 디코드, 자동 선택 NVENC 다음의 SVT)가 있으면 이어 가고, 모두 실패하면 `fail`(종료 코드 3)로 남긴 뒤 다음 파일로 넘어갑니다. 실패하는 것은 그 시도입니다. 다음 시도가 성공하면 그 파일은 다른 파일과 같이 처리됩니다: 성공한 시도의 변환본으로 원래의 삭제·백업을 하고, 다른 문제가 없으면 종료 코드는 0 입니다.
@@ -714,6 +736,8 @@ NVENC 공통 설정:
 - 원본 기록(`originals.tsv`)에 공유 폴더 경로로 적힌 백업 폴더가 실행 중에 잠깐 없다고 나오면(공유 자체는 응답하는 경우), `--delete-original` 실행에서 원본을 잃을 수 있습니다. 실행 중에는 공유 폴더 연결을 끊거나 공유 폴더를 옮기지 말고, 백업 폴더를 공유 경로로 둔 변환 폴더에는 `--delete-original` 을 쓰지 마세요. ([#59](https://github.com/djtutol/av1batch/issues/59))
 - 실행 중에 변환 폴더의 파일 이름을 바꾸면, Windows 의 8.3 짧은 이름(`LONGVI~1.MP4`)이 다른 파일로 넘어가 `--delete-original`·`--delete-dups` 가 보존해야 할 파일을 지울 수 있습니다. 실행 중에는 변환 폴더의 파일 이름을 바꾸지 마세요. ([#61](https://github.com/djtutol/av1batch/issues/61))
 - 원본 기록이 공유 경로로 적혀 있고 그 폴더를 읽지 못하는 경우, `--find-dups`·`--dry-run --delete-dups` 가 보여 주는 삭제 대상과 실제 `--delete-dups` 가 지우는 파일이 다를 수 있습니다. 경로를 드라이브 경로나 공유 경로 한 가지로만 쓰세요. ([#62](https://github.com/djtutol/av1batch/issues/62))
+- exFAT 드라이브(외장 디스크에 흔함)에서는 `--delete-original`(MKV 가 아닌 원본)과 `--delete-dups` 가 파일마다 실패하고, 원본과 변환본이 둘 다 남습니다. 백업 폴더가 exFAT 인 다른 드라이브면, 원본을 옮기다 끊긴 뒤 다음 실행이 계속 멈출 수 있습니다. 원본은 잃지 않습니다. exFAT 에서는 기본 실행을 쓰고, 백업 폴더는 NTFS 드라이브에 두세요. ([#72](https://github.com/djtutol/av1batch/issues/72))
+- 하위 폴더(`D:\Media\Trip`)를 먼저 기본 실행으로 변환한 뒤 상위 폴더(`D:\Media`)를 `--delete-original` 로 실행하면, `D:\Media\Trip_orig` 에 보관한 원본도 입력이 되어 변환되고 지워집니다(기본 실행이면 보관한 원본을 다시 변환합니다). 상위 폴더를 변환하기 전에 하위 폴더의 `_orig` 폴더를 변환 폴더 밖으로 옮기세요. ([#74](https://github.com/djtutol/av1batch/issues/74))
 - 실행 중에 다른 프로그램이 변환 중인 파일(원본이나 임시 출력 `<이름>.av1tmp.mkv`)을 바꾸면, 손상된 결과가 완료로 기록되거나(MKV 원본은 그 결과로 바뀜) 바뀐 다른 파일이 지워질 수 있습니다. 실행 중에는 변환 폴더의 영상을 다른 프로그램으로 덮어쓰거나 바꾸지 마세요. ([#65](https://github.com/djtutol/av1batch/issues/65))
 
 ## 문제 해결
@@ -721,6 +745,7 @@ NVENC 공통 설정:
 | 증상 | 원인과 해결 |
 |---|---|
 | 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |
+| `... is too old: av1batch needs ffmpeg 6.1 or newer` | 쓰는 ffmpeg 가 6.1 미만이라 모든 변환이 쓰는 `-enc_time_base:v demux` 를 받지 않음(전에는 인코더 확인은 통과하고 파일마다 `Invalid time base: demux` 로 실패). Windows 는 `winget install -e --id Gyan.FFmpeg`, Linux·WSL 은 BtbN 빌드를 받고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정. HDR 원본은 7.1 이상 |
 | `No usable AV1 encoder` | NVENC·SVT 모두 시험 인코딩 실패. 출력의 이유를 보고 `Fix:` 를 따름: libsvtav1 이 든 ffmpeg(Gyan full, BtbN)를 설치하고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정 |
 | `... has no av1_nvenc encoder` | `--encoder nvenc` 로 정했는데 쓰는 ffmpeg 에 NVENC AV1 이 없음. BtbN·Gyan 빌드로 바꾸고 `AV1BATCH_FFDIR` 지정, 또는 `--encoder` 를 빼서 자동 선택 |
 | 로그에 `Provided device doesn't support required NVENC features` 뒤 `retrying with libsvtav1` | NVENC 가 받지 않는 픽셀 형식(4:2:2·4:4:4)의 원본. 자동 선택이고 ffmpeg 에 `libsvtav1` 이 있으면 그 파일만 SVT 로 다시 인코딩하고, 출력은 4:2:0 이 됨(`note: source pixel format ...`). `libsvtav1` 이 없으면 FAIL 줄 아래 할 일을 알려 줌. `--encoder nvenc` 로 정했으면 대체 없이 `fail` 로 남으므로 `--retry-failed --encoder svt` 로 다시 시도 |

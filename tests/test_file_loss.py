@@ -206,13 +206,13 @@ class BackupCollision(Tmp):
         self.assertEqual(state_rows(self.root)[-1][:2], ["sample.mp4", "done"])
 
     def refuse_output_rename(self):
-        real = Path.rename
+        real = av1batch.rename_no_replace  # the output's rename to its name (a hard link and an unlink off Windows)
 
         def refuse_final(path, target):
             if Path(target) == self.root / "sample.mkv":
                 raise PermissionError(13, "output in use")
             return real(path, target)
-        return mock.patch.object(Path, "rename", refuse_final)
+        return mock.patch.object(av1batch, "rename_no_replace", refuse_final)
 
     def test_failed_output_rename_puts_original_back_then_retry(self):
         # the original was already in the backup when publishing the output failed: it goes back to

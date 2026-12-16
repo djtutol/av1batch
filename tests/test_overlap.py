@@ -246,10 +246,10 @@ class BackupIsRecorded(InProcess):
     def refuse(self, rename=True, unlink=True, restore=False):
         """The temp output held open by another process (WinError 32): its rename to the output name, its removal, and
         (restore) the original's move back fail."""
-        real_rename, real_unlink, real_move = Path.rename, Path.unlink, av1batch.move_to_backup
+        real_rename, real_unlink, real_move = av1batch.rename_no_replace, Path.unlink, av1batch.move_to_backup
         busy = lambda p: PermissionError(13, "The process cannot access the file because it is being used", str(p))
 
-        def rename_(path, target):
+        def rename_(path, target):  # the output's rename to its name (a hard link and an unlink off Windows)
             if rename and str(path).endswith(av1batch.TMP_SUFFIX):
                 raise busy(path)
             return real_rename(path, target)
@@ -263,7 +263,7 @@ class BackupIsRecorded(InProcess):
             if restore and Path(dst) == self.src:
                 raise busy(dst)
             return real_move(src, dst)
-        return mock.patch.object(Path, "rename", rename_), mock.patch.object(Path, "unlink", unlink_), \
+        return mock.patch.object(av1batch, "rename_no_replace", rename_), mock.patch.object(Path, "unlink", unlink_), \
             mock.patch.object(av1batch, "move_to_backup", move)
 
     def test_output_rename_and_removal_refused_puts_the_original_back(self):
@@ -403,14 +403,14 @@ class MoveIsSettled(InProcess):
 
     def test_interrupt_just_before_the_output_rename(self):
         """Blocker 2: the original has moved; the interrupt comes as the temp output takes its name."""
-        real = Path.rename
+        real = av1batch.rename_no_replace
         fire, fired = self.once(lambda p: str(p).endswith(av1batch.TMP_SUFFIX))
 
         def rename(p, target):
             if fire(p):
                 raise KeyboardInterrupt
             return real(p, target)
-        with mock.patch.object(Path, "rename", rename):
+        with mock.patch.object(av1batch, "rename_no_replace", rename):
             self.interrupt()
         self.assertTrue(fired)
         self.settled()
@@ -488,13 +488,13 @@ class MoveIsSettled(InProcess):
         records it."""
         self.backup = self.root / "BK" / "a.mp4"
         patch, release = self.byte_lock(refuse_back=True)
-        real_rename, real_open = Path.rename, os.open
+        real_rename, real_open = av1batch.rename_no_replace, os.open
 
         def rename(p, target):
             if str(p).endswith(av1batch.TMP_SUFFIX):
                 raise PermissionError(13, "The process cannot access the file because it is being used", str(p))
             return real_rename(p, target)
-        with patch, mock.patch.object(Path, "rename", rename):
+        with patch, mock.patch.object(av1batch, "rename_no_replace", rename):
             self.assertEqual(self.convert("--backup-dir", self.root / "BK"), av1batch.FAILED_EXIT, self.out)
         release()
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)

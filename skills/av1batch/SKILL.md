@@ -9,6 +9,10 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 
 - Video files of 1,000,000 bytes or less are left out; the dry run and the `Result:` line say how many (`--try` converts one of any size). During the run, HEVC files are skipped unless `--skip-codec` says otherwise.
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves or deletes the original.
+  It also fails an output whose video track ends before the source's length (`output video ends early`), or whose source changed its picture size partway (`picture size changes partway`): the original stays.
+  Under `--delete-original`, an MKV or TS source without a frame count in its header has its frames counted by the strict check below and compared with the output's.
+- Only `.mp4 .m4v .mov .mkv .avi .wmv .flv .ts .m2ts .mpg .mpeg .webm` are converted; other extensions (`.mts`, `.vob`, `.3gp`, ...) are skipped without a word: tell the user.
+- A source with more than one video track (covers not counted) is not converted, since only one track would be kept: every run says `skip: N video tracks: ...` and counts it in the `Result:` line.
 - A file whose last successful encode gave errors from reading the source (a damaged or cut-short file), or could not be checked for them, is still converted.
   Its original is not deleted or replaced, even with `--delete-original` (a VR original goes to `<root>_orig` unless `--delete-vr-original` is given).
   Under `--delete-original` it stays at its own path (`original=source`): `--collect-vr` does not move that original or its output, and `--delete-dups` does not delete them.
@@ -89,6 +93,7 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 1. Script: `scripts/av1batch.py` in the folder of this `SKILL.md`, for every install (plugin, link, or a copy of this folder alone). If `$AV1BATCH_SCRIPT` is set, use that path instead (an older setup; it may name the repository's root `av1batch.py`, which runs the same script).
 2. Python: the commands here say `python3`. Use the Python command that works: on Windows try `python`, then `py -3`.
 3. Encoder: run `python3 <script> --check-encoder` once (about a second, no video read). It prints `auto picks: nvenc|svt`, or a `Fix:` line with exit code 1 when neither encoder works. Leave `--encoder` out of every run unless the user asks for one.
+   An ffmpeg before 6.1 gives `is too old: av1batch needs ffmpeg 6.1 or newer` (exit code 1), and every run stops the same way: read `references/setup.md`.
 
 If Python, ffmpeg or an encoder is missing, or the user asks about encoders or GPUs, read `references/setup.md`.
 
@@ -127,6 +132,9 @@ These hold for every request, whether or not a reference file was read.
     An original it deletes is decoded on the CPU to check for such errors (slower than GPU decode for 4K 10-bit HEVC), then once more with `-err_detect explode` before it is deleted.
     That second decode takes more time (on synthetic 1080p files, 45-73% of an NVENC encode's time, 4.5-11% of an SVT encode's).
     Damage neither decode gives an error line for is not caught. Say so when asking for the confirmation.
+    In the same question, say that the conversion is lossy (each output loses a little quality; a deleted original cannot be brought back) and what an output does not keep:
+    Dolby Vision and HDR10+, HDR10 mastering data with ffmpeg before 7.1, transparency (alpha), interlacing (not deinterlaced), data tracks (timecode, GPS) and closed captions,
+    depth above 10 bits, 4:2:2 or 4:4:4 colour (made 4:2:0), and RGB colours. Ask whether their videos have any of these, and suggest keeping those originals.
   - `--delete-vr-original`: together with `--delete-original`, deletes VR originals too. On its own it deletes nothing.
   - `--delete-dups`: deletes duplicate copies at run start.
   A run with either option prints a block starting `WARNING: this run deletes files.` (what it deletes, that it cannot be undone, the checks to do first) and goes on without asking: the block is no confirmation, so ask before adding the option.
@@ -194,7 +202,8 @@ Report back in the user's language.
    - where the originals are (`originals:` deleted, kept in the backup folder, left in place for errors reading the source, or moved to the archive);
    - each drive's free-space change: `expected` is computed from file sizes, `observed` is measured and includes any other writes. Say "not available" where the log does, and do not add numbers from earlier runs.
 3. With the default backup on the same drive, the drive has less free space after converting; say so plainly.
-4. Then list anything the user should check. VR originals are kept in `<root>_orig`, or on the archive drive given with `--archive-dir`; the user may want to check playback before deleting them.
+4. Then list anything the user should check. Files with a `skip: N video tracks` line were not converted (their originals are untouched).
+   `output video ends early` and `picture size changes partway` failures keep the original as it was. VR originals are kept in `<root>_orig`, or on the archive drive given with `--archive-dir`; the user may want to check playback before deleting them.
    Files with a `note: source pixel format ... is not 4:2:0` line were made 4:2:0 (less colour detail): the note comes after the file's `done:` line (`--try`: after its `output:` line). Their originals are kept unless `--delete-original` was given.
 5. Files with a `note: errors reading the source` line (after `done:`; `--try`: after `output:`), and those a run lists at its start as converted in earlier runs from a source with errors reading it:
    - give the output path and where the original is (its `original:` line; under `--delete-original` it stays at its own path);

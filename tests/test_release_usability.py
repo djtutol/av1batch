@@ -20,10 +20,13 @@ STATUS_PY = Path(__file__).resolve().parents[1] / "claude-plugin" / "av1-progres
 
 
 class FakeFFmpeg:
-    """subprocess.run stand-in: lists the given encoders and answers test encodes as told."""
+    """subprocess.run stand-in: lists the given encoders and answers test encodes as told. old: an ffmpeg before 6.1,
+    which refuses -enc_time_base:v demux (every command that has it fails as ffmpeg 6.0 does), as version."""
 
-    def __init__(self, listed=("av1_nvenc", "libsvtav1"), works=("av1_nvenc", "libsvtav1"), dav1d=True):
+    def __init__(self, listed=("av1_nvenc", "libsvtav1"), works=("av1_nvenc", "libsvtav1"), dav1d=True, old=False,
+                 version="n9.1"):
         self.listed, self.works, self.dav1d, self.tests = set(listed), set(works), dav1d, []
+        self.old, self.version = old, version
 
     def __call__(self, cmd, *a, **kw):
         if "-encoders" in cmd:
@@ -31,6 +34,13 @@ class FakeFFmpeg:
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         if "-decoders" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=" V....D libdav1d  x\n" if self.dav1d else "", stderr="")
+        if "-version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"ffmpeg version {self.version} Copyright (c)\n", stderr="")
+        if self.old and "-enc_time_base:v" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=(
+                "[Eval @ 0x1] Undefined constant or missing '(' in 'demux'\n[vost#0:0 @ 0x2] Invalid time base: demux\n"))
+        if "lavfi" in cmd and "-c:v" not in cmd:  # the check of what conversions need (ffmpeg_too_old)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "lavfi" in cmd:
             enc = cmd[cmd.index("-c:v") + 1]
             self.tests.append(enc)

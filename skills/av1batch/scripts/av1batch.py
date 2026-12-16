@@ -6,7 +6,7 @@ duration, audio count, size ratio) -> move original to backup dir (or delete
 with --delete-original) -> rename result to <name>.mkv (mtime preserved).
 Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
 """
-import argparse, atexit, base64, collections, hashlib, json, ntpath, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, atexit, base64, collections, errno, hashlib, json, ntpath, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
 try:
     import fcntl
 except ImportError:  # Windows
@@ -62,11 +62,39 @@ def probe(path):
         return None
 
 
+def video_streams(info):
+    """The video streams of a probe that are not cover pictures (attached_pic)."""
+    return [s for s in info.get("streams", [])
+            if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")]
+
+
 def main_video(info):
-    for s in info.get("streams", []):
-        if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic"):
-            return s
-    return None
+    """The first video stream that is not a cover picture: the one a conversion encodes; None when there is none."""
+    videos = video_streams(info)
+    return videos[0] if videos else None
+
+
+def multi_video_note(n):
+    """Why a source with n video streams (covers not counted) is not converted: a conversion keeps one video stream,
+    and the others would be lost with the original (a dashcam's front and rear cameras, multi-angle MKVs, a TS with
+    several programmes)."""
+    return (f"{n} video tracks: av1batch converts one video track only, so the others would be lost; the file is left "
+            "as it is (not converted, original untouched)")
+
+
+def video_end(info, vs):
+    """Where video stream vs of probe info ends, in seconds, by the stream itself (not the container, which an audio
+    track that goes on longer makes longer): the DURATION tag ffmpeg's MKV muxer writes for each track, else the
+    stream's duration. None when neither is given (only stand-ins in the tests leave both out of an output)."""
+    tag = next((v for k, v in (vs.get("tags") or {}).items() if k.upper() == "DURATION"), None)
+    m = re.fullmatch(r"(\d+):(\d\d):(\d\d(?:\.\d+)?)", str(tag or "").strip())
+    if m:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    try:
+        d = float(vs.get("duration"))
+        return d if d > 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def duration(info, vs):
@@ -622,6 +650,77 @@ def same_file(a, b):
         return False
 
 
+def sync_fd(fd):
+    """Have the data and size of open file fd written to the disk itself, not left in the system's cache: on macOS
+    F_FULLFSYNC (its fsync leaves the drive's own cache), else os.fsync (FlushFileBuffers on Windows). Raises OSError
+    when it fails: the file may not be whole on the disk then."""
+    full = getattr(fcntl, "F_FULLFSYNC", None) if fcntl else None
+    if full is not None:
+        try:
+            fcntl.fcntl(fd, full)
+            return
+        except OSError:
+            pass  # a file system without it: fsync below
+    os.fsync(fd)
+
+
+def sync_file(path):
+    """sync_fd for the file at path (opened for writing: Windows flushes only a handle that may write)."""
+    fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    try:
+        sync_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_folder(path):
+    """Have the names in folder path (a file renamed, linked or created there) written to the disk, on Linux and macOS.
+    Windows cannot open a folder for this (NTFS keeps its names in its own journal): nothing is done there. A file
+    system that refuses it is passed over too: the file's own data is synced apart (sync_file)."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def rename_no_replace(src, dst):
+    """Give file src the name dst, never over a file at dst: raises FileExistsError when a file is there (however late
+    it came: both are left as they are), or another OSError. On Windows a rename never replaces. Elsewhere a rename
+    does, so a hard link is made and then src removed; on a file system without hard links (exFAT, FAT, some network
+    shares) dst is looked at, then renamed to: a file put at dst in that instant would be replaced. When src cannot be
+    removed after the link, the link is removed again and the error goes on."""
+    if os.name == "nt":
+        Path(src).rename(dst)
+        return
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise
+    except OSError as e:
+        if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EMLINK, errno.ENOSYS):
+            raise
+        if os.path.lexists(dst):
+            raise FileExistsError(errno.EEXIST, "File exists", str(dst))
+        os.rename(src, dst)
+        return
+    try:
+        os.unlink(src)
+    except OSError:
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        raise
+
+
 def file_id(st):
     """Identity of a file from its stat: the same file object (NTFS/exFAT file ID, inode) unchanged."""
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
@@ -1033,6 +1132,37 @@ HWDEC_FALLBACK = re.compile(r"\[h264 @ (0x)?[0-9a-fA-F]+\] (Hardware is lacking 
 # One process-wide record per log path: only one encode at a time is supported (the files of a run are converted one
 # after another). Two encodes to the same log at once, from two threads, would read each other's record (#35)
 SOURCE_ERRORS = {}
+# str(log) -> the frame count of the last progress line (frame=) ffmpeg wrote in the last run written to that log
+FRAMES = {}
+# str(log) -> the picture sizes (w, h) ffmpeg set its video filter graph up for in the last run written to that log, in
+# order, from ffmpeg's report (FFREPORT, run_ffmpeg). Missing when there is no report (a stand-in, not ffmpeg).
+# ffmpeg sets the graph up from the first frame and, when a later frame has another size, sets it up again and scales
+# every frame to the first size: a source that goes from 720x480 to 1920x1080 partway becomes 720x480 throughout
+FRAME_SIZES = {}
+# the report's lines that give a size: the filter graph's input as it is set up (verbose, ffmpeg 6.1 and later), and
+# the line that says why it is set up again (info, ffmpeg 7.0 and later)
+REPORT_SIZE = re.compile(r"input from stream \d+:\d+ @ [^\]]*\] w:(\d+) h:(\d+) "
+                         r"|Reconfiguring filter graph because video parameters changed to .*?, (\d+)x(\d+)")
+REPORT_LEVEL = 40  # verbose: the level of the graph-input line above
+REPORT_NAME = "ffreport.log"  # in a temp folder of its own (run_ffmpeg): an ASCII name, as FFREPORT wants
+
+
+def report_sizes(text):
+    """The picture sizes (w, h) in the text of an ffmpeg report, in order (REPORT_SIZE)."""
+    sizes = []
+    for m in REPORT_SIZE.finditer(text):
+        w, h = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+        sizes.append((int(w), int(h)))
+    return sizes
+
+
+def size_change(log):
+    """Why the last run written to log is not taken (the picture size changed partway: FRAME_SIZES), or None."""
+    sizes = list(dict.fromkeys(FRAME_SIZES.get(str(log)) or []))
+    if len(sizes) < 2:
+        return None
+    return (f"picture size changes partway ({' -> '.join(f'{w}x{h}' for w, h in sizes)}): the output would keep the "
+            "first size throughout")
 
 
 def count_source_error(seen, line):
@@ -1114,19 +1244,39 @@ def kept_output_path(src):
     return None
 
 
-def check_output(args, info, vs, tmp):
-    """Why the encoded tmp does not match the source, or None if it does."""
+def frames_problem(src_frames, tmp, oindex, what="src"):
+    """Why the output tmp (its video stream oindex) does not hold src_frames frames, give or take 1% (at least 2), or
+    None. The output's packets are counted, reading the whole file."""
+    out_frames = packet_count(tmp, oindex)
+    if not out_frames or abs(out_frames - src_frames) > max(2, src_frames * 0.01):
+        return f"frame count mismatch {what}={src_frames} out={out_frames}"
+    return None
+
+
+def check_output(args, info, vs, tmp, log=None):
+    """Why the encoded tmp does not match the source, or None if it does. log: the encode's log, whose run_ffmpeg
+    record says whether the picture size changed during the encode (size_change)."""
     oinfo = probe(tmp)
     ovs = main_video(oinfo) if oinfo else None
     d_src, d_out = duration(info, vs), duration(oinfo, ovs) if ovs else None
+    tol = max(1.0, d_src * 0.005) if d_src else None
+    v_end = video_end(oinfo, ovs) if ovs else None
     n_of = lambda inf, t: sum(1 for s in inf["streams"] if s.get("codec_type") == t)
     n_pics = lambda inf: sum(1 for s in inf["streams"] if s.get("disposition", {}).get("attached_pic"))
     deep = lambda s: any(b in s.get("pix_fmt", "") for b in ("10", "12"))  # more than 8 bits
     problem = None
     if not ovs or ovs.get("codec_name") != "av1":
         problem = "output has no AV1 video"
-    elif d_src and (not d_out or abs(d_out - d_src) > max(1.0, d_src * 0.005)):
+    elif log is not None and size_change(log):
+        problem = size_change(log)
+    elif len(video_streams(oinfo)) != len(video_streams(info)):
+        problem = f"video stream count differs src={len(video_streams(info))} out={len(video_streams(oinfo))}"
+    elif d_src and (not d_out or abs(d_out - d_src) > tol):
         problem = f"duration mismatch src={d_src:.1f}s out={d_out or 0:.1f}s"
+    elif d_src and v_end is not None and v_end < d_src - tol:
+        # the container's length is the longest track's: an output whose video stops early (the source's video moved
+        # to another stream partway, as a TS whose video PID changes) still has the full length from its audio
+        problem = f"output video ends early: src={d_src:.1f}s, output video {v_end:.1f}s"
     elif n_of(oinfo, "audio") != n_of(info, "audio"):
         problem = "audio stream count differs"
     elif n_of(oinfo, "subtitle") != n_of(info, "subtitle"):
@@ -1140,10 +1290,8 @@ def check_output(args, info, vs, tmp):
                    f" -> {ovs.get('color_transfer')}/{ovs.get('color_primaries')}")
     else:
         src_frames = int(vs["nb_frames"]) if str(vs.get("nb_frames", "")).isdigit() else None
-        out_frames = packet_count(tmp, ovs["index"]) if src_frames else None
-        if src_frames and (not out_frames or abs(out_frames - src_frames) > max(2, src_frames * 0.01)):
-            problem = f"frame count mismatch src={src_frames} out={out_frames}"
-        else:
+        problem = frames_problem(src_frames, tmp, ovs["index"]) if src_frames else None
+        if not problem:
             problem = decode_errors(tmp, d_out or d_src or 0, args.encoder == "nvenc" and not args.no_hwdec)
     return problem
 
@@ -1192,6 +1340,9 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
     if vs.get("codec_name") == "av1":
         say("    already AV1: nothing to convert")
         return 0
+    if len(video_streams(info)) > 1:
+        say(f"    not converted: {multi_video_note(len(video_streams(info)))}; a folder run leaves it as it is too")
+        return 0
     amount = lambda n: f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
     say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, {amount(src.stat().st_size)}")
     if dry:
@@ -1226,7 +1377,7 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
             return 130
     secs = time.time() - t0
     try:
-        problem = f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists() else check_output(args, info, vs, tmp)
+        problem = f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists() else check_output(args, info, vs, tmp, log)
     except KeyboardInterrupt:  # during the output check (test decode, frame count)
         tmp.unlink(missing_ok=True)
         final.unlink(missing_ok=True)
@@ -1294,11 +1445,38 @@ def run_ffmpeg(cmd, logfile):
     """Run ffmpeg, mirror its stats line on the terminal, keep stderr in logfile.
     Kill it when its frame count has not moved for STALL_SECS. When reading its stderr fails, it is ended too and the
     encode counts as failed: the exit code returned is never 0 then (#35). Writing the log or the terminal failing is
-    not that: ffmpeg is ended and the error goes on, as before #35 (#42)."""
+    not that: ffmpeg is ended and the error goes on, as before #35 (#42).
+    ffmpeg also writes a report (FFREPORT) at verbose level into a temp folder of its own, its working folder, which is
+    removed after: the sizes the picture was set up for are read from it (FRAME_SIZES). The command's own messages stay
+    at the level it gives, so the lines counted as errors are the same."""
     seen = SOURCE_ERRORS[str(logfile)] = [0, "", False]  # filled from the stderr read below
+    FRAMES.pop(str(logfile), None)
+    FRAME_SIZES.pop(str(logfile), None)
+    report_dir = tempfile.mkdtemp(prefix="av1batch-report-")
+    try:
+        rc = _run_ffmpeg(cmd, logfile, seen, report_dir)
+        try:
+            text = (Path(report_dir) / REPORT_NAME).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = None  # no report: a stand-in for ffmpeg
+        if text is not None:
+            FRAME_SIZES[str(logfile)] = report_sizes(text)
+            if size_change(logfile):
+                with open(logfile, "ab") as log:
+                    log.write(f"\nav1batch: {size_change(logfile)}\n".encode())
+        return rc
+    finally:
+        shutil.rmtree(report_dir, ignore_errors=True)
+
+
+def _run_ffmpeg(cmd, logfile, seen, report_dir):
+    """run_ffmpeg's run of ffmpeg itself, with report_dir as its working folder and its report there."""
+    # a relative path to ffmpeg would be taken from the working folder given below
+    exe = os.path.abspath(cmd[0]) if os.path.dirname(str(cmd[0])) else cmd[0]
+    env = {**os.environ, "FFREPORT": f"file={REPORT_NAME}:level={REPORT_LEVEL}"}
     with open(logfile, "wb") as log:
         log.write((" ".join(cmd) + "\n\n").encode())
-        p = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+        p = subprocess.Popen([exe, *cmd[1:]], stderr=subprocess.PIPE, cwd=report_dir, env=env)
         progress = {"frame": None, "at": time.monotonic()}
         stalled = threading.Event()
 
@@ -1337,6 +1515,8 @@ def run_ffmpeg(cmd, logfile):
                     line = buf.decode(errors="replace").strip()
                     count_source_error(seen, line)
                     m = re.match(r"frame=\s*(\d+)", line)
+                    if m:
+                        FRAMES[str(logfile)] = int(m.group(1))
                     if m and m.group(1) != progress["frame"]:
                         progress.update(frame=m.group(1), at=time.monotonic())
                     if line.startswith("frame=") or "time=" in line:
@@ -1344,7 +1524,11 @@ def run_ffmpeg(cmd, logfile):
                     buf = b""
                 else:
                     buf += ch
-            count_source_error(seen, buf.decode(errors="replace").strip())  # a last line with no line end
+            last = buf.decode(errors="replace").strip()  # a last line with no line end
+            count_source_error(seen, last)
+            m = re.match(r"frame=\s*(\d+)", last)
+            if m:
+                FRAMES[str(logfile)] = int(m.group(1))
             seen[2] = True
         except KeyboardInterrupt:
             # stop ffmpeg before the caller removes its partial output. Windows cannot send a child SIGINT
@@ -1567,6 +1751,7 @@ def move_to_backup(src, dst):
     except OSError:  # another volume, or no hard links on this file system: copy below
         pass
     else:
+        sync_folder(dst.parent)  # the new name on the disk before the old one goes
         linked = lambda: file_id(os.stat(dst))[:2] == src_id[:2]
         if not remove_verified(src, src_id, also=linked):
             if linked():
@@ -1592,6 +1777,10 @@ def move_to_backup(src, dst):
                 raise OSError(f"{dst} was replaced while the backup copy was made; {src} left in place")
             if os.fstat(fo.fileno()).st_size != src_id[2]:
                 raise OSError(f"backup copy of {src} is incomplete")
+            # the copy on the disk itself before the original is removed: a power cut or a drive pulled out just
+            # after must not leave an empty or partial copy as the only one
+            sync_fd(fo.fileno())
+        sync_folder(dst.parent)
         if not remove_verified(src, src_id, also=is_made):
             raise OSError(f"{src} or its backup copy changed meanwhile; both left in place")
     except BaseException:
@@ -1779,8 +1968,15 @@ SETTLE_STOP = {  # why a run stops at a move it cannot settle (settle_move), and
 ENCODERS = {"nvenc": "av1_nvenc", "svt": "libsvtav1"}
 # a short real encode of a generated test picture: no video file is read. 320x240 is above the
 # smallest size every encoder takes. A build can list av1_nvenc while the driver or GPU cannot run it.
-PROBE_ARGS = {"nvenc": ["-c:v", "av1_nvenc", "-preset", "p1"], "svt": ["-c:v", "libsvtav1", "-preset", "12"]}
+# -enc_time_base:v demux as every conversion has it (build_cmd): ffmpeg before 6.1 encodes the test picture without it,
+# then fails every file with it
+PROBE_ARGS = {"nvenc": ["-c:v", "av1_nvenc", "-preset", "p1", "-enc_time_base:v", "demux"],
+              "svt": ["-c:v", "libsvtav1", "-preset", "12", "-enc_time_base:v", "demux"]}
 PROBE_TIMEOUT = 60
+MIN_FFMPEG = "6.1"
+FIX_OLD = (f"install ffmpeg {MIN_FFMPEG} or newer (7.1 or newer for HDR sources; Windows: winget install -e --id "
+           "Gyan.FFmpeg; Linux/WSL: a BtbN FFmpeg-Builds release, as the distribution's ffmpeg is often older; macOS: "
+           "brew install ffmpeg) and point AV1BATCH_FFDIR at its folder if it is not on PATH")
 FIX_NVENC = ("update the NVIDIA driver (AV1 NVENC needs an RTX 40 series or newer GPU), "
              "or use the CPU encoder with --encoder svt")
 FIX_NONE = ("install an ffmpeg build with libsvtav1 (Windows: winget install -e --id Gyan.FFmpeg; "
@@ -1794,6 +1990,35 @@ def ffmpeg_list(kind):
         return subprocess.run([FFMPEG, "-hide_banner", kind], capture_output=True, **TEXT).stdout or ""
     except OSError:
         return ""
+
+
+def ffmpeg_version():
+    """ffmpeg's version as its first -version line gives it ('6.0-essentials_build-www.gyan.dev', 'n7.1', ...); ''
+    when it cannot be read."""
+    try:
+        out = subprocess.run([FFMPEG, "-hide_banner", "-version"], capture_output=True, **TEXT, timeout=PROBE_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    m = re.match(r"\S+ version (\S+)", (out.stdout or "").strip())
+    return m.group(1) if m else ""
+
+
+def ffmpeg_too_old():
+    """What to say when this ffmpeg is older than MIN_FFMPEG, or None. Tested by what conversions need, not by the
+    version number (a build from git has none): a one-frame encode of a test picture with -enc_time_base:v demux, which
+    ffmpeg before 6.1 refuses ('Invalid time base: demux'). Any other failure (ffmpeg cannot be run, a build without
+    lavfi) is left to the encoder checks, which say it."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+           "testsrc2=size=64x64:rate=25:duration=0.04", "-enc_time_base:v", "demux", "-f", "null", "-"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, **TEXT, timeout=PROBE_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode == 0 or "invalid time base" not in (r.stderr or "").lower():
+        return None
+    ver = ffmpeg_version()
+    return (f"{FFMPEG}{f' (version {ver})' if ver else ''} is too old: av1batch needs ffmpeg {MIN_FFMPEG} or newer "
+            f"(it refuses -enc_time_base:v demux, which every conversion uses). Fix: {FIX_OLD}.")
 
 
 def probe_encoder(name):
@@ -1818,6 +2043,9 @@ def choose_encoder(choice, test=True):
     (report-only commands) it goes by the build's encoder list, without encoding. Exits with what to do
     when no usable encoder is found."""
     listed = ffmpeg_list("-encoders")
+    old = ffmpeg_too_old() if listed else None
+    if old:  # every file would fail
+        sys.exit(old)
     has = {k: f" {v} " in listed for k, v in ENCODERS.items()}
     if choice != "auto":
         if not has[choice]:  # else every file would be recorded as failed
@@ -1871,7 +2099,12 @@ def chroma_note(vs):
 def check_encoders():
     """--check-encoder: test both encoders, say which one a run picks and why, and what to do."""
     listed = ffmpeg_list("-encoders")
-    print(f"ffmpeg: {FFMPEG}" + ("" if listed else "  (cannot be run)"))
+    ver = ffmpeg_version() if listed else ""
+    print(f"ffmpeg: {FFMPEG}" + (f"  (version {ver})" if ver else "") + ("" if listed else "  (cannot be run)"))
+    old = ffmpeg_too_old() if listed else None
+    if old:
+        print(old)
+        return 1
     works = {}
     for name, enc in ENCODERS.items():
         if f" {enc} " not in listed:
@@ -3012,8 +3245,9 @@ def main():
                     why, moved = f"backup move failed: {e}", False
                 if why is None:
                     try:
-                        tmp.rename(final)
+                        rename_no_replace(tmp, final)  # never over a file that took the name meanwhile
                         output_at_final = True
+                        sync_folder(final.parent)
                     except OSError as e:
                         why = f"output rename failed: {e}"  # the original goes back
                 if why is None:
@@ -3035,6 +3269,7 @@ def main():
                 raise
 
     converted = 0
+    multi_video = 0  # this run's files left as they are for more than one video track
     source_errors_done = 0  # this run's files converted from a source that gave errors while it was read
     unchecked_done = 0  # this run's files converted whose encode could not be checked for such errors
     prev = None
@@ -3073,6 +3308,11 @@ def main():
         if vs.get("codec_name") in skip_codecs:
             say(f"    skip: codec {vs.get('codec_name')} excluded by --skip-codec")
             counts["skip"] += 1
+            continue
+        if len(video_streams(info)) > 1:  # no row: every run says it again, and it is converted once that is supported
+            say(f"    skip: {multi_video_note(len(video_streams(info)))}")
+            counts["skip"] += 1
+            multi_video += 1
             continue
         final = src.with_suffix(".mkv")
         if final != src and final.exists():
@@ -3156,7 +3396,7 @@ def main():
         written = file_state(tmp)
         out_size = written[2] if written else 0
         try:
-            problem = check_output(file_args, info, vs, tmp)
+            problem = check_output(file_args, info, vs, tmp, used_log)
         except KeyboardInterrupt:  # during the output check (test decode, frame count)
             discard(tmp)
             say("\nInterrupted. Partial output removed; re-run to resume.")
@@ -3201,6 +3441,20 @@ def main():
                 checked = False  # failed without an error line: not known to be sound
             else:
                 check_rc = None  # the note tells only that case apart from messages not all read
+            # the strict check decodes the whole video stream: its frame count checks an output whose source header
+            # gives none (MKV, TS), and its picture sizes a change the encode did not show
+            problem = size_change(err_log)
+            check_frames = FRAMES.get(str(err_log))
+            if not problem and check_frames and not n_err and checked and check_rc is None \
+                    and not str(vs.get("nb_frames", "")).isdigit():
+                ovs = main_video(probe(tmp) or {})
+                problem = frames_problem(check_frames, tmp, ovs["index"], "strict check") if ovs \
+                    else "output has no AV1 video"
+            if problem:
+                discard(tmp)
+                say(f"    FAIL verify: {problem}")
+                outcome(rel, "fail", size, out_size, secs, problem)
+                continue
         # the output's bytes, so --delete-dups can later tell it from another file of its name and size; read while
         # the output is still the file written and checked (#57: another run could empty it during the strict check).
         # Read last here: from now on only the commit below (a rename) comes before it takes the original's place
@@ -3222,15 +3476,40 @@ def main():
         flagged = n_err > 0 or not checked
         why_kept = "errors reading the source" + ("" if n_err else " could not be checked")
         keep = delete and flagged
+        reserved = False  # final is an empty file made for the output (kept_output_path)
         if keep and final == src:  # an MKV source: the output must not take its name
-            final = kept_output_path(src)
+            final, reserved = kept_output_path(src), True
             if final is None:  # the temp output is a leftover that the next run removes
                 say(f"    FAIL: no free output name beside {src} (its original is kept: {why_kept})")
                 outcome(rel, "fail", size, out_size, secs, f"no free output name; {why_kept}")
                 continue
+        try:  # on the disk itself before it takes the original's place, or the original is deleted or moved
+            sync_file(tmp)
+        except OSError as e:
+            discard(tmp)
+            if reserved:
+                discard(final)
+            say(f"    FAIL: cannot write the output to the disk ({e}); original kept")
+            outcome(rel, "fail", size, out_size, secs, f"output not synced to disk: {e}")
+            continue
         if delete:
-            # commit the output first, so a crash here never loses both files
-            os.replace(tmp, final)
+            # commit the output first, so a crash here never loses both files. Only an MKV source's own name, or the
+            # empty file reserved for it above, is written over: a file that took the name meanwhile is kept
+            try:
+                if final == src or reserved:
+                    os.replace(tmp, final)
+                else:
+                    rename_no_replace(tmp, final)
+                sync_folder(final.parent)
+            except OSError as e:
+                discard(tmp)
+                if reserved:
+                    discard(final)
+                why = (f"{final.name} appeared while converting; it and the original are kept"
+                       if isinstance(e, FileExistsError) else f"output rename failed: {e}; original kept")
+                say(f"    FAIL: {why}")
+                outcome(rel, "fail", size, out_size, secs, why)
+                continue
             if final != src and not keep:
                 if file_state(final) != checked_state:  # replaced in the instant before: the original is kept
                     say(f"    FAIL: {CHANGED}; {final} is not the output checked")
@@ -3316,6 +3595,8 @@ def main():
            if k else []) \
         + ([f"{m} converted in earlier runs from a source with errors reading it, listed at the start"] if m else []) \
         + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else []) \
+        + ([f"{multi_video} with more than one video track left as {'they are' if multi_video != 1 else 'it is'}"]
+           if multi_video else []) \
         + ([f"VR collect skipped: {held_says}"] if collect_skip else []) \
         + ([f"delete-dups skipped: {held_says}"] if dups_skip else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"

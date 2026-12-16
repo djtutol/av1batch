@@ -4,6 +4,25 @@
 
 av1batch converts videos to AV1 (`.mkv`) to save disk space. Try one file you pick first; if you like the result, convert the whole folder. It checks every output before it touches an original, and by default it never deletes one.
 
+## Before you start
+
+- **The conversion is lossy.** Each video is encoded again, so the output has a little less quality than the original, and an original that is deleted cannot be brought back. A default run keeps every original in `<folder>_orig`.
+- **Check your players.** Some older TVs, phones, set-top boxes and players cannot play AV1 or MKV. Play a `--try` output on the devices you use first.
+- **ffmpeg 6.1 or later** is needed; for HDR sources, 7.1 or later (before 7.1 the HDR10 mastering data is lost). A distribution's ffmpeg is often older (Ubuntu 22.04 has 4.4, Debian 12 has 5.1): use a build from [Linux, WSL and macOS](#linux-wsl-and-macos). With an ffmpeg before 6.1, av1batch stops at the start and says which version it needs.
+- **It takes time.** A whole collection can take hours to days. A stopped run resumes where it left off when run again.
+- **File types**: `.mp4` `.m4v` `.mov` `.mkv` `.avi` `.wmv` `.flv` `.ts` `.m2ts` `.mpg` `.mpeg` `.webm`. Other extensions (`.mts`, `.vob`, `.3gp` and so on) are skipped without a word.
+- **Not kept, or changed**, mostly without a word from av1batch: do not delete originals that have them ([#73](https://github.com/djtutol/av1batch/issues/73)).
+  - Dolby Vision and HDR10+ dynamic metadata
+  - with ffmpeg before 7.1: HDR10 mastering data (MaxCLL and the like)
+  - transparency (alpha)
+  - interlacing: nothing is deinterlaced, so moving parts can show combing
+  - data tracks (timecode, GPS) and closed captions (CEA-608/708)
+  - 12-bit and deeper become 10-bit; 4:2:2 and 4:4:4 become 4:2:0
+  - the colours of an RGB source (they can shift in HD and above)
+  - A file with more than one video track (a dashcam's front and rear cameras, multi-angle video) is not converted: it is skipped, and every run says so (`skip: N video tracks: ...`, counted in the `Result:` line).
+- **What is checked before an original goes**: the output's codec, its video track count, its length, the end of its video track itself (not only the container, which an audio track that goes on makes longer), that the picture size did not change partway (ffmpeg would keep the first size throughout: `picture size changes partway`), its audio, subtitle and attachment counts, bit depth and HDR tags, its frame count (from the source header, or under `--delete-original` from the strict check's decode when the header has none, as in MKV and TS), and a test decode. Any mismatch fails the file and leaves the original as it was.
+- **On the disk first**: before an original is deleted, or removed after it was copied to a backup on another drive, the output and the backup copy are written to the disk (`fsync`), and on Linux and macOS their folder too (Windows cannot sync a folder; NTFS keeps names in its journal). A process that dies or is interrupted never loses both files; after a power cut or a drive pulled out, the files left are far less likely to be empty, but a device that ignores flush requests (some USB drives) cannot be relied on. An output name (`<name>.mkv`) that another file took during the encode is never written over: the file fails and both are kept. Only an MKV original hands its own name to its output.
+
 ## Quick start: let your AI try one file
 
 Install the plugin in Claude Code or Codex CLI, pick one video, and ask. Commands are for Windows PowerShell.
@@ -216,7 +235,7 @@ sudo apt update
 sudo apt install python3 git ffmpeg
 ```
 
-The distribution's ffmpeg may lack `libsvtav1` or `av1_nvenc`. If the check below finds neither, use a static build from [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) instead, and point av1batch at it with `AV1BATCH_FFDIR`:
+The distribution's ffmpeg may be older than 6.1 (Ubuntu 22.04 has 4.4, Debian 12 has 5.1; check with `ffmpeg -version`), or lack `libsvtav1` or `av1_nvenc`; Ubuntu 24.04's 6.1 converts, but loses the HDR10 mastering data of HDR sources. If it is older than 6.1, or the check below finds neither encoder, use a static build from [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) instead, and point av1batch at it with `AV1BATCH_FFDIR`:
 
 ```bash
 mkdir -p ~/ffmpeg && cd ~/ffmpeg
@@ -286,7 +305,7 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 
 ## Sources that give errors while read
 
-ffmpeg can finish an encode and exit 0 while leaving out the parts of a source it could not read. The output check compares frame counts only when the source's header gives one (an MKV usually does not), so a shorter output can pass it. So when the **last successful attempt**, the encode that made the output, gave any line ffmpeg wrote at `-loglevel error` while reading or decoding the source, or those lines could not be checked to the end, av1batch does this.
+ffmpeg can finish an encode and exit 0 while leaving out the parts of a source it could not read. The output check compares frame counts only when the source's header gives one (an MKV usually does not), so a shorter output can pass it. The check of where the output's video track ends catches an output whose end is missing, not one with a part missing in the middle. So when the **last successful attempt**, the encode that made the output, gave any line ffmpeg wrote at `-loglevel error` while reading or decoding the source, or those lines could not be checked to the end, av1batch does this.
 
 - av1batch counts the lines from ffmpeg's output while it encodes. The same text goes to that file's log in `.av1batch/logs/`, but the check does not open the log again, so another program holding the log open, or removing it, does not change the outcome.
 - Encode stopped: if reading ffmpeg's output fails (a pipe read error), that encode attempt is stopped and fails as an ffmpeg error does. ffmpeg is ended, the attempt's temp output is never committed (the next attempt writes over it, or it is removed when the file fails), and the original is not touched; the screen and the log say `reading ffmpeg's messages failed`. The next attempt (CPU decode after GPU decode, SVT after an automatic NVENC) follows if there is one; if every attempt fails, the file is recorded as `fail` (exit code 3) and the run goes on to the next file. It is that attempt that fails: when a next attempt succeeds, the file is handled as any other, with the original deleted or backed up as usual for that attempt's output, and with no other problem the exit code is 0.
@@ -349,7 +368,7 @@ The log line `VR by name (<name>)` or `VR by resolution (<w>x<h>)` says which ru
 |---|---|---|
 | `--encoder` | `auto` | `auto`, `nvenc` or `svt` (see above) |
 | `--try FILE` | - | convert only this file into a new file in an `av1batch-trial` folder beside it (`--trial-dir DIR` for another folder; `--trial-dir` goes with `--try` only, a folder run given it ends with exit code 2); the original and every other file stay as they are, no state folder is made. With `--dry-run` it writes nothing and only shows the output name it would use |
-| `--check-encoder` | off | test both encoders, show which one `auto` picks and how to fix a failure, then exit; needs no folder |
+| `--check-encoder` | off | test both encoders, show which one `auto` picks and how to fix a failure, then exit; needs no folder. With an ffmpeg before 6.1 it says `is too old: av1batch needs ffmpeg 6.1 or newer` and exits 1 |
 | `--collect-vr` | off | after the last file of a VR group spread over several folders, move the group into one folder. Without it, no file changes folder. Skipped for the whole run when the run leaves any video out for safety (`collect: skipped this run ...`) |
 | `--detach` | off | start the conversion in the background, apart from the terminal and session, print its PID and where its log and output file (`<folder>/.av1batch/run.out`) are, and return. On macOS it keeps the Mac awake until the run ends. Not with `--dry-run`, `--find-dups`, `--try` or `--check-encoder` |
 
@@ -361,6 +380,8 @@ These are rare situations; until they are fixed, they can be avoided as below.
 - When the backup folder that `originals.tsv` records as a share path briefly reads as missing during a run (while the share itself answers), a `--delete-original` run can lose originals. Do not disconnect or move a share during a run, and do not use `--delete-original` on a folder whose backup folder is on a share path. ([#59](https://github.com/djtutol/av1batch/issues/59))
 - Renaming files in the folder converted during a run can move a Windows 8.3 short name (`LONGVI~1.MP4`) to another file, and `--delete-original` or `--delete-dups` can then delete a file that should be kept. Do not rename files in the folder converted while a run is going on. ([#61](https://github.com/djtutol/av1batch/issues/61))
 - When `originals.tsv` records a share path whose folder cannot be read, what `--find-dups` or `--dry-run --delete-dups` shows for deletion can differ from what `--delete-dups` then deletes. Write the paths one way only, all drive paths or all share paths. ([#62](https://github.com/djtutol/av1batch/issues/62))
+- On an exFAT drive (common on external disks), `--delete-original` (for originals other than MKV) and `--delete-dups` fail for every file, leaving the original and the output both. With the backup folder on another drive that is exFAT, a move cut short can stop every later run. No original is lost. On exFAT, use default runs, and keep the backup folder on an NTFS drive. ([#72](https://github.com/djtutol/av1batch/issues/72))
+- After a subfolder (`D:\Media\Trip`) was converted with a default run, a `--delete-original` run on the folder above it (`D:\Media`) takes the originals kept in `D:\Media\Trip_orig` as input, converts them and deletes them (a default run converts them again). Before converting the folder above, move the subfolder's `_orig` folder out of the folder converted. ([#74](https://github.com/djtutol/av1batch/issues/74))
 - If another program changes a file being converted (the original, or the temp output `<name>.av1tmp.mkv`) during a run, a damaged output can be recorded as done (and replace an `.mkv` original), or the changed file can be deleted. Do not overwrite or change videos in the folder converted with other programs while a run is going on. ([#65](https://github.com/djtutol/av1batch/issues/65))
 
 ## Duplicate search and the folder's lock
