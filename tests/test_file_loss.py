@@ -24,7 +24,25 @@ def fake_probe(path):
     av1 = str(path).endswith(av1batch.TMP_SUFFIX)
     return {"format": {"duration": "10.0"},
             "streams": [{"index": 0, "codec_type": "video", "codec_name": "av1" if av1 else "h264",
-                         "width": 640, "height": 360, "pix_fmt": "yuv420p"}]}
+                         "width": 640, "height": 360, "pix_fmt": "yuv420p",
+                         # where the video ends, as ffmpeg's MKV muxer writes it for each track
+                         **({"tags": {"DURATION": "00:00:10.000000000"}} if av1 else {})}]}
+
+
+FAKE_FRAMES = 300  # the frames of a stand-in's source and output: 10 s at 30 fps
+
+
+def fake_report(cmd, logfile, sizes=((640, 360),), frames=FAKE_FRAMES):
+    """What run_ffmpeg records from a real ffmpeg, for a stand-in that plays it: its report (FRAME_SIZES: the picture
+    sizes of the video stream the command maps, and ffmpeg's summary of it, written once it is done) and the frame count
+    of its final statistics line (FRAMES). Left as they are when the stand-in recorded them itself (a child process
+    playing ffmpeg through the real run_ffmpeg writes no report: that is recorded as above)."""
+    if av1batch.FRAME_SIZES.get(str(logfile)) == "ffmpeg wrote no report":  # a child process that plays ffmpeg
+        del av1batch.FRAME_SIZES[str(logfile)]
+    maps = [str(cmd[i + 1]) for i, a in enumerate(cmd[:-1]) if a == "-map" and re.fullmatch(r"0:\d+", str(cmd[i + 1]))]
+    stream = maps[0] if maps else "0:0"
+    av1batch.FRAME_SIZES.setdefault(str(logfile), {"sizes": {stream: list(sizes)}, "ended": {stream}})
+    av1batch.FRAMES.setdefault(str(logfile), frames)
 
 
 def fake_ffmpeg(cmd, logfile):
@@ -39,11 +57,15 @@ def as_ffmpeg(stand_in):
     to the stand-in only if it has strict_check = True; otherwise it finds nothing (exit code 0, no line)."""
     def run(cmd, logfile):
         av1batch.SOURCE_ERRORS.pop(str(logfile), None)
+        av1batch.FRAME_SIZES.pop(str(logfile), None)
+        av1batch.FRAMES.pop(str(logfile), None)
         if "-err_detect" in cmd and not getattr(stand_in, "strict_check", False):
             Path(logfile).write_text(" ".join(map(str, cmd)) + "\n\n", encoding="utf-8")
             av1batch.SOURCE_ERRORS[str(logfile)] = [0, "", True]
+            fake_report(cmd, logfile)
             return 0
         rc = stand_in(cmd, logfile)
+        fake_report(cmd, logfile)
         if str(logfile) not in av1batch.SOURCE_ERRORS:
             seen = av1batch.SOURCE_ERRORS[str(logfile)] = [0, "", True]
             try:
@@ -86,6 +108,7 @@ class Tmp(unittest.TestCase):
                 mock.patch.object(av1batch, "probe", fake_probe), \
                 mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(ffmpeg)), \
                 mock.patch.object(av1batch, "extract_covers", lambda *a: []), \
+                mock.patch.object(av1batch, "packet_count", lambda *a: FAKE_FRAMES), \
                 mock.patch.object(av1batch, "decode_errors", lambda *a: None):
             try:
                 av1batch.main()

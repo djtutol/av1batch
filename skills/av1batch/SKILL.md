@@ -10,9 +10,13 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 - Video files of 1,000,000 bytes or less are left out; the dry run and the `Result:` line say how many (`--try` converts one of any size). During the run, HEVC files are skipped unless `--skip-codec` says otherwise.
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves or deletes the original.
   It also fails an output whose video track ends before the source's length (`output video ends early`), or whose source changed its picture size partway (`picture size changes partway`): the original stays.
+  A check it cannot make fails the file too: ffmpeg's report unreadable, cut short or without a size (`picture size could not be checked`).
   Under `--delete-original`, an MKV or TS source without a frame count in its header has its frames counted by the strict check below and compared with the output's.
+  There, no final frame count from that check, or no end of the output's video, fails the file and keeps the original.
+  An MKV, MP4 or MOV whose audio goes on after its video converts; a TS whose video ends more than 1 s before its audio fails (its original stays).
 - Only `.mp4 .m4v .mov .mkv .avi .wmv .flv .ts .m2ts .mpg .mpeg .webm` are converted; other extensions (`.mts`, `.vob`, `.3gp`, ...) are skipped without a word: tell the user.
 - A source with more than one video track (covers not counted) is not converted, since only one track would be kept: every run says `skip: N video tracks: ...` and counts it in the `Result:` line.
+  If its first video is AV1 already or of a `--skip-codec` codec, it is skipped for that instead, with no word on its tracks.
 - A file whose last successful encode gave errors from reading the source (a damaged or cut-short file), or could not be checked for them, is still converted.
   Its original is not deleted or replaced, even with `--delete-original` (a VR original goes to `<root>_orig` unless `--delete-vr-original` is given).
   Under `--delete-original` it stays at its own path (`original=source`): `--collect-vr` does not move that original or its output, and `--delete-dups` does not delete them.
@@ -174,6 +178,7 @@ When the user names one video file (or asks to try one first and picks one), con
 
 1. Dry run: `python3 <script> "<root>" --dry-run`. Show the user the summary line ("N files to process (X GB)"), the `left out` line below it if there is one, and the first few entries.
    - A dry run changes, moves and creates nothing (no `<root>/.av1batch` folder either) and runs no test encode; its `encoder choice:` line is from ffmpeg's encoder list only.
+     It (and `--find-dups`) only checks that ffmpeg is 6.1 or later, with one generated 64x64 frame and no output.
    - If it prints a `note:` that the backup is on the same drive, tell the user that free space will go down, not up, while originals are kept there.
 2. If the user has not tried a file yet, suggest `--try` on one of the listed files first.
    - `--limit 1` then converts one file of the queue in place, with its original moved to `<root>_orig`, so nothing is lost. With `--dry-run` it shows only the first candidate, which may not be the file converted.

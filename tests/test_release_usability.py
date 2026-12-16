@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_file_loss import SRC_BYTES, Tmp, as_ffmpeg, fake_ffmpeg, fake_probe, state_rows  # noqa: E402
+from test_file_loss import FAKE_FRAMES, SRC_BYTES, Tmp, as_ffmpeg, fake_ffmpeg, fake_probe, state_rows  # noqa: E402
 import av1batch  # noqa: E402
 
 GB = 10 ** 9
@@ -56,7 +56,8 @@ class Run(Tmp):
         self.root = self.tmp / "Videos"
         self.ff = FakeFFmpeg()
 
-    def main(self, *argv, volumes=None, ffmpeg=fake_ffmpeg, probe=fake_probe, covers=lambda *a: []):
+    def main(self, *argv, volumes=None, ffmpeg=fake_ffmpeg, probe=fake_probe, covers=lambda *a: [],
+             packets=lambda *a: FAKE_FRAMES):
         out = io.StringIO()
         patches = [mock.patch.object(sys, "argv", ["av1batch.py", *map(str, argv)]),
                    mock.patch.object(sys, "stderr", sys.stderr),  # put back: a run --detach started tags its own
@@ -64,6 +65,7 @@ class Run(Tmp):
                    mock.patch.object(av1batch, "probe", probe),
                    mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(ffmpeg)),
                    mock.patch.object(av1batch, "extract_covers", covers),
+                   mock.patch.object(av1batch, "packet_count", packets),
                    mock.patch.object(av1batch, "decode_errors", lambda *a: None)]
         if volumes:
             patches.append(mock.patch.object(av1batch, "volume_of", volumes))
@@ -485,6 +487,7 @@ class ArchiveOutcome(Run):
                 mock.patch.object(av1batch, "probe", fake_probe), \
                 mock.patch.object(av1batch, "run_ffmpeg", as_ffmpeg(fake_ffmpeg)), \
                 mock.patch.object(av1batch, "extract_covers", lambda *a: []), \
+                mock.patch.object(av1batch, "packet_count", lambda *a: FAKE_FRAMES), \
                 mock.patch.object(av1batch, "decode_errors", lambda *a: None), redirect_stdout(out):
             av1batch.main()
         self.out = out.getvalue()

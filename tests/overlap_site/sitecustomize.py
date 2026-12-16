@@ -12,8 +12,9 @@ AV1FAKE_FATE     what this run's encodes do: run (write the output and end), kil
                  the whole run at once, as a run that is killed), hold (leave the output empty and hold it open,
                  without delete sharing on Windows, until '<role>-release'; then end as a failed encode)
 
-ffprobe says h264 for any file but a temp output (.av1tmp.mkv), which it says is AV1; 10 s, no frame count. An
-encode writes OUTPUT. Waits end after WAIT seconds: the run then goes on.
+ffprobe says h264 for any file but a temp output (.av1tmp.mkv), which it says is AV1; 10 s, no frame count in the
+header, 300 packets counted. An encode writes OUTPUT; it and the strict check write a report (FFREPORT) and a final
+statistics line as ffmpeg does. Waits end after WAIT seconds: the run then goes on.
 """
 import os, subprocess, sys, time
 
@@ -49,8 +50,15 @@ if DIR:
              "p = sys.argv[1]\n"
              "av1 = p.endswith('.av1tmp.mkv')\n"
              "print(json.dumps({'format': {'duration': '10.0'}, 'streams': [{'index': 0, 'codec_type': 'video',"
-             " 'codec_name': 'av1' if av1 else 'h264', 'width': 640, 'height': 360, 'pix_fmt': 'yuv420p'}]}))\n")
-    WRITE = ("import sys\n"
+             " 'codec_name': 'av1' if av1 else 'h264', 'width': 640, 'height': 360, 'pix_fmt': 'yuv420p',"
+             " **({'tags': {'DURATION': '00:00:10.000000000'}} if av1 else {})}]}))\n")
+    # what ffmpeg writes to its report (in its working folder, when FFREPORT is set) and, last, to stderr
+    REPORT = ("import os, sys\n"
+              "if os.environ.get('FFREPORT'):\n"
+              "    open('ffreport.log', 'w').write('[graph 0 input from stream 0:0 @ 0x1] w:640 h:360 pixfmt:yuv420p\\n'\n"
+              "        '[in#0/mov @ 0x2]   Input stream #0:0 (video): 300 packets read (9 bytes); 300 frames decoded;\\n')\n"
+              "sys.stderr.write('frame=  300 fps=0.0 q=-0.0 Lsize=N/A time=00:00:10.00 bitrate=N/A speed=9x    \\r\\n')\n")
+    WRITE = (REPORT + "import sys\n"
              f"open(sys.argv[1], 'wb').write(b'\\x1aE\\xdf\\xa3' + bytes({OUTPUT_SIZE - 4}))\n")
     HOLD = ("import os, sys, time\n"
             "f = open(sys.argv[1], 'wb')\n"  # Python's open shares read and write on Windows, never delete
@@ -69,7 +77,7 @@ if DIR:
         name = os.path.basename(str(cmd[0])).lower()
         if name.startswith("ffprobe"):
             if "-count_packets" in cmd:
-                return _child("print('')")
+                return _child("print('300')")
             return _child(PROBE, cmd[-1])
         if not name.startswith("ffmpeg"):
             return None
@@ -77,7 +85,7 @@ if DIR:
             return _child("print(' V....D libsvtav1            SVT-AV1\\n V....D libdav1d   dav1d')")
         if "-err_detect" in cmd:  # the strict check before an original is deleted
             _pause("strict")
-            return _child("pass")
+            return _child(REPORT)
         if cmd[-1] == "-" and "-ss" in cmd:  # a test decode of an output (decode_errors)
             _pause("decode")
             return _child("pass")

@@ -1463,9 +1463,7 @@ def fake_ffmpeg_sound(cmd, logfile):
 class SourceErrorsRealFFmpeg(Tmp):
     """#31 with real ffmpeg, the whole script as a user runs it: an MKV (no frame count) with its second half of video
     packets zeroed, converted with --encoder svt --delete-original, keeps its original; a sound MKV and MP4 are
-    converted and their originals deleted as before. Since the output's video track is compared with the source's length
-    (H1 of the review before going public), that output, whose video stops halfway while its audio goes on, fails the
-    check instead of being kept beside the original: the original is untouched either way."""
+    converted and their originals deleted as before."""
 
     def setUp(self):
         super().setUp()
@@ -1494,18 +1492,20 @@ class SourceErrorsRealFFmpeg(Tmp):
         r = subprocess.run([sys.executable, str(SCRIPTS / "av1batch.py"), str(self.root), "--encoder", "svt",
                             "--preset", "12", "--delete-original", "--no-estimate", "--min-free-gb", "0"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
-        self.assertEqual(self.broken.read_bytes(), self.broken_bytes, r.stdout)  # before #31: replaced by the output
-        self.assertEqual(r.returncode, av1batch.FAILED_EXIT, r.stdout + r.stderr)
-        self.assertFalse((self.root / "broken.av1.mkv").exists())
+        self.assertEqual(self.broken.read_bytes(), self.broken_bytes, r.stdout)  # before: replaced by the output
+        self.assertEqual(r.returncode, av1batch.SOURCE_ERRORS_EXIT, r.stdout + r.stderr)
+        out = av1batch.probe(self.root / "broken.av1.mkv")
+        self.assertEqual(av1batch.main_video(out)["codec_name"], "av1")
         rows = {r[0]: r for r in state_rows(self.root)}
-        self.assertEqual({k: v[1] for k, v in rows.items()}, {"broken.mkv": "fail", "good.mkv": "done", "sound.mp4": "done"})
-        self.assertRegex(rows["broken.mkv"][6], r"^output video ends early: src=2\.0s, output video 1\.\ds$")
+        self.assertEqual({k: v[1] for k, v in rows.items()}, {"broken.mkv": "done", "good.mkv": "done", "sound.mp4": "done"})
+        self.assertIn("source_errors=", rows["broken.mkv"][6])
         for name in ("good.mkv", "sound.mp4"):
             self.assertNotIn("source_errors", rows[name][6])
         self.assertFalse((self.root / "sound.mp4").exists())  # deleted, as before
         for name in ("good.mkv", "sound.mkv"):  # good.mkv replaced by its output, as before
             self.assertEqual(av1batch.main_video(av1batch.probe(self.root / name))["codec_name"], "av1")
-        self.assertIn("Result: 2 converted, 0 skipped, 1 failed; exit code 3", r.stdout)
+        self.assertIn("Result: 3 converted, 0 skipped, 0 failed (1 converted from a source with errors reading it, "
+                      "original kept); exit code 4", r.stdout)
 
 
 class GpuDecoderSaysNothing:

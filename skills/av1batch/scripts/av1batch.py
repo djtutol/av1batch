@@ -82,19 +82,32 @@ def multi_video_note(n):
             "as it is (not converted, original untouched)")
 
 
-def video_end(info, vs):
-    """Where video stream vs of probe info ends, in seconds, by the stream itself (not the container, which an audio
-    track that goes on longer makes longer): the DURATION tag ffmpeg's MKV muxer writes for each track, else the
-    stream's duration. None when neither is given (only stand-ins in the tests leave both out of an output)."""
-    tag = next((v for k, v in (vs.get("tags") or {}).items() if k.upper() == "DURATION"), None)
-    m = re.fullmatch(r"(\d+):(\d\d):(\d\d(?:\.\d+)?)", str(tag or "").strip())
-    if m:
-        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+def seconds(v):
+    """v as a number of seconds (a float), or None."""
     try:
-        d = float(vs.get("duration"))
-        return d if d > 0 else None
+        return float(v)
     except (TypeError, ValueError):
         return None
+
+
+def video_end(info, vs, trusted_only=False):
+    """Where video stream vs of probe info ends, in seconds from the start of the file, by the stream itself (not the
+    container, which an audio track that goes on longer makes longer): the DURATION tag an MKV muxer writes for each
+    track, else the stream's start and duration. None when neither is given. trusted_only: only from what the file
+    itself says of the stream, in an MKV/WebM (the DURATION tag) or an MP4/MOV (the track's duration); not an estimate
+    ffprobe makes (a TS, whose video may also move to another stream partway)."""
+    fmt = str((info.get("format") or {}).get("format_name", ""))
+    start = seconds((info.get("format") or {}).get("start_time")) or 0.0
+    tag = next((v for k, v in (vs.get("tags") or {}).items() if k.upper() == "DURATION"), None)
+    m = re.fullmatch(r"(\d+):(\d\d):(\d\d(?:\.\d+)?)", str(tag or "").strip())
+    if m and (not trusted_only or "matroska" in fmt or "webm" in fmt):
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) - start
+    if trusted_only and "mov" not in fmt and "mp4" not in fmt:
+        return None
+    d = seconds(vs.get("duration"))
+    if not d or d <= 0:
+        return None
+    return (seconds(vs.get("start_time")) or 0.0) + d - start
 
 
 def duration(info, vs):
@@ -673,52 +686,98 @@ def sync_file(path):
         os.close(fd)
 
 
+# what a system or file system answers when it cannot write a folder's names to the disk this way (it does not
+# support it, or the folder cannot be opened for it): passed over. Any other error (EIO, ENOSPC, ...) is a write that
+# failed, and goes on to the caller
+NO_FOLDER_SYNC = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EBADF, errno.EACCES, errno.EPERM}
+
+
 def sync_folder(path):
     """Have the names in folder path (a file renamed, linked or created there) written to the disk, on Linux and macOS.
     Windows cannot open a folder for this (NTFS keeps its names in its own journal): nothing is done there. A file
-    system that refuses it is passed over too: the file's own data is synced apart (sync_file)."""
+    system that does not support it is passed over too (NO_FOLDER_SYNC); another error is raised (OSError): the names
+    may not be on the disk, and the caller removes no original on the strength of them."""
     if os.name == "nt":
         return
     try:
         fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
+    except OSError as e:
+        if e.errno in NO_FOLDER_SYNC:
+            return
+        raise
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+    except OSError as e:
+        if e.errno not in NO_FOLDER_SYNC:
+            raise
     finally:
         os.close(fd)
 
 
+def make_folder(path):
+    """Make folder path and the folders above it that are missing, each written into the folder above it on the disk
+    (sync_folder), before a file in it takes the place of an original. Raises OSError."""
+    path, missing = os.fspath(path), []
+    p = path
+    while not os.path.isdir(p) and os.path.dirname(p) != p:
+        missing.append(p)
+        p = os.path.dirname(p)
+    os.makedirs(path, exist_ok=True)
+    for d in reversed(missing):
+        sync_folder(os.path.dirname(d))
+
+
+class FolderNotSynced(OSError):
+    """A folder's names could not be written to the disk (sync_folder): the files are left as they are."""
+
+
+def _rename_excl(src, dst):
+    """Rename src to dst in one step that fails when dst exists (Linux renameat2 RENAME_NOREPLACE, macOS renamex_np
+    RENAME_EXCL). True when done; False when the system or file system has no such rename; raises FileExistsError or
+    another OSError."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+            call = lambda: libc.renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 1)  # AT_FDCWD, NOREPLACE
+        elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+            call = lambda: libc.renamex_np(os.fsencode(src), os.fsencode(dst), 0x4)  # RENAME_EXCL
+        else:
+            return False
+    except (ImportError, OSError, AttributeError):
+        return False
+    if call() == 0:
+        return True
+    e = ctypes.get_errno()
+    if e in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+        return False
+    raise (FileExistsError if e == errno.EEXIST else OSError)(e, os.strerror(e), str(dst))
+
+
 def rename_no_replace(src, dst):
     """Give file src the name dst, never over a file at dst: raises FileExistsError when a file is there (however late
-    it came: both are left as they are), or another OSError. On Windows a rename never replaces. Elsewhere a rename
-    does, so a hard link is made and then src removed; on a file system without hard links (exFAT, FAT, some network
-    shares) dst is looked at, then renamed to: a file put at dst in that instant would be replaced. When src cannot be
-    removed after the link, the link is removed again and the error goes on."""
+    it came: both are left as they are), or another OSError (both left as they are too). On Windows a rename never
+    replaces. Elsewhere a rename does: a rename that fails when dst exists is used where the system has it
+    (_rename_excl), else a hard link is made and then src removed. With neither (a file system without both), it fails:
+    looking at dst and then renaming could replace a file put there in between. Returns None, or the OSError that kept
+    src from being removed after the link: dst is the file then, and src a second name of it to remove."""
     if os.name == "nt":
         Path(src).rename(dst)
-        return
+        return None
+    if _rename_excl(src, dst):
+        return None
     try:
         os.link(src, dst)
     except FileExistsError:
         raise
     except OSError as e:
-        if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EMLINK, errno.ENOSYS):
-            raise
-        if os.path.lexists(dst):
-            raise FileExistsError(errno.EEXIST, "File exists", str(dst))
-        os.rename(src, dst)
-        return
+        raise OSError(e.errno, f"cannot rename without risk of replacing a file that takes the name meanwhile "
+                               f"(no hard link here: {e.strerror})", str(dst)) from e
     try:
         os.unlink(src)
-    except OSError:
-        try:
-            os.unlink(dst)
-        except OSError:
-            pass
-        raise
+    except OSError as e:
+        return e.with_traceback(None)
+    return None
 
 
 def file_id(st):
@@ -1132,33 +1191,56 @@ HWDEC_FALLBACK = re.compile(r"\[h264 @ (0x)?[0-9a-fA-F]+\] (Hardware is lacking 
 # One process-wide record per log path: only one encode at a time is supported (the files of a run are converted one
 # after another). Two encodes to the same log at once, from two threads, would read each other's record (#35)
 SOURCE_ERRORS = {}
-# str(log) -> the frame count of the last progress line (frame=) ffmpeg wrote in the last run written to that log
+# str(log) -> the frame count of the final statistics line ffmpeg wrote (frame= ... Lsize=, at its end) in the last run
+# written to that log; missing when there was none (a progress line written on the way does not count)
 FRAMES = {}
-# str(log) -> the picture sizes (w, h) ffmpeg set its video filter graph up for in the last run written to that log, in
-# order, from ffmpeg's report (FFREPORT, run_ffmpeg). Missing when there is no report (a stand-in, not ffmpeg).
-# ffmpeg sets the graph up from the first frame and, when a later frame has another size, sets it up again and scales
-# every frame to the first size: a source that goes from 720x480 to 1920x1080 partway becomes 720x480 throughout
+# str(log) -> what ffmpeg's report (FFREPORT, run_ffmpeg) says of the last run written to that log: a dict with "sizes",
+# {"<file>:<stream>": [(w, h), ...]}, the sizes ffmpeg set each video filter graph input up for, in order, and "ended",
+# the streams ("<file>:<stream>") of the summary ffmpeg writes of each video stream it read once it is done (REPORT_END):
+# a report that has it for a stream was written and read to its end; or a str, why it could not be read. ffmpeg sets the graph up from the first frame and, when a later frame has another size, sets it up again and
+# scales every frame to the first size: a source that goes from 720x480 to 1920x1080 partway becomes 720x480 throughout
 FRAME_SIZES = {}
-# the report's lines that give a size: the filter graph's input as it is set up (verbose, ffmpeg 6.1 and later), and
-# the line that says why it is set up again (info, ffmpeg 7.0 and later)
-REPORT_SIZE = re.compile(r"input from stream \d+:\d+ @ [^\]]*\] w:(\d+) h:(\d+) "
-                         r"|Reconfiguring filter graph because video parameters changed to .*?, (\d+)x(\d+)")
+# a line of the report that gives a size: the filter graph's input as it is set up (verbose; ffmpeg 6.1 numbers the
+# graph from 0, 7.0 and later write -1). Only at the start of a line: text from the source (a title, a comment) is
+# written indented after a name, so it cannot pass for one
+REPORT_SIZE = re.compile(r"\[graph -?\d+ input from stream (\d+:\d+) @ [0-9A-Fa-fx]+\] w:(\d+) h:(\d+) pixfmt:")
+# the summary of an input video stream ffmpeg writes to the report once it is done (verbose; 6.1 to 9.1 alike)
+REPORT_END = re.compile(r"\[in#(\d+)/[^\]]*\] +Input stream #\d+:(\d+) \(video\): \d+ packets read .*\d+ frames decoded")
+STATS_END = re.compile(r"frame=\s*\d+ .*\bLsize=")  # ffmpeg's final statistics line on stderr (not one on the way)
 REPORT_LEVEL = 40  # verbose: the level of the graph-input line above
 REPORT_NAME = "ffreport.log"  # in a temp folder of its own (run_ffmpeg): an ASCII name, as FFREPORT wants
+NO_SIZE_CHECK = "picture size could not be checked"
 
 
-def report_sizes(text):
-    """The picture sizes (w, h) in the text of an ffmpeg report, in order (REPORT_SIZE)."""
-    sizes = []
-    for m in REPORT_SIZE.finditer(text):
-        w, h = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
-        sizes.append((int(w), int(h)))
-    return sizes
+def read_report(path):
+    """What the ffmpeg report at path says (see FRAME_SIZES), read line by line (a line ends at \\r or \\n: ffmpeg
+    ends a statistics line with \\r). Raises OSError when it cannot be read."""
+    sizes, ended = {}, set()
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+        for line in f:
+            m = REPORT_SIZE.match(line)
+            if m:
+                sizes.setdefault(m.group(1), []).append((int(m.group(2)), int(m.group(3))))
+            m = REPORT_END.match(line)
+            if m:
+                ended.add(f"{m.group(1)}:{m.group(2)}")
+    return {"sizes": sizes, "ended": ended}
 
 
-def size_change(log):
-    """Why the last run written to log is not taken (the picture size changed partway: FRAME_SIZES), or None."""
-    sizes = list(dict.fromkeys(FRAME_SIZES.get(str(log)) or []))
+def size_change(log, vindex):
+    """Why the last run written to log is not taken, or None: the picture of the source's video stream vindex changed
+    size partway (FRAME_SIZES), or that cannot be told (no report, one that cannot be read or is not whole, or one that
+    gives no size for that stream): the output is not taken then either."""
+    rec = FRAME_SIZES.get(str(log))
+    if rec is None:
+        return f"{NO_SIZE_CHECK}: ffmpeg wrote no report"
+    if isinstance(rec, str):
+        return f"{NO_SIZE_CHECK}: {rec}"
+    if f"0:{vindex}" not in rec["ended"]:
+        return f"{NO_SIZE_CHECK}: ffmpeg's report ends before its summary of video stream {vindex} (cut short)"
+    sizes = list(dict.fromkeys(rec["sizes"].get(f"0:{vindex}") or []))
+    if not sizes:
+        return f"{NO_SIZE_CHECK}: ffmpeg's report gives no picture size for video stream {vindex}"
     if len(sizes) < 2:
         return None
     return (f"picture size changes partway ({' -> '.join(f'{w}x{h}' for w, h in sizes)}): the output would keep the "
@@ -1253,30 +1335,41 @@ def frames_problem(src_frames, tmp, oindex, what="src"):
     return None
 
 
-def check_output(args, info, vs, tmp, log=None):
+def check_output(args, info, vs, tmp, log=None, delete=False):
     """Why the encoded tmp does not match the source, or None if it does. log: the encode's log, whose run_ffmpeg
-    record says whether the picture size changed during the encode (size_change)."""
+    record says whether the picture size changed during the encode (size_change). delete: the original is to be
+    deleted or replaced after: a check that cannot be made (where the output's video ends) fails the output then, and
+    is only noted otherwise (the original stays in the backup folder)."""
     oinfo = probe(tmp)
     ovs = main_video(oinfo) if oinfo else None
     d_src, d_out = duration(info, vs), duration(oinfo, ovs) if ovs else None
     tol = max(1.0, d_src * 0.005) if d_src else None
     v_end = video_end(oinfo, ovs) if ovs else None
+    # where the source's video ends, when the source itself says so (MKV, MP4): the output's video is held to that.
+    # Else (a TS, whose video may move to another stream partway, or no such record) to the whole file's length, and a
+    # source whose own video ends before its audio fails too: it is kept as it is
+    src_end = video_end(info, vs, trusted_only=True)
     n_of = lambda inf, t: sum(1 for s in inf["streams"] if s.get("codec_type") == t)
     n_pics = lambda inf: sum(1 for s in inf["streams"] if s.get("disposition", {}).get("attached_pic"))
     deep = lambda s: any(b in s.get("pix_fmt", "") for b in ("10", "12"))  # more than 8 bits
     problem = None
     if not ovs or ovs.get("codec_name") != "av1":
         problem = "output has no AV1 video"
-    elif log is not None and size_change(log):
-        problem = size_change(log)
+    elif log is not None and size_change(log, vs["index"]):
+        problem = size_change(log, vs["index"])
     elif len(video_streams(oinfo)) != len(video_streams(info)):
         problem = f"video stream count differs src={len(video_streams(info))} out={len(video_streams(oinfo))}"
     elif d_src and (not d_out or abs(d_out - d_src) > tol):
         problem = f"duration mismatch src={d_src:.1f}s out={d_out or 0:.1f}s"
-    elif d_src and v_end is not None and v_end < d_src - tol:
+    elif d_src and v_end is None and delete:
+        problem = "cannot tell where the output's video ends (the original is kept)"
+    elif d_src and v_end is not None and src_end is not None and v_end < src_end - tol:
+        problem = f"output video ends early: source video {src_end:.1f}s, output video {v_end:.1f}s"
+    elif d_src and v_end is not None and src_end is None and v_end < d_src - tol:
         # the container's length is the longest track's: an output whose video stops early (the source's video moved
         # to another stream partway, as a TS whose video PID changes) still has the full length from its audio
-        problem = f"output video ends early: src={d_src:.1f}s, output video {v_end:.1f}s"
+        problem = (f"output video ends early: src={d_src:.1f}s, output video {v_end:.1f}s (or the source's own video "
+                   "ends before its audio; this source does not say where its video ends, so it is kept as it is)")
     elif n_of(oinfo, "audio") != n_of(info, "audio"):
         problem = "audio stream count differs"
     elif n_of(oinfo, "subtitle") != n_of(info, "subtitle"):
@@ -1293,6 +1386,8 @@ def check_output(args, info, vs, tmp, log=None):
         problem = frames_problem(src_frames, tmp, ovs["index"]) if src_frames else None
         if not problem:
             problem = decode_errors(tmp, d_out or d_src or 0, args.encoder == "nvenc" and not args.no_hwdec)
+    if not problem and d_src and v_end is None:  # not delete: the original stays in the backup folder
+        say("    note: cannot tell where the output's video ends; play its end before deleting the original")
     return problem
 
 
@@ -1447,8 +1542,9 @@ def run_ffmpeg(cmd, logfile):
     encode counts as failed: the exit code returned is never 0 then (#35). Writing the log or the terminal failing is
     not that: ffmpeg is ended and the error goes on, as before #35 (#42).
     ffmpeg also writes a report (FFREPORT) at verbose level into a temp folder of its own, its working folder, which is
-    removed after: the sizes the picture was set up for are read from it (FRAME_SIZES). The command's own messages stay
-    at the level it gives, so the lines counted as errors are the same."""
+    removed after: the sizes the picture was set up for are read from it (FRAME_SIZES). A report that cannot be read is
+    recorded as such, and the output is then not taken (size_change). The command's own messages stay at the level it
+    gives, so the lines counted as errors are the same."""
     seen = SOURCE_ERRORS[str(logfile)] = [0, "", False]  # filled from the stderr read below
     FRAMES.pop(str(logfile), None)
     FRAME_SIZES.pop(str(logfile), None)
@@ -1456,17 +1552,27 @@ def run_ffmpeg(cmd, logfile):
     try:
         rc = _run_ffmpeg(cmd, logfile, seen, report_dir)
         try:
-            text = (Path(report_dir) / REPORT_NAME).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = None  # no report: a stand-in for ffmpeg
-        if text is not None:
-            FRAME_SIZES[str(logfile)] = report_sizes(text)
-            if size_change(logfile):
-                with open(logfile, "ab") as log:
-                    log.write(f"\nav1batch: {size_change(logfile)}\n".encode())
+            FRAME_SIZES[str(logfile)] = read_report(Path(report_dir) / REPORT_NAME)
+        except FileNotFoundError:
+            FRAME_SIZES[str(logfile)] = "ffmpeg wrote no report"
+        except OSError as e:
+            FRAME_SIZES[str(logfile)] = f"ffmpeg's report cannot be read ({e})"
+        rec = FRAME_SIZES[str(logfile)]
+        notes = [f"{NO_SIZE_CHECK}: {rec}"] if isinstance(rec, str) else [
+            f"picture size changes partway in stream {k} ({' -> '.join(f'{w}x{h}' for w, h in dict.fromkeys(s))})"
+            for k, s in rec["sizes"].items() if len(set(s)) > 1]
+        if notes:
+            with open(logfile, "ab") as log:
+                log.write("".join(f"\nav1batch: {n}\n" for n in notes).encode())
         return rc
     finally:
         shutil.rmtree(report_dir, ignore_errors=True)
+        if os.path.lexists(report_dir):  # a report still held open by another program: left behind, and said so
+            try:
+                with open(logfile, "ab") as log:
+                    log.write(f"\nav1batch: could not remove {report_dir}; delete it by hand\n".encode())
+            except OSError:
+                pass
 
 
 def _run_ffmpeg(cmd, logfile, seen, report_dir):
@@ -1515,7 +1621,7 @@ def _run_ffmpeg(cmd, logfile, seen, report_dir):
                     line = buf.decode(errors="replace").strip()
                     count_source_error(seen, line)
                     m = re.match(r"frame=\s*(\d+)", line)
-                    if m:
+                    if m and STATS_END.match(line):  # the final statistics line, not one written on the way
                         FRAMES[str(logfile)] = int(m.group(1))
                     if m and m.group(1) != progress["frame"]:
                         progress.update(frame=m.group(1), at=time.monotonic())
@@ -1527,7 +1633,7 @@ def _run_ffmpeg(cmd, logfile, seen, report_dir):
             last = buf.decode(errors="replace").strip()  # a last line with no line end
             count_source_error(seen, last)
             m = re.match(r"frame=\s*(\d+)", last)
-            if m:
+            if m and STATS_END.match(last):
                 FRAMES[str(logfile)] = int(m.group(1))
             seen[2] = True
         except KeyboardInterrupt:
@@ -1738,8 +1844,9 @@ def move_to_backup(src, dst):
     # before it leaves a window for another process (another root sharing the backup folder) to write
     # there. Each step below fails by itself when dst exists, however late dst appeared.
     # src is removed only through remove_verified: what was linked or copied is what gets removed,
-    # and only while dst still is that link or copy. Raises OSError when it cannot tell (both kept).
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    # and only while dst still is that link or copy. Raises OSError when it cannot tell (both kept), and
+    # FolderNotSynced when the new name cannot be written to the disk (both kept, the link or copy too).
+    make_folder(dst.parent)
     try:
         if os.name == "nt":
             os.rename(src, dst)  # on Windows a rename never replaces
@@ -1751,7 +1858,10 @@ def move_to_backup(src, dst):
     except OSError:  # another volume, or no hard links on this file system: copy below
         pass
     else:
-        sync_folder(dst.parent)  # the new name on the disk before the old one goes
+        try:
+            sync_folder(dst.parent)  # the new name on the disk before the old one goes
+        except OSError as e:
+            raise FolderNotSynced(f"cannot write {dst.parent}'s names to the disk ({e}); {src} and {dst} both kept")
         linked = lambda: file_id(os.stat(dst))[:2] == src_id[:2]
         if not remove_verified(src, src_id, also=linked):
             if linked():
@@ -1780,9 +1890,14 @@ def move_to_backup(src, dst):
             # the copy on the disk itself before the original is removed: a power cut or a drive pulled out just
             # after must not leave an empty or partial copy as the only one
             sync_fd(fo.fileno())
-        sync_folder(dst.parent)
+        try:
+            sync_folder(dst.parent)
+        except OSError as e:
+            raise FolderNotSynced(f"cannot write {dst.parent}'s names to the disk ({e}); {src} and {dst} both kept")
         if not remove_verified(src, src_id, also=is_made):
             raise OSError(f"{src} or its backup copy changed meanwhile; both left in place")
+    except FolderNotSynced:
+        raise  # the copy is whole on the disk: kept, and the caller settles both (settle_move)
     except BaseException:
         # remove only the copy this call made, never a file put at dst since, and only while the original is still at
         # src as it was: once remove_verified has set it aside or deleted it, the copy may be the only one left
@@ -1816,6 +1931,7 @@ def moving_write(work, m):
     finally:
         os.close(fd)
     os.replace(new, work / MOVING)
+    sync_folder(work)  # its name on the disk too, before the original moves
 
 
 def moving_read(work, root, key):
@@ -1898,9 +2014,8 @@ def settle_move(originals, work, m, prefer_back=False, out=None, moved=None):
     def put_back():
         aside = False
         if out:
-            try:
-                os.rename(out[1], out[0])
-                aside = True
+            try:  # never over a file at either name (rename_no_replace)
+                aside = rename_no_replace(out[1], out[0]) is None  # else final is still a name of the output
             except OSError:
                 pass  # then it goes back only when final is not src
         try:
@@ -1910,7 +2025,7 @@ def settle_move(originals, work, m, prefer_back=False, out=None, moved=None):
             pass
         if aside:  # the output back at final: the original is recorded in the backup folder instead
             try:
-                os.rename(out[0], out[1])
+                rename_no_replace(out[0], out[1])
             except OSError:
                 pass
         return False
@@ -3241,15 +3356,21 @@ def main():
                 try:
                     if not move_to_backup(src, dst):
                         why, moved = BACKUP_TAKEN, False
+                except FolderNotSynced as e:  # both names left: not known to be on the disk, so settled as unsure
+                    why = f"backup move failed: {e}"
                 except OSError as e:
                     why, moved = f"backup move failed: {e}", False
                 if why is None:
                     try:
-                        rename_no_replace(tmp, final)  # never over a file that took the name meanwhile
+                        second_name = rename_no_replace(tmp, final)  # never over a file that took the name meanwhile
                         output_at_final = True
+                        if second_name:
+                            say(f"    note: {tmp} could not be removed ({second_name}); it is a second name of "
+                                f"{final.name}, delete it")
                         sync_folder(final.parent)
-                    except OSError as e:
-                        why = f"output rename failed: {e}"  # the original goes back
+                    except OSError as e:  # the original goes back
+                        why = (f"cannot write {final.parent}'s names to the disk: {e}" if output_at_final
+                               else f"output rename failed: {e}")
                 if why is None:
                     kept = file_state(dst)  # the archive pass cannot have taken it yet
                     try:  # unreadable: no later step can match it, the record stays as written
@@ -3396,7 +3517,7 @@ def main():
         written = file_state(tmp)
         out_size = written[2] if written else 0
         try:
-            problem = check_output(file_args, info, vs, tmp, used_log)
+            problem = check_output(file_args, info, vs, tmp, used_log, delete)
         except KeyboardInterrupt:  # during the output check (test decode, frame count)
             discard(tmp)
             say("\nInterrupted. Partial output removed; re-run to resume.")
@@ -3443,13 +3564,19 @@ def main():
                 check_rc = None  # the note tells only that case apart from messages not all read
             # the strict check decodes the whole video stream: its frame count checks an output whose source header
             # gives none (MKV, TS), and its picture sizes a change the encode did not show
-            problem = size_change(err_log)
-            check_frames = FRAMES.get(str(err_log))
-            if not problem and check_frames and not n_err and checked and check_rc is None \
-                    and not str(vs.get("nb_frames", "")).isdigit():
+            problem = size_change(err_log, vs["index"])
+            if problem and problem.startswith(NO_SIZE_CHECK) and (n_err or not checked):
+                problem = None  # its original is kept anyway (flagged below); the encode's own report was checked
+            if not problem and not n_err and checked and not str(vs.get("nb_frames", "")).isdigit():
+                check_frames = FRAMES.get(str(err_log))  # from its final statistics line only
                 ovs = main_video(probe(tmp) or {})
-                problem = frames_problem(check_frames, tmp, ovs["index"], "strict check") if ovs \
-                    else "output has no AV1 video"
+                if not check_frames:
+                    problem = ("the strict check gave no final frame count, so the output's frames cannot be counted "
+                               "against the source's")
+                elif not ovs:
+                    problem = "output has no AV1 video"
+                else:
+                    problem = frames_problem(check_frames, tmp, ovs["index"], "strict check")
             if problem:
                 discard(tmp)
                 say(f"    FAIL verify: {problem}")
@@ -3457,17 +3584,30 @@ def main():
                 continue
         # the output's bytes, so --delete-dups can later tell it from another file of its name and size; read while
         # the output is still the file written and checked (#57: another run could empty it during the strict check).
-        # Read last here: from now on only the commit below (a rename) comes before it takes the original's place
+        # Read last here: from now on only the commit below (a rename) comes before it takes the original's place.
+        # Written to the disk itself before the last look at it: on the disk before it takes the original's place, or
+        # the original is deleted or moved, and the wait for the disk is not between that look and the commit
         checked_state = None
+        unsynced = None
         if written and written[2] and file_state(tmp) == written:
             try:
                 out_hash = md5_file(tmp)
                 if file_state(tmp) == written:
                     st = src.stat()
                     os.utime(tmp, (st.st_atime, st.st_mtime))
-                    checked_state = file_state(tmp)  # with the source's times, as it takes the original's place
+                    try:
+                        sync_file(tmp)
+                    except OSError as e:
+                        unsynced = str(e)  # not e: its traceback would hold this frame (and the run's lock) alive
+                    else:
+                        checked_state = file_state(tmp)  # with the source's times, as it takes the original's place
             except OSError:
                 pass
+        if unsynced:
+            discard(tmp)
+            say(f"    FAIL: cannot write the output to the disk ({unsynced}); original kept")
+            outcome(rel, "fail", size, out_size, secs, f"output not synced to disk: {unsynced}")
+            continue
         if not checked_state or checked_state[:3] != written[:3]:
             discard(tmp)
             say(f"    FAIL: {CHANGED}")
@@ -3483,15 +3623,6 @@ def main():
                 say(f"    FAIL: no free output name beside {src} (its original is kept: {why_kept})")
                 outcome(rel, "fail", size, out_size, secs, f"no free output name; {why_kept}")
                 continue
-        try:  # on the disk itself before it takes the original's place, or the original is deleted or moved
-            sync_file(tmp)
-        except OSError as e:
-            discard(tmp)
-            if reserved:
-                discard(final)
-            say(f"    FAIL: cannot write the output to the disk ({e}); original kept")
-            outcome(rel, "fail", size, out_size, secs, f"output not synced to disk: {e}")
-            continue
         if delete:
             # commit the output first, so a crash here never loses both files. Only an MKV source's own name, or the
             # empty file reserved for it above, is written over: a file that took the name meanwhile is kept
@@ -3499,17 +3630,30 @@ def main():
                 if final == src or reserved:
                     os.replace(tmp, final)
                 else:
-                    rename_no_replace(tmp, final)
-                sync_folder(final.parent)
+                    second_name = rename_no_replace(tmp, final)
+                    if second_name:
+                        say(f"    note: {tmp} could not be removed ({second_name}); it is a second name of {final.name}, "
+                            "delete it")
             except OSError as e:
                 discard(tmp)
-                if reserved:
-                    discard(final)
                 why = (f"{final.name} appeared while converting; it and the original are kept"
                        if isinstance(e, FileExistsError) else f"output rename failed: {e}; original kept")
+                if reserved:  # not removed: whether it is still the empty file made for the output is not known
+                    why += f"; {final} was made for the output and is left, delete it if it is empty"
                 say(f"    FAIL: {why}")
                 outcome(rel, "fail", size, out_size, secs, why)
                 continue
+            try:
+                sync_folder(final.parent)
+            except OSError as e:
+                if final != src and not keep:  # the original is still at its path: it is not deleted now
+                    why = (f"cannot write the folder's names to the disk ({e}); the output {final.name} and the "
+                           "original are both kept")
+                    say(f"    FAIL: {why}")
+                    outcome(rel, "fail", size, out_size, secs, why)
+                    continue
+                say(f"    note: cannot write the folder's names to the disk ({e}); {final.name} has its new content, "
+                    "but a power cut before the system writes it could undo that")
             if final != src and not keep:
                 if file_state(final) != checked_state:  # replaced in the instant before: the original is kept
                     say(f"    FAIL: {CHANGED}; {final} is not the output checked")
