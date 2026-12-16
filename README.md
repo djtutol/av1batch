@@ -2,7 +2,7 @@
 
 **English:** av1batch is a Python script that converts videos to AV1 (`.mkv`) to save disk space. It checks each output before it touches the original, and by default it keeps every original in `<folder>_orig` instead of deleting it.
 
-- Install: `git clone https://github.com/djtutol/av1batch.git` (also needs Python 3.8 or later, and ffmpeg with an AV1 encoder)
+- Install in Claude Code: `claude plugin marketplace add djtutol/av1batch`, then `claude plugin install av1batch@av1batch`. Codex CLI: `codex plugin marketplace add djtutol/av1batch`, then `codex plugin add av1batch@av1batch`. Without an AI: `git clone https://github.com/djtutol/av1batch.git`. It also needs Python 3.8 or later, and ffmpeg with an AV1 encoder.
 - Shortest use: `python av1batch.py --try "D:\Videos\clip.mp4"` converts only that file, into a new `av1batch-trial` folder beside it; the original stays as it is.
 - Before you start: AV1 conversion is lossy (each output loses a little quality, and a deleted original cannot be brought back), some older TVs, phones and players cannot play AV1 or MKV, a whole collection can take hours to days, it needs ffmpeg 6.1 or later (7.1 or later for HDR sources), and some things are not kept (Dolby Vision, HDR10+, transparency, interlacing, data tracks and more): [Before you start](README.en.md#before-you-start).
 - In this version (0.4.1) `--delete-original` is turned off: a run given it stops at once and changes nothing. Every original stays in `<folder>_orig`; delete that folder yourself once you have checked the outputs ([#79](https://github.com/djtutol/av1batch/issues/79)).
@@ -11,6 +11,8 @@
 ---
 
 동영상을 AV1(MKV)로 변환해 디스크 용량을 줄이는 Python 스크립트입니다. 먼저 고른 파일 하나만 시험 변환해 보고, 괜찮으면 폴더 전체를 변환합니다. 변환본을 검증한 뒤에만 원본을 옮기며, 기본으로는 원본을 지우지 않습니다.
+
+Claude Code 에 설치: `claude plugin marketplace add djtutol/av1batch` 후 `claude plugin install av1batch@av1batch`. Codex CLI 와 첫 시험 변환은 [빠른 시작](#빠른-시작-ai-에게-한-파일-시험-변환-맡기기)을 보세요.
 
 ## 시작하기 전에
 
@@ -36,19 +38,17 @@
 
 Claude Code 또는 Codex CLI 에 플러그인을 설치하고, 파일 하나를 골라 부탁합니다. 아래는 Windows PowerShell 기준입니다.
 
-1. 저장소를 받고 플러그인을 설치합니다. 쓰는 쪽만 실행하면 됩니다. git 이 없으면 먼저 `winget install -e --id Git.Git` 로 설치하고 새 창을 엽니다.
+1. GitHub 저장소 `djtutol/av1batch` 를 마켓플레이스로 등록하고 플러그인을 설치합니다. 쓰는 쪽만 실행하면 됩니다. git 이 없으면 먼저 `winget install -e --id Git.Git` 로 설치하고 새 창을 엽니다.
    ```powershell
-   git clone https://github.com/djtutol/av1batch.git $HOME\av1batch
-
    # Claude Code
-   claude plugin marketplace add $HOME\av1batch
+   claude plugin marketplace add djtutol/av1batch
    claude plugin install av1batch@av1batch
 
    # Codex CLI
-   codex plugin marketplace add $HOME\av1batch
+   codex plugin marketplace add djtutol/av1batch
    codex plugin add av1batch@av1batch
    ```
-   설치한 뒤 Claude Code·Codex CLI 를 새로 시작합니다. 플러그인에 스크립트와 설치 점검 스크립트가 함께 들어 있습니다.
+   설치한 뒤 Claude Code·Codex CLI 를 새로 시작합니다. 플러그인에 스크립트와 설치 점검 스크립트가 함께 들어 있습니다. 플러그인 대신 skill 만 설치하는 방법(`npx skills add`)과 갱신은 [설치](#설치)에 있습니다.
 2. 이렇게 부탁합니다. 경로만 바꿔 그대로 붙여 넣으세요.
    ```text
    D:\Videos\여름 휴가.mp4 파일 하나만 AV1 으로 시험 변환해 줘. 원본과 같은 폴더의 다른 파일은 건드리지 말고, 필요한 프로그램이 없으면 설치하기 전에 먼저 물어봐 줘.
@@ -61,6 +61,7 @@ Claude Code 또는 Codex CLI 에 플러그인을 설치하고, 파일 하나를 
 ## AI 없이 바로 쓰기 (Windows)
 
 ```powershell
+git clone https://github.com/djtutol/av1batch.git $HOME\av1batch   # git 이 없으면 먼저 winget install -e --id Git.Git
 cd $HOME\av1batch
 powershell -ExecutionPolicy Bypass -File .\skills\av1batch\scripts\setup-windows.ps1            # 확인만 함. 아무것도 바꾸지 않음
 powershell -ExecutionPolicy Bypass -File .\skills\av1batch\scripts\setup-windows.ps1 -Install   # 없는 것만 winget 으로 설치. 설치 뒤 새 창 열기
@@ -418,16 +419,26 @@ python3 av1batch.py /mnt/d/Videos
 
 | | Claude Code | Codex CLI |
 |---|---|---|
-| 마켓플레이스 등록 | `claude plugin marketplace add <저장소 폴더>` | `codex plugin marketplace add <저장소 폴더>` |
+| 마켓플레이스 등록 | `claude plugin marketplace add djtutol/av1batch` | `codex plugin marketplace add djtutol/av1batch` |
 | 설치 | `claude plugin install av1batch@av1batch` | `codex plugin add av1batch@av1batch` |
 | 확인 | `claude plugin list` | `codex plugin list` |
+| 갱신 | `claude plugin marketplace update av1batch` 후 `claude plugin update av1batch@av1batch` | `codex plugin marketplace upgrade av1batch` 후 `codex plugin remove av1batch@av1batch`, `codex plugin add av1batch@av1batch` |
 | 제거 | `claude plugin uninstall av1batch@av1batch` | `codex plugin remove av1batch@av1batch` |
 
 - 마켓플레이스 정의는 `.claude-plugin/marketplace.json`(Claude Code), `.agents/plugins/marketplace.json`(Codex CLI), 플러그인 정의는 `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` 입니다. 스크립트(`av1batch.py`, `setup-windows.ps1`)는 skill 폴더 안 `skills/av1batch/scripts/` 에, 요청에 따라 읽는 참고 문서는 `skills/av1batch/references/` 에 있어, 설치할 때 복사되는 플러그인 캐시에도 함께 들어갑니다.
-- 받아 둔 저장소 폴더를 등록하는 방법으로 확인했습니다(Windows, Claude Code 2.1.347, Codex CLI 0.177.3). 저장소를 `git pull` 로 갱신한 뒤에는:
+- GitHub 저장소(`djtutol/av1batch`)를 등록하는 방법으로 확인했습니다(Windows, Claude Code 2.1.347, Codex CLI 0.177.3. 빈 설정 폴더에서 위 두 줄로 설치하고, 플러그인 캐시 안의 스크립트로 `--try` 까지 실행). 둘 다 설치할 때 플러그인을 캐시(`~/.claude/plugins/cache`, `~/.codex/plugins/cache`)에 복사해 읽으므로, 새 버전은 위 표의 갱신 명령으로 받고 CLI 를 다시 시작합니다.
+- 플러그인은 아무것도 자동으로 설치하지 않습니다. 빠진 프로그램은 AI 가 `setup-windows.ps1` 로 확인한 뒤, 사용자가 동의할 때만 `-Install` 로 설치합니다.
+- 개발용으로는 받아 둔 저장소 폴더를 등록해도 됩니다(`claude plugin marketplace add <저장소 폴더>`, `codex plugin marketplace add <저장소 폴더>`). 저장소를 `git pull` 로 갱신한 뒤에는:
   - Claude Code: 등록한 저장소 폴더의 `skills/` 를 바로 읽으므로, Claude Code 를 다시 시작하면 새 내용을 씁니다.
   - Codex CLI: 설치할 때 `~/.codex/plugins/cache` 에 복사한 것을 읽으므로, `codex plugin remove av1batch@av1batch` 후 `codex plugin add av1batch@av1batch` 로 다시 설치하고 Codex CLI 를 다시 시작합니다.
-- 플러그인은 아무것도 자동으로 설치하지 않습니다. 빠진 프로그램은 AI 가 `setup-windows.ps1` 로 확인한 뒤, 사용자가 동의할 때만 `-Install` 로 설치합니다.
+
+플러그인 대신 skill 만 설치하려면 skills CLI 를 씁니다(Node.js 필요).
+
+```bash
+npx skills add djtutol/av1batch -g -a claude-code -a codex -y
+```
+
+`~/.agents/skills/av1batch`(Codex CLI 가 읽는 곳)에 skill 폴더(스크립트와 참고 문서 포함)를 받고, `~/.claude/skills/av1batch`(Claude Code 가 읽는 곳)에 그 폴더로 가는 링크를 만듭니다. 아래 링크 설치와 같은 자리입니다. 스크립트는 환경 변수 없이 찾습니다(Windows, skills CLI 1.11.0 에서 빈 홈 폴더로 설치해 그 안의 스크립트로 `--try` 까지 확인). 갱신은 `npx skills update -g -y`, 제거는 `npx skills remove av1batch -g -y` 입니다.
 
 플러그인 대신 skill 폴더만 링크해도 됩니다. 저장소를 받은 폴더에서 skill 폴더를 링크합니다. 링크로 두면 `git pull` 만으로 skill 도 함께 갱신되고, AI 가 스크립트 위치를 자동으로 찾습니다.
 

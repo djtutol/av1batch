@@ -1,30 +1,41 @@
-# 비공개 저장소에서 Actions 사용량을 아끼려고 자동 실행을 끔. 공개로 바꾸면 pull_request 트리거를 되살린다.
 # Runs tests/ on pull requests, on release tags (v*) and when started by hand (Actions > tests > Run workflow).
 #
-# Minutes: this repository is private, so Windows minutes count twice and each job is billed in whole
-# minutes. A pull request runs two jobs: Windows on Python 3.12 (what setup-windows.ps1 -Install puts in)
-# and Linux on Python 3.8 (the minimum the README and setup-windows.ps1 accept, and the tests Windows skips:
-# the README's sh restore example). A release tag or a manual run adds Windows on Python 3.8. Pushes to
-# main do not run: a pull request is merged with its tested head (gh pr merge --match-head-commit), so the
-# same tree would run again. macOS is left out: its only own test path is the same sh restore, and macOS
-# minutes cost ten times Linux minutes.
+# Minutes: the repository is public, so the standard GitHub-hosted runners used here cost nothing, macOS
+# and Windows included. Every run therefore has the same four jobs: Windows on Python 3.8 (the minimum the
+# README and setup-windows.ps1 accept) and 3.12 (what setup-windows.ps1 -Install puts in), Linux on Python
+# 3.8 (also the tests Windows skips: the README's sh restore example) and macOS on Python 3.12. macOS has
+# code no other runner reaches: renamex_np(RENAME_EXCL) for a name that must not be written over, the
+# F_FULLFSYNC disk write and caffeinate. Pushes to main do not run: a pull request is merged with its tested
+# head (gh pr merge --match-head-commit), so the same tree would run again.
 #
 # A pull request that changes only files the tests never read (other Markdown files, docs/, LICENSE) is
 # not run. README.md, README.en.md and everything under skills/ (SKILL.md and its references) are read by
-# tests/, so changing them runs the tests. No branch protection requires this check (a private
-# repository on the free plan cannot have it), so a pull request that is not run can still be merged.
+# tests/, so changing them runs the tests. No branch protection or ruleset requires this check: with the
+# paths filter, a required check would leave a pull request that is not run waiting for it.
 #
-# ffmpeg: a BtbN build (the source the README names for Linux/WSL; libsvtav1, libx264, aac) is put
-# on each runner and given to the tests through AV1BATCH_FFDIR, so the real-ffmpeg trial runs instead
-# of being skipped. FFMPEG_BRANCH picks BtbN's rolling build of one release branch rather than master;
-# BtbN keeps only the newest release branches, so when the download fails, move it to a newer one.
-# The unpacked ffmpeg and ffprobe are cached under the build's name. A cache made by a pull request
-# serves only that pull request's later pushes (and a manual run on main, all of them), so a new pull
+# ffmpeg: Windows and Linux get a BtbN build (the source the README names for Linux/WSL; libsvtav1,
+# libx264, aac), macOS gets Homebrew's ffmpeg (what the README names for macOS; BtbN has no macOS build).
+# It is given to the tests through AV1BATCH_FFDIR, so the real-ffmpeg trial runs instead of being skipped.
+# FFMPEG_BRANCH picks BtbN's rolling build of one release branch rather than master; BtbN keeps only the
+# newest release branches, so when the download fails, move it to a newer one. Homebrew's ffmpeg is its
+# current release and is not pinned.
+# The unpacked BtbN ffmpeg and ffprobe are cached under the build's name. A cache made by a pull request
+# serves only that pull request's later pushes (and a run on main, all of them), so a new pull
 # request downloads the current rolling build once and keeps it for its later pushes.
 # The job summary gives unittest's totals (skipped=N); each skipped test and its reason is in the log.
 name: tests
 
 on:
+  pull_request:
+    # The last pattern that matches a file decides; the run starts when any changed file is kept.
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!LICENSE"
+      - "README.md"
+      - "README.en.md"
+      - "skills/**"
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -43,15 +54,19 @@ jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10  # a run takes about 3.5 minutes on Windows and 1 on Linux
+    timeout-minutes: ${{ matrix.timeout }}  # a run takes about 3.5 minutes on Windows and 1 on Linux
     strategy:
       fail-fast: false
       matrix:
-        # Pull requests: Windows / 3.12 and Linux / 3.8. Release tags and manual runs: also Windows / 3.8.
         # ubuntu-24.04 is pinned: setup-python has Python 3.8 builds for Ubuntu up to 24.04.
-        include: ${{ fromJSON(github.event_name == 'pull_request'
-          && '[{"os":"windows-latest","python":"3.12"},{"os":"ubuntu-24.04","python":"3.8"}]'
-          || '[{"os":"windows-latest","python":"3.8"},{"os":"windows-latest","python":"3.12"},{"os":"ubuntu-24.04","python":"3.8"}]') }}
+        # macOS takes Python 3.12: macos-latest is arm64, and setup-python's later 3.8 builds for macOS are
+        # x64 only; Linux covers 3.8.
+        # macOS has more time for Homebrew's ffmpeg, which is installed on each run.
+        include:
+          - { os: windows-latest, python: "3.8", timeout: 10 }
+          - { os: windows-latest, python: "3.12", timeout: 10 }
+          - { os: ubuntu-24.04, python: "3.8", timeout: 10 }
+          - { os: macos-latest, python: "3.12", timeout: 20 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -61,6 +76,7 @@ jobs:
 
       # The key is the name of the build downloaded below. Only bin/ffmpeg and bin/ffprobe are kept.
       - name: Cache ffmpeg
+        if: runner.os != 'macOS'
         id: ffmpeg-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -86,10 +102,21 @@ jobs:
           curl -sSfL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n$FFMPEG_BRANCH-latest-linux64-gpl-$FFMPEG_BRANCH.tar.xz" \
             | tar xJ --strip-components=1 -C "$RUNNER_TEMP/ffmpeg" --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
 
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install ffmpeg
+
       - name: Check ffmpeg
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then dir="$RUNNER_TEMP\\ffmpeg\\bin"; else dir="$RUNNER_TEMP/ffmpeg/bin"; fi
+          case "$RUNNER_OS" in
+            Windows) dir="$RUNNER_TEMP\\ffmpeg\\bin" ;;
+            macOS) dir="$(brew --prefix ffmpeg)/bin" ;;
+            *) dir="$RUNNER_TEMP/ffmpeg/bin" ;;
+          esac
           echo "AV1BATCH_FFDIR=$dir" >> "$GITHUB_ENV"
           "$dir/ffmpeg" -hide_banner -version | sed -n 1p
           "$dir/ffprobe" -hide_banner -version | sed -n 1p
