@@ -202,8 +202,12 @@ class FakeChild:
     def __init__(self, polls=(None,), output=b"", ready_at=None, ready_pid=5555):
         self.polls, self.output, self.ready_at, self.ready_pid, self.calls, self.n = list(polls), output, ready_at, \
             ready_pid, [], 0
+        self.awake = []  # macOS: the caffeinate that --detach starts beside the run, kept apart from calls
 
     def __call__(self, cmd, **kw):
+        if cmd[0] == "caffeinate":
+            self.awake.append(cmd)
+            return mock.Mock()
         self.calls.append((cmd, kw))
         token = kw["env"][av1batch.DETACHED_ENV]  # the run builds its ready file from the token, in its root
         output = self.output(token) if callable(self.output) else \

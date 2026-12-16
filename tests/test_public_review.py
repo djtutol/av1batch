@@ -817,7 +817,9 @@ class FolderSync(Tmp):
         for files. The errors are for every folder, or the folder only."""
         real_open, real_fsync, real_close = os.open, os.fsync, os.close
         opened = {}
-        hit = lambda path: only is None or Path(path) == Path(only)
+        # os.path, not Path: with os.name played as posix, Python 3.8's Path() makes a PosixPath, which Windows refuses
+        key = lambda path: os.path.normcase(os.path.abspath(os.fspath(path)))
+        hit = lambda path: only is None or key(path) == key(only)
 
         def open_(path, flags, *a):
             if os.path.isdir(path):

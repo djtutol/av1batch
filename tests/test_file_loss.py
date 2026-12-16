@@ -3,7 +3,7 @@
 ffmpeg/ffprobe are replaced by stubs, so no real video, encoder or batch folder is needed.
 Run from the repository root:  python -m unittest discover -s tests -v
 """
-import atexit, contextlib, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
+import atexit, contextlib, gc, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from stat import S_ISDIR
 from pathlib import Path
 from unittest import mock
@@ -116,6 +116,10 @@ class Tmp(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="av1batch-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.addCleanup(setattr, av1batch, "RUN_LOG", None)
+        # A main() that ended in SystemExit can leave its root's lock file open in a reference cycle until the garbage
+        # is collected. The lock's name comes from the folder's number, which a later test's new folder can be given
+        # again (Linux), so close such a file here: else that test's run finds the folder "already" locked.
+        self.addCleanup(gc.collect)
 
     def write(self, path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
