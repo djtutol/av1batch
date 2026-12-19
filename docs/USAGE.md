@@ -15,7 +15,7 @@
    ```powershell
    python av1batch.py D:\Videos --dry-run
    ```
-3. 대기열의 첫 파일 하나만 제자리에서 변환해 봅니다. 원본은 지우지 않고 `D:\Videos_orig` 아래 같은 경로로 옮깁니다.
+3. 한 개만 제자리에서 변환해 봅니다. 대기열 순서대로 처리하다가 변환에 성공한 파일이 1개가 되면 멈춥니다. 건너뛰거나 실패한 파일은 세지 않으므로, 변환되는 파일이 목록의 첫 파일이 아닐 수 있습니다. 변환된 파일의 원본은 지우지 않고 `D:\Videos_orig` 아래 같은 경로로 옮깁니다. 특정 파일 하나만 시험하려면 `--try <파일>` 을 쓰세요.
    ```powershell
    python av1batch.py D:\Videos --limit 1
    ```
@@ -40,7 +40,7 @@ python3 av1batch.py --try "/mnt/d/Videos/여름 휴가.mp4"
 # 1. 무엇을 어떤 순서로 처리할지만 보기
 python3 av1batch.py /mnt/d/Videos --dry-run
 
-# 2. 대기열의 첫 파일 하나만 제자리 변환. 원본은 지우지 않고 /mnt/d/Videos_orig 로 옮김
+# 2. 대기열 순서대로 하다가 변환에 성공한 파일이 1개가 되면 멈춤(첫 파일이 아닐 수 있음). 원본은 지우지 않고 /mnt/d/Videos_orig 로 옮김
 python3 av1batch.py /mnt/d/Videos --limit 1
 
 # 3. 결과(.mkv)를 재생해 보고 괜찮으면 전체 실행. 원본은 계속 /mnt/d/Videos_orig 로 옮김
@@ -80,7 +80,7 @@ python3 av1batch.py /mnt/d/Videos
 
 요청 예:
 
-- `D:\Videos 를 AV1 으로 바꾸면 얼마나 줄어들지 먼저 보여 줘` → `--dry-run` 결과를 요약
+- `D:\Videos 를 AV1 으로 바꾸면 무엇을 처리할지 먼저 보여 줘` → `--dry-run` 결과를 요약
 - `D:\Videos\여름 휴가.mp4 하나만 시험 변환해 줘` → `--try` (원본과 다른 파일은 그대로)
 - `전체 변환 시작하고 원본은 지워 줘` → 이 버전에서는 원본 삭제가 꺼져 있다고 알리고, 원본을 `_orig` 에 남기는 기본 실행을 터미널과 분리해 시작한 뒤 확인하고 직접 지우는 방법을 안내
 - `변환 어디까지 됐어?` → 로그와 `state.tsv` 를 요약

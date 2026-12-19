@@ -12,14 +12,14 @@
 | `--cq` | 38 | av1_nvenc 품질 (0~63, 낮을수록 고화질·대용량) |
 | `--nv-preset-4k` / `--nv-preset` | p1 / p2 | 긴 변 2560 이상 / 그 미만 (p1 이 가장 빠름) |
 | `--crf` / `--preset` | 30 / 6 | libsvtav1 품질 / 속도 (preset 이 클수록 빠름) |
-| `--skip-codec` | `hevc` | 이 코덱 원본은 건드리지 않음. `none` 이면 모두 변환 |
+| `--skip-codec` | `hevc` | 폴더 변환에서 이 코덱 원본은 건드리지 않음. `none` 이면 HEVC 도 변환함. AV1 은 `none` 이어도 계속 건너뜀 |
 | `--max-ratio` | 0.85 | 출력이 원본의 이 비율보다 크면 원본 유지 |
 | `--backup-dir` | `<root>_orig` | 원본(삭제하지 않는 경우) 백업 위치 |
 | `--delete-original` | 이 버전에서 사용 불가 | 이 버전에서는 꺼져 있음. 붙이면 아무것도 읽거나 바꾸지 않고 안내와 함께 종료 코드 2 로 끝남. 원본은 백업 폴더에서 직접 확인하고 지움([원본을 지우기 전에](ORIGINALS.md#원본을-지우기-전에), [#79](https://github.com/djtutol/av1batch/issues/79)) |
 | `--delete-vr-original` | 이 버전에서 사용 불가 | `--delete-original` 과 같이 꺼져 있음 |
 | `--archive-dir` | 없음 | 백업된 원본을 옮길 Windows 폴더 (Windows·WSL) |
 | `--min-free-gb` | 30 | 여유 공간이 이보다 작아지면 멈춤 |
-| `--limit` | 0 | N개 변환 후 멈춤 (건너뛴 파일은 세지 않음) |
+| `--limit` | 0 | 변환에 성공한 파일이 N개가 되면 멈춤 (건너뛰거나 실패한 파일은 세지 않음) |
 | `--retry-failed` | 꺼짐 | 실패 기록된 파일 다시 시도 |
 | `--no-hwdec` | 꺼짐 | NVENC 사용 시에도 CPU 디코딩 |
 | `--no-estimate` | 꺼짐 | 샘플 압축률 예측 생략 |
@@ -61,7 +61,7 @@ README 그림의 두 편입니다. 저작자와 조건이 분명한 공개 영�
 | Big Buck Bunny, 3840x2160, 30 fps, 10분 35초 | H.264 8 Mbps, 0.63 GB | 0.51 GB | 80% | 97.6 |
 
 - 조건: av1batch 0.4.1, 기본 설정(NVENC, `--cq 38`, 4K preset p1), RTX 4060, 드라이버 621.14, ffmpeg n9.1, Windows 11. CPU 는 4코어만 쓰게 묶었습니다.
-- VMAF 는 100 에 가까울수록 원본과 비슷하다는 점수입니다. 변환본을 원본과 비교했고, `vmaf_4k_v0.6.1` 모델로 두 영상의 프레임을 번호로 맞춰 10프레임마다 한 장씩 잰 평균입니다. 눈으로 본 화질을 보증하지는 않으니 직접 재생해 비교하세요.
+- VMAF 는 사람 눈에 원본과 얼마나 비슷하게 보일지 예측한 점수이고, 100 에 가까울수록 비슷합니다. 100 이어도 원본과 같다는 뜻은 아닙니다. 변환본을 원본과 비교했고, `vmaf_4k_v0.6.1` 모델로 두 영상의 프레임을 번호로 맞춰 10프레임마다 한 장씩 잰 평균입니다. 눈으로 본 화질을 보증하지는 않으니 직접 재생해 비교하세요.
 - 실제 출력: [example-run.txt](images/example-run.txt). 파일 하나를 `--try` 로 변환한 출력과 폴더 변환 출력입니다. 몇 초마다 나오는 진행 줄(`frame=...`)과 이어진 빈 줄만 뺐습니다. 그림에는 그중 여섯 줄을 옮겼고, 긴 줄은 줄을 나눴습니다.
 - 출처와 라이선스: 두 편 모두 [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) 입니다. 이 저장소에는 영상이나 장면 그림을 넣지 않았습니다.
   - Tears of Steel: (CC) Blender Foundation | mango.blender.org. [`tearsofsteel_4k.mov.zip`](https://download.blender.org/demo/movies/ToS/)

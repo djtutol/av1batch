@@ -3,13 +3,13 @@
   <rect x="1" y="1" width="638" height="200" rx="12" fill="#ffffff" stroke="#d1d9e0" stroke-width="1.5"/>
   <g id="film1">
     <text x="24" y="40" font-size="19" fill="#59636e">4K 영화 (73 Mbps)</text>
-    <text x="616" y="40" font-size="21" font-weight="700" text-anchor="end" fill="#1f2328">6.74 → 0.66 GB (10%)</text>
+    <text x="616" y="40" font-size="21" font-weight="700" text-anchor="end" fill="#1f2328">6.74 → 0.66 GB (원본의 10%)</text>
     <rect class="before" x="24" y="52" width="592" height="22" rx="4" fill="#c8d1da"/>
     <rect class="after" x="24" y="52" width="58.0" height="22" rx="4" fill="#2a78d6"/>
   </g>
   <g id="film2">
     <text x="24" y="114" font-size="19" fill="#59636e">4K 애니메이션 (8 Mbps)</text>
-    <text x="616" y="114" font-size="21" font-weight="700" text-anchor="end" fill="#1f2328">0.63 → 0.51 GB (80%)</text>
+    <text x="616" y="114" font-size="21" font-weight="700" text-anchor="end" fill="#1f2328">0.63 → 0.51 GB (원본의 80%)</text>
     <rect class="before" x="24" y="126" width="592" height="22" rx="4" fill="#c8d1da"/>
     <rect class="after" x="24" y="126" width="479.2" height="22" rx="4" fill="#2a78d6"/>
   </g>

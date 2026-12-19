@@ -74,7 +74,8 @@ class FirstScreen(unittest.TestCase):
         measured = " ".join(section(read(README), "얼마나 줄어드나요").split())
         table = section(guide("OPTIONS.md"), "실측 예 (RTX 40 시리즈 GPU, cq 38)")
         self.assertIn("| 4K·VR H.264 용량 | 원본의 35~52% (비트레이트가 낮은 4K 원본은 약 68%) |", table)
-        for needle in ("35~52%", "약 68%", "4K·VR H.264", "RTX 40 시리즈", "`--cq 38`", "모든 영상이 이만큼 줄지는 않아요"):
+        for needle in ("35~52%", "약 68%", "4K·VR H.264", "RTX 40 시리즈", "`--cq 38`", "모든 영상이 이만큼 줄지는 않아요",
+                       "위 그림과 별도로 잰", "폴더를 변환할 때는 이미 AV1이나 HEVC인 영상을 건너뛰고", "원본의 85%보다 크면"):
             self.assertIn(needle, measured)
 
     def test_install_commands_match_the_manifests(self):
@@ -105,25 +106,43 @@ class SafetyNotes(unittest.TestCase):
     def test_readme_says_them_and_leads_to_the_details(self):
         notes = section(read(README), "꼭 알아 두세요")
         for needle in (
-                "손실 변환", "되돌릴 수 없어요",                                    # lossy, and a deleted original is gone
+                # whole sentences where a changed word would turn the meaning round ("무손실 변환" holds "손실 변환")
+                "- **손실 변환이에요.** 화질이 조금 떨어지고, 원본을 지우면 되돌릴 수 없어요.",
                 "`<폴더>_orig`", "(docs/ORIGINALS.md#원본-되돌리기)",               # originals are kept, and come back
                 "0.4.1", "`--delete-original`", "꺼져 있어요",                      # the delete option is off
                 "(docs/ORIGINALS.md#원본을-지우기-전에)",                            # what to check before deleting by hand
-                "오래된", "재생하지 못할 수 있어요",                                 # players
+                "변환본을 재생해 확인한 원본만 직접 지우세요.", "오래된", "재생하지 못할 수 있어요",
                 "Dolby Vision", "HDR10+", "인터레이스", "(docs/LIMITS.md#시작하기-전에)",  # not kept
-                "ffmpeg 6.1", "HDR 영상은 7.1", "며칠"):
+                "ffmpeg와 ffprobe 6.1 이상", "HDR 영상은 7.1 이상 권장", "시험을 통과하면 GPU로, 아니면 CPU로", "며칠"):
             self.assertIn(needle, notes)
+        for text in (read(README), *map(guide, GUIDES)):
+            self.assertNotIn("무손실", text)
+
+    def test_cpu_speed_is_the_guides_own(self):
+        slower = re.search(r"CPU는 (약 \d+배) 느리고", section(read(README), "꼭 알아 두세요"))[1]
+        self.assertIn(f"`svt`(CPU, {slower} 느림)", section(guide("INSTALL.md"), "준비물"))
+        self.assertIn(f"{slower} 느림) |", section(guide("OPTIONS.md"), "옵션"))
+
+    def test_one_file_of_a_folder_is_not_the_first_file(self):
+        """--limit 1 stops after one success: what it converts may not be the first in the list; --try takes the file named."""
+        steps = section(read(README), "폴더 전체 변환")
+        for needle in ("변환에 성공한 파일이 한 개가 되면 멈추고, 그 원본을 `_orig`로 옮겨요", "첫 파일이 아닐 수 있어요", "시험 변환을 쓰세요"):
+            self.assertIn(needle, steps)
+        usage = section(guide("USAGE.md"), "폴더 전체 변환 (Windows)")
+        for needle in ("변환에 성공한 파일이 1개가 되면 멈춥니다", "목록의 첫 파일이 아닐 수 있습니다", "`--try <파일>` 을 쓰세요"):
+            self.assertIn(needle, usage)
 
     def test_details_are_in_the_guides(self):
         before = section(guide("LIMITS.md"), "시작하기 전에")
-        for needle in ("**손실 변환입니다.**", "원본을 지운 뒤에는 되돌릴 수 없습니다", "`--delete-original`, `--delete-vr-original`",
+        for needle in ("- **손실 변환입니다.**", "원본을 지운 뒤에는 되돌릴 수 없습니다", "`--delete-original`, `--delete-vr-original`",
                        "꺼져 있습니다", "종료 코드 2", "`_orig` 를 직접 확인한 뒤 손으로 지우세요", "issues/79", "**재생 기기를 확인하세요.**",
                        "**ffmpeg 6.1 이상**", "HDR 원본은 7.1 이상", "이런 원본은 지우지 마세요", "Dolby Vision, HDR10+", "투명(알파)",
                        "인터레이스", "데이터 트랙", "폐쇄 자막", "12비트 이상은 10비트로", "RGB 원본의 색", "비디오 트랙이 둘 이상인 파일"):
             self.assertIn(needle, before)
         delete = section(guide("ORIGINALS.md"), "원본을 지우기 전에")
         for needle in ("이 버전(0.4.1)에서는 `--delete-original` 이 꺼져 있어", "지운 원본은 되돌릴 수 없습니다", "1. 시험 실행",
-                       "2. 기본 실행", "3. 결과 확인", "4. `_orig` 를 직접 확인한 뒤 지우기", "`turned off in this version`",
+                       "2. 기본 실행", "3. 결과 확인", "4. `_orig` 를 직접 확인한 뒤 지우기: 변환본과 짝이 맞는지 확인하고, 확인이 끝난 원본만 `D:\\Videos_orig` 에서 손으로 지웁니다.",
+                       "`turned off in this version`",
                        "`WARNING: this run deletes files.`"):
             self.assertIn(needle, delete)
         options = section(guide("OPTIONS.md"), "옵션")
@@ -184,7 +203,7 @@ class Picture(unittest.TestCase):
                             for c in ("before", "after"))
                     self.assertAlmostEqual(b / a, float(after) / float(before), delta=0.01)
                     words = ["".join(t.itertext()) for t in bars.iter(self.NS + "text")]
-                    self.assertIn(f"{before} → {after} GB ({percent}%)", words)
+                    self.assertIn(f"{before} → {after} GB (원본의 {percent}%)", words)
             self.assertIn("크게 달라요", "".join(self.group(path, "legend").itertext()))
 
     def test_light_and_dark_differ_only_in_color(self):
@@ -197,15 +216,24 @@ class Picture(unittest.TestCase):
         img = re.search(r'<img src="([^"]+)" width="\d+" alt="([^"]+)">', top)
         self.assertEqual(img[1], LIGHT)
         for before, after, percent in self.films():
-            self.assertIn(f"{before} GB에서 {after} GB로({percent}%)", img[2])
+            self.assertIn(f"{before} GB에서 {after} GB로(원본의 {percent}%)", img[2])
         caption = top[top.index("</picture>"):]
-        for needle in ("Tears of Steel, Big Buck Bunny, CC BY 3.0", "대표값이 아니라", "영상마다 달라요", "(docs/OPTIONS.md#실행-예)"):
+        for needle in ("Tears of Steel, Big Buck Bunny, CC BY 3.0", "변환한 뒤 남은 크기", "100에 가까울수록 원본과 비슷하게 보임", "대표값이 아니라",
+                       "영상마다 달라요", "(docs/OPTIONS.md#실행-예)"):
             self.assertIn(needle, caption)
 
     def test_quality_scores_match_the_table(self):
         rows = re.findall(r"^\| (Tears of Steel|Big Buck Bunny),.*\| (\d+)% \| ([\d.]+) \|$", section(guide("OPTIONS.md"), "실행 예"), re.M)
         self.assertEqual([r[1] for r in rows], [f[2] for f in self.films()])
         self.assertIn(f"{rows[0][2]}와 {rows[1][2]}", read(README).split("\n## ")[0])
+
+    def test_bit_rates_match_the_table(self):
+        table = re.findall(r"^\| (?:Tears of Steel|Big Buck Bunny),.*\| H\.264 (\d+ Mbps), ", section(guide("OPTIONS.md"), "실행 예"), re.M)
+        self.assertEqual(len(table), 2)
+        for path in (LIGHT, DARK):
+            for n, rate in enumerate(table, 1):
+                self.assertIn(f"({rate})", "".join(self.group(path, f"film{n}").itertext()))
+        self.assertEqual(re.findall(r"\d+ Mbps", read(README)), table)  # the picture's words for a screen reader
 
     def test_no_personal_path_in_the_recorded_run(self):
         for path in (RUN, REPO / LIGHT, REPO / DARK):

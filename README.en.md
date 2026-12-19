@@ -53,7 +53,7 @@ Install the plugin in Claude Code or Codex CLI, pick one video, and ask. Command
    The AI checks Python, ffmpeg and ffprobe (and asks before installing what is missing), converts only that file with `--try`, and tells you where the output is and how big it is.
 3. Check the result. The output is a new file, `D:\Videos\av1batch-trial\summer trip.av1.mkv`; the original stays where it was. Play and compare, then delete the `av1batch-trial` folder when you are done. A second trial makes `summer trip.av1 (2).mkv` instead of overwriting.
 
-Next requests: `How much smaller would D:\Videos get? Show me first` → `Start converting it, keep the originals` → `How far along is it?`
+Next requests: `What would be converted in D:\Videos? Show me first` → `Start converting it, keep the originals` → `How far along is it?`
 
 ## Without an AI (Windows)
 
@@ -69,7 +69,7 @@ python av1batch.py D:\Videos                          # the whole folder; origin
 ```
 
 - The setup check looks for Python 3.8+, and ffmpeg (with an AV1 encoder) and ffprobe that actually run. Only with `-Install` does it install, and only what is missing (Python 3.12, Gyan.FFmpeg); running it again leaves working tools alone. If it says to run Python as `py -3`, use that instead of `python`.
-- `--try` reads exactly that one file. A folder's `--limit 1` is different: it converts the first file of the queue (the largest) in place and moves its original to `_orig`. Folder runs leave `av1batch-trial` folders out.
+- `--try` reads exactly that one file. A folder's `--limit 1` is different: it works down the queue (usually largest first) and stops once one file has been converted in place, its original moved to `_orig`. Skipped and failed files do not count, so that file may not be the first in the list. Folder runs leave `av1batch-trial` folders out.
 - Linux, WSL and macOS work the same with `python3` and paths such as `/mnt/d/Videos`; to install what it needs there, see [Linux, WSL and macOS](#linux-wsl-and-macos).
 - The script itself is `skills/av1batch/scripts/av1batch.py`. The `av1batch.py` in the repository folder only runs it with the same arguments, so the `python av1batch.py ...` commands here work from the repository folder as written.
 
@@ -108,7 +108,7 @@ Once the one-file trial looks good. `D:\Videos` stands for your folder. Nothing 
    python av1batch.py D:\Videos --dry-run
    ```
    Video files of 1,000,000 bytes or less are left out of folder runs. When there are any, a line below the summary says `N video files of 1,000,000 bytes or less left out`; they are not listed. `--try` converts one of them.
-3. Convert the first file of the queue in place. The original is moved, not deleted, to the same relative path under `D:\Videos_orig`.
+3. Convert one file in place. The run works down the queue and stops once one file has been converted; skipped and failed files do not count, so it may not be the first in the list. The original of the converted file is moved, not deleted, to the same relative path under `D:\Videos_orig`. To try one file you pick, use `--try <file>`.
    ```powershell
    python av1batch.py D:\Videos --limit 1
    ```
