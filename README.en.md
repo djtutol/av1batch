@@ -1,10 +1,12 @@
 # av1batch
 
-[한국어 README](README.md) (full reference: options, how it works, troubleshooting)
+[한국어 README](README.md) · full reference in Korean: [all options](docs/OPTIONS.md), [how it works](docs/HOW-IT-WORKS.md), [troubleshooting](docs/TROUBLESHOOTING.md)
 
-av1batch converts videos to AV1 (`.mkv`) to save disk space. Try one file you pick first; if you like the result, convert the whole folder. It checks every output before it touches an original, and it never deletes one: in this version `--delete-original` is turned off.
+av1batch is a Python script, and a skill for Claude Code and Codex CLI, that converts videos to AV1 (`.mkv`) to save disk space. Try one file you pick first; if you like the result, convert the whole folder. It checks every output before it touches an original, and it never deletes one: in this version `--delete-original` is turned off.
 
-Install in Claude Code: `claude plugin marketplace add djtutol/av1batch`, then `claude plugin install av1batch@av1batch`. Codex CLI, and the rest of the first trial: [Quick start](#quick-start-let-your-ai-try-one-file).
+Install in Claude Code: `claude plugin marketplace add djtutol/av1batch`, then `claude plugin install av1batch@av1batch`. Codex CLI: `codex plugin marketplace add djtutol/av1batch`, then `codex plugin add av1batch@av1batch`. The rest of the first trial: [Quick start](#quick-start-let-your-ai-try-one-file). It also needs Python 3.8 or later, and ffmpeg with an AV1 encoder.
+
+Without an AI: `git clone https://github.com/djtutol/av1batch.git`, then `python av1batch.py --try "D:\Videos\clip.mp4"` in that folder. It converts only that file, into a new `av1batch-trial` folder beside it; the original stays as it is ([Without an AI](#without-an-ai-windows)).
 
 ## Before you start
 
@@ -51,7 +53,7 @@ Install the plugin in Claude Code or Codex CLI, pick one video, and ask. Command
    The AI checks Python, ffmpeg and ffprobe (and asks before installing what is missing), converts only that file with `--try`, and tells you where the output is and how big it is.
 3. Check the result. The output is a new file, `D:\Videos\av1batch-trial\summer trip.av1.mkv`; the original stays where it was. Play and compare, then delete the `av1batch-trial` folder when you are done. A second trial makes `summer trip.av1 (2).mkv` instead of overwriting.
 
-Next requests: `How much smaller would D:\Videos get? Show me first` → `Start converting it, keep the originals` → `How far along is it?`
+Next requests: `What would be converted in D:\Videos? Show me first` → `Start converting it, keep the originals` → `How far along is it?`
 
 ## Without an AI (Windows)
 
@@ -67,7 +69,7 @@ python av1batch.py D:\Videos                          # the whole folder; origin
 ```
 
 - The setup check looks for Python 3.8+, and ffmpeg (with an AV1 encoder) and ffprobe that actually run. Only with `-Install` does it install, and only what is missing (Python 3.12, Gyan.FFmpeg); running it again leaves working tools alone. If it says to run Python as `py -3`, use that instead of `python`.
-- `--try` reads exactly that one file. A folder's `--limit 1` is different: it converts the first file of the queue (the largest) in place and moves its original to `_orig`. Folder runs leave `av1batch-trial` folders out.
+- `--try` reads exactly that one file. A folder's `--limit 1` is different: it works down the queue (usually largest first) and stops once one file has been converted in place, its original moved to `_orig`. Skipped and failed files do not count, so that file may not be the first in the list. Folder runs leave `av1batch-trial` folders out.
 - Linux, WSL and macOS work the same with `python3` and paths such as `/mnt/d/Videos`; to install what it needs there, see [Linux, WSL and macOS](#linux-wsl-and-macos).
 - The script itself is `skills/av1batch/scripts/av1batch.py`. The `av1batch.py` in the repository folder only runs it with the same arguments, so the `python av1batch.py ...` commands here work from the repository folder as written.
 
@@ -89,7 +91,7 @@ Claude Code and Codex CLI use the same skill (`skills/av1batch`) and the same sc
   - Claude Code reads `skills/` straight from the folder you added: start Claude Code again.
   - Codex CLI reads the copy it made in `~/.codex/plugins/cache` at install time: run `codex plugin remove av1batch@av1batch`, then `codex plugin add av1batch@av1batch`, and start Codex CLI again.
 - Only the skill, without the plugin, with the skills CLI (needs Node.js): `npx skills add djtutol/av1batch -g -a claude-code -a codex -y`. It puts the skill folder (script and reference files included) in `~/.agents/skills/av1batch`, where Codex CLI reads it, and a link to it in `~/.claude/skills/av1batch`, where Claude Code reads it: the same places as a link install. The script is found with no environment variable (tested on Windows with skills CLI 1.11.0: installed into an empty home folder, then `--try` run with the script there). Update: `npx skills update -g -y`; remove: `npx skills remove av1batch -g -y`.
-- Without the plugin, you can also link or copy the `skills/av1batch` folder into `~/.claude/skills` or `~/.agents/skills` instead (Korean README, "AI CLI에서 쓰기"). A copy carries the script in its `scripts/` folder and the reference files in `references/`, and needs no environment variable; copy it again after an update. An `AV1BATCH_SCRIPT` set for an earlier copy still works: the skill uses the script it names (the repository's `av1batch.py` runs the moved script). Remove it to use the copy's own script.
+- Without the plugin, you can also link or copy the `skills/av1batch` folder into `~/.claude/skills` or `~/.agents/skills` instead ([docs/INSTALL.md](docs/INSTALL.md#플러그인skill-설치와-갱신), in Korean). A copy carries the script in its `scripts/` folder and the reference files in `references/`, and needs no environment variable; copy it again after an update. An `AV1BATCH_SCRIPT` set for an earlier copy still works: the skill uses the script it names (the repository's `av1batch.py` runs the moved script). Remove it to use the copy's own script.
 - The progress pane for Claude Code is an experimental, optional extra: `claude plugin install av1-progress@av1batch`, then set the video folder in `/config`. Its text is in Korean only, and how it is set up and what it shows may change or go away in a later version ([#18](https://github.com/djtutol/av1batch/issues/18)).
 
 ## Convert a whole folder (Windows)
@@ -106,7 +108,7 @@ Once the one-file trial looks good. `D:\Videos` stands for your folder. Nothing 
    python av1batch.py D:\Videos --dry-run
    ```
    Video files of 1,000,000 bytes or less are left out of folder runs. When there are any, a line below the summary says `N video files of 1,000,000 bytes or less left out`; they are not listed. `--try` converts one of them.
-3. Convert the first file of the queue in place. The original is moved, not deleted, to the same relative path under `D:\Videos_orig`.
+3. Convert one file in place. The run works down the queue and stops once one file has been converted; skipped and failed files do not count, so it may not be the first in the list. The original of the converted file is moved, not deleted, to the same relative path under `D:\Videos_orig`. To try one file you pick, use `--try <file>`.
    ```powershell
    python av1batch.py D:\Videos --limit 1
    ```
@@ -402,6 +404,6 @@ These are rare situations; until they are fixed, they can be avoided as below.
   - A conversion started in that instant can end with "Another av1batch run is already working"; run it again. `--try` takes no lock, so this check never stops it.
   - The check is made only at the start: the report of a `--delete-dups` run that began deleting after the search started can be written over when the search ends. What was deleted stays recorded in `state.tsv` (`dup_deleted`) and `av1batch.log`.
 - The search does not look at the videos a folder run leaves out as kept originals (under this run's backup folder and under an archive folder inside the folder converted, at paths `originals.tsv` gives as where an original is kept or archived to, and junction or link paths whose real location is one of those): such a file is not chosen as a copy to remove. When two conversions of the same original are compared (`converted`), an output `state.tsv` finds in such a place is not compared. An original in an earlier backup or archive folder the record does not point to is searched, so with another file of the same bytes it can be deleted as a `same` copy. To check a `converted` copy, the original's MD5 is read from the backup folder as before. When this run leaves any video out for safety (those above, and those whose folder cannot be told), `--delete-dups` deletes nothing in that run: with that video gone from its groups, another copy is kept, and a file that would have been kept (another output, say) could go as a copy in another group. The run says so at its start, `delete-dups: skipped this run (N file(s) left out for safety; run again after they are resolved)`, and in the `Result:` line (`delete-dups skipped: ...`); it still writes the report (`duplicates.tsv`), each copy `kept (delete-dups skipped: ...)`. `--dry-run` shows the same line, and `--find-dups` says `delete-dups: a run with --delete-dups would delete no copy (...)`. Resolve the videos left out and run again.
-- The kinds of duplicates and which copy is kept: [Korean README](README.md#중복-파일---find-dups---delete-dups).
+- The kinds of duplicates and which copy is kept: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#중복-파일---find-dups---delete-dups) (in Korean).
 
-All other options are listed in the [Korean README](README.md#옵션).
+All other options are listed in [docs/OPTIONS.md](docs/OPTIONS.md#옵션) (in Korean).

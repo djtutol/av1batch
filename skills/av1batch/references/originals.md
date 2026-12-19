@@ -17,7 +17,7 @@ Read this when the user asks where an original is, wants one back, or wants to u
 
 ## Restore it
 
-Give the user the restore steps in the repository README section "원본 되돌리기" / README.en.md "Restore an original":
+Give the user the restore steps in the repository: docs/ORIGINALS.md section "원본 되돌리기" / README.en.md "Restore an original":
 
 1. First rename the output aside (`clip.mkv` -> `clip.av1.mkv`).
 2. Then move the original back without overwriting (`Move-Item` without `-Force`, or `mv -n`).

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="438" viewBox="0 0 640 438" role="img" aria-labelledby="title" font-family="'Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR','Noto Sans CJK KR',sans-serif">
+  <title id="title">공개 영화 두 편의 변환 전후 용량과 실제 실행 출력</title>
+  <rect x="1" y="1" width="638" height="200" rx="12" fill="#ffffff" stroke="#d1d9e0" stroke-width="1.5"/>
+  <g id="film1">
+    <text x="24" y="40" font-size="19" fill="#59636e">4K 영화 (73 Mbps)</text>
+    <text x="616" y="40" font-size="21" font-weight="700" text-anchor="end" fill="#1f2328">6.74 → 0.66 GB (원본의 10%)</text>
+    <rect class="before" x="24" y="52" width="592" height="22" rx="4" fill="#c8d1da"/>
+    <rect class="after" x="24" y="52" width="58.0" height="22" rx="4" fill="#2a78d6"/>
+  </g>
+  <g id="film2">
+    <text x="24" y="114" font-size="19" fill="#59636e">4K 애니메이션 (8 Mbps)</text>
+    <text x="616" y="114" font-size="21" font-weight="700" text-anchor="end" fill="#1f2328">0.63 → 0.51 GB (원본의 80%)</text>
+    <rect class="before" x="24" y="126" width="592" height="22" rx="4" fill="#c8d1da"/>
+    <rect class="after" x="24" y="126" width="479.2" height="22" rx="4" fill="#2a78d6"/>
+  </g>
+  <g id="legend" font-size="15" fill="#59636e">
+    <rect x="24" y="174" width="12" height="12" rx="2" fill="#c8d1da"/>
+    <text x="42" y="185">변환 전</text>
+    <rect x="108" y="174" width="12" height="12" rx="2" fill="#2a78d6"/>
+    <text x="126" y="185">변환 후</text>
+    <text x="616" y="185" text-anchor="end">원본 비트레이트에 따라 크게 달라요</text>
+  </g>
+  <rect x="1" y="213" width="638" height="224" rx="12" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+  <g id="output" font-family="ui-monospace,Consolas,Menlo,'DejaVu Sans Mono',monospace" font-size="14" fill="#1f2328">
+    <text><tspan x="24" y="242">[1/2] tears-of-steel-4k.mov (6.74 GB)</tspan></text>
+    <text><tspan x="40" y="262">done: 6.74 -&gt; 0.66 GB (10%), 1.2 min (10.03x realtime), video size </tspan><tspan x="56" y="282">-6.1 GB so far</tspan></text>
+    <text><tspan x="24" y="310">Space this run (2 file(s) converted; only this run's files are </tspan><tspan x="56" y="330">counted):</tspan></text>
+    <text><tspan x="40" y="350">video size: 7.37 GB -&gt; 1.16 GB (6.21 GB smaller; from file sizes)</tspan></text>
+    <text><tspan x="40" y="370">originals: 7.37 GB kept in C:\Videos_orig (same drive as the folder: </tspan><tspan x="56" y="390">this space is still used)</tspan></text>
+    <text><tspan x="24" y="418">Result: 2 converted, 0 skipped, 0 failed; exit code 0</tspan></text>
+  </g>
+</svg>

@@ -115,7 +115,7 @@ if (-not $Install) {
     exit 1
 }
 if (-not (Get-Command $winget -ErrorAction SilentlyContinue)) {
-    Write-Output 'winget is not available. Install "App Installer" from the Microsoft Store, or install Python and ffmpeg by hand (see the README).'
+    Write-Output 'winget is not available. Install "App Installer" from the Microsoft Store, or install Python and ffmpeg by hand (see docs/INSTALL.md in the repository).'
     exit 1
 }
 foreach ($id in $need) {

@@ -1,0 +1,40 @@
+> python av1batch.py --try C:\Videos\tears-of-steel-4k.mov
+
+encoder choice: auto: av1_nvenc test encode OK; a file NVENC cannot encode is tried again with libsvtav1 (CPU)
+Trial of one file: C:\Videos\tears-of-steel-4k.mov
+    encoder=nvenc, original stays where it is, output goes to C:\Videos\av1batch-trial
+    h264 3840x1714, 6.74 GB
+
+    output:   C:\Videos\av1batch-trial\tears-of-steel-4k.av1.mkv
+    original: C:\Videos\tears-of-steel-4k.mov (unchanged)
+    size: 6.74 GB -> 656.5 MB (10% of the original), 1.2 min
+Play the output and compare. Nothing else was changed; delete the output when you are done with it.
+
+> python av1batch.py C:\Videos
+
+=== run start (pid 6080): C:\Videos
+    encoder=nvenc cq=38 preset 4k=p1 fhd-and-below=p2 max_ratio=0.85 skip_codec=hevc
+    encoder choice: auto: av1_nvenc test encode OK; a file NVENC cannot encode is tried again with libsvtav1 (CPU)
+    backup_dir=C:\Videos_orig
+2 files to process (7 GB), encoder=nvenc, originals -> C:\Videos_orig
+[1/2] tears-of-steel-4k.mov (6.74 GB)
+    sample estimate 8%
+    h264 3840x1714, preset p1
+
+    output: C:\Videos\tears-of-steel-4k.mkv
+    original: C:\Videos_orig\tears-of-steel-4k.mov
+    done: 6.74 -> 0.66 GB (10%), 1.2 min (10.03x realtime), video size -6.1 GB so far
+[2/2] big-buck-bunny-4k.mp4 (0.63 GB)
+    sample estimate 77%
+    h264 3840x2160, preset p1
+
+    output: C:\Videos\big-buck-bunny-4k.mkv
+    original: C:\Videos_orig\big-buck-bunny-4k.mp4
+    done: 0.63 -> 0.51 GB (80%), 1.6 min (6.43x realtime), video size -6.2 GB so far
+
+Space this run (2 file(s) converted; only this run's files are counted):
+  video size: 7.37 GB -> 1.16 GB (6.21 GB smaller; from file sizes)
+  originals: 7.37 GB kept in C:\Videos_orig (same drive as the folder: this space is still used)
+  drive of C:\Videos and C:\Videos_orig: expected -1.16 GB free from file sizes, observed 524.7 GB free (was 531.9 GB, -7.16 GB; includes any other writes to that drive)
+Finished. Video size -6.2 GB this run (not the same as free space: see above). State: C:\Videos\.av1batch\state.tsv
+Result: 2 converted, 0 skipped, 0 failed; exit code 0

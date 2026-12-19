@@ -19,7 +19,7 @@ Read this when `--check-encoder` fails, a program is missing, or the user asks a
 3. Install only after the user says yes, by adding `-Install`. It installs through winget only what is missing (Python 3.12, Gyan.FFmpeg).
 4. Then the user opens a new terminal.
 
-Elsewhere (Linux, WSL, macOS), point the user to the setup section of the repository README. Never install drivers.
+Elsewhere (Linux, WSL, macOS), point the user to the setup section in the repository: docs/INSTALL.md "환경별 설정" / README.en.md "Linux, WSL and macOS". Never install drivers.
 
 ## Encoder choice
 
