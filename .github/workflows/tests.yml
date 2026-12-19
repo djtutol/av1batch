@@ -3,18 +3,19 @@
 # Minutes: the repository is public, so the standard GitHub-hosted runners used here cost nothing, macOS
 # and Windows included. Every run therefore has the same four jobs: Windows on Python 3.8 (the minimum the
 # README and setup-windows.ps1 accept) and 3.12 (what setup-windows.ps1 -Install puts in), Linux on Python
-# 3.8 (also the tests Windows skips: the README's sh restore example) and macOS on Python 3.12. macOS has
+# 3.8 (also the tests Windows skips: the docs' sh restore example) and macOS on Python 3.12. macOS has
 # code no other runner reaches: renamex_np(RENAME_EXCL) for a name that must not be written over, the
 # F_FULLFSYNC disk write and caffeinate. Pushes to main do not run: a pull request is merged with its tested
 # head (gh pr merge --match-head-commit), so the same tree would run again.
 #
-# A pull request that changes only files the tests never read (other Markdown files, docs/, LICENSE) is
-# not run. README.md, README.en.md and everything under skills/ (SKILL.md and its references) are read by
-# tests/, so changing them runs the tests. No branch protection or ruleset requires this check: with the
-# paths filter, a required check would leave a pull request that is not run waiting for it.
+# A pull request that changes only files the tests never read (other Markdown files, LICENSE) is not run.
+# README.md, README.en.md, docs/ (the restore commands, the safety notes, links) and everything under skills/
+# (SKILL.md and its references) are read by tests/, so changing them runs the tests. No branch protection or
+# ruleset requires this check: with the paths filter, a required check would leave a pull request that is not
+# run waiting for it.
 #
-# ffmpeg: Windows and Linux get a BtbN build (the source the README names for Linux/WSL; libsvtav1,
-# libx264, aac), macOS gets Homebrew's ffmpeg (what the README names for macOS; BtbN has no macOS build).
+# ffmpeg: Windows and Linux get a BtbN build (the source docs/INSTALL.md names for Linux/WSL; libsvtav1,
+# libx264, aac), macOS gets Homebrew's ffmpeg (what docs/INSTALL.md names for macOS; BtbN has no macOS build).
 # It is given to the tests through AV1BATCH_FFDIR, so the real-ffmpeg trial runs instead of being skipped.
 # FFMPEG_BRANCH picks BtbN's rolling build of one release branch rather than master; BtbN keeps only the
 # newest release branches, so when the download fails, move it to a newer one. Homebrew's ffmpeg is its
@@ -31,10 +32,10 @@ on:
     paths:
       - "**"
       - "!**.md"
-      - "!docs/**"
       - "!LICENSE"
       - "README.md"
       - "README.en.md"
+      - "docs/**"
       - "skills/**"
   push:
     tags: ["v*"]

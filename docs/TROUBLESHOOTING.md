@@ -1,0 +1,21 @@
+# 문제 해결
+
+[README](../README.md)
+
+| 증상 | 원인과 해결 |
+|---|---|
+| 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |
+| `... is too old: av1batch needs ffmpeg 6.1 or newer` | 쓰는 ffmpeg 가 6.1 미만이라 모든 변환이 쓰는 `-enc_time_base:v demux` 를 받지 않음(전에는 인코더 확인은 통과하고 파일마다 `Invalid time base: demux` 로 실패). Windows 는 `winget install -e --id Gyan.FFmpeg`, Linux·WSL 은 BtbN 빌드를 받고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정. HDR 원본은 7.1 이상 |
+| `No usable AV1 encoder` | NVENC·SVT 모두 시험 인코딩 실패. 출력의 이유를 보고 `Fix:` 를 따름: libsvtav1 이 든 ffmpeg(Gyan full, BtbN)를 설치하고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정 |
+| `... has no av1_nvenc encoder` | `--encoder nvenc` 로 정했는데 쓰는 ffmpeg 에 NVENC AV1 이 없음. BtbN·Gyan 빌드로 바꾸고 `AV1BATCH_FFDIR` 지정, 또는 `--encoder` 를 빼서 자동 선택 |
+| 로그에 `Provided device doesn't support required NVENC features` 뒤 `retrying with libsvtav1` | NVENC 가 받지 않는 픽셀 형식(4:2:2·4:4:4)의 원본. 자동 선택이고 ffmpeg 에 `libsvtav1` 이 있으면 그 파일만 SVT 로 다시 인코딩하고, 출력은 4:2:0 이 됨(`note: source pixel format ...`). `libsvtav1` 이 없으면 FAIL 줄 아래 할 일을 알려 줌. `--encoder nvenc` 로 정했으면 대체 없이 `fail` 로 남으므로 `--retry-failed --encoder svt` 로 다시 시도 |
+| `Driver does not support the required nvenc API version` / `No capable devices found` | NVIDIA 드라이버가 오래됐거나 GPU 가 AV1 인코딩 미지원(RTX 30 이하). 자동 선택이면 SVT 로 넘어가고 로그의 `encoder choice:` 에 이유가 남음. NVENC 를 쓰려면 드라이버 업데이트 |
+| 변환했는데 여유 공간이 줄었음 | 기본 설정은 원본을 같은 드라이브의 `<폴더>_orig` 에 보관하므로 변환본 크기만큼 더 씀. 변환본을 확인한 뒤 `_orig` 를 다른 드라이브로 옮기거나 지우면 확보됨([공간 변화 읽기](USAGE.md#공간-변화-읽기)) |
+| `--archive-dir needs Windows PowerShell` | macOS·Linux 에서 `--archive-dir` 사용. `--backup-dir` 로 대신 지정 |
+| `Another av1batch run is already working on ...` | 같은 폴더에 대한 실행이 이미 있음(경로를 다르게 적은 실행 포함). 끝나기를 기다리거나 그 실행을 멈춤 |
+| `Cannot tell whether another av1batch run is working on ...` | 폴더 번호를 읽을 수 없어 다른 실행을 가릴 수 없음. 영상과 `state.tsv`·`originals.tsv` 는 바꾸지 않았음. 폴더를 읽을 수 있게 하거나, 번호를 주는 파일 시스템(NTFS, ext4 등)의 폴더에서 실행 |
+| 로그에 `no new frame for 10 min, ffmpeg killed` | ffmpeg 가 10분 동안 새 프레임을 내지 못해(원본 읽기 멈춤, GPU 드라이버 멈춤 등) 강제 종료함. GPU 디코드였으면 CPU 디코드로 한 번 더 시도하고, 자동 선택으로 NVENC 를 쓰는 실행이고 ffmpeg 에 `libsvtav1` 이 있으면 그다음 SVT 로 한 번 더 시도함. 그래도 안 되면 `fail` 로 기록하고 다음 파일로 넘어감. `--retry-failed` 로 다시 시도 |
+| 변환이 갑자기 아주 느려짐 | 다른 프로그램이 GPU(연산·VRAM)를 크게 쓰는 중. `nvidia-smi` 로 확인 |
+| Windows 에서 파일명이 `?` 로 보이거나 출력 오류 | `$env:PYTHONUTF8 = 1` 설정 후 실행 |
+| 테스트 클립이 길이·프레임 수 검증에서 실패 | `-ss` + `-c copy` 로 잘라낸 클립은 앞부분 프리롤 프레임 때문에 오탐. 처음부터 자르거나 `testsrc2` 등으로 만든 클립 사용 |
+| Windows 에서 `ffmpeg.exe` 가 실행되지 않음 | 스마트 앱 컨트롤이 서명 없는 실행 파일을 막는 경우. WSL 에서 Linux 빌드 사용 |

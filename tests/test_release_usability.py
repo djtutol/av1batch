@@ -676,8 +676,11 @@ class SvtEta(Tmp):
 REPO = Path(__file__).resolve().parents[1]
 
 
+RESTORE_DOC = "docs/ORIGINALS.md"  # the Korean restore section; it was in README.md
+
+
 def doc_block(readme, lang):
-    """The restore block of a README in the given fence language (the one that reads originals.tsv)."""
+    """The restore block of a document in the given fence language (the one that reads originals.tsv)."""
     text = (REPO / readme).read_text(encoding="utf-8")
     blocks = re.findall(r"```" + lang + r"\n(.*?)```", text, re.S)
     return next(b for b in blocks if "originals.tsv" in b and ("& {" in b or b.startswith("(")))
@@ -698,12 +701,12 @@ class RestoreDocs:
         self.led.record(rel, where, p, len(data), p.stat().st_mtime_ns)
         return p
 
-    def restore(self, rel, readme="README.md"):
+    def restore(self, rel, readme=RESTORE_DOC):
         raise NotImplementedError
 
 
     def test_exact_path_is_chosen_over_a_longer_match(self):
-        for readme in ("README.md", "README.en.md"):
+        for readme in (RESTORE_DOC, "README.en.md"):
             with self.subTest(readme=readme):
                 mine = self.original("sub/clip.mkv", b"mine" * 1000)
                 self.original("other/sub/clip.mkv", b"other video" * 1000)
@@ -758,7 +761,7 @@ class RestoreDocs:
 
 @unittest.skipUnless(os.name == "nt", "the PowerShell restore reads records a Windows run wrote, with Windows paths")
 class RestoreDocsPowerShell(RestoreDocs, Tmp):
-    def restore(self, rel, readme="README.md"):
+    def restore(self, rel, readme=RESTORE_DOC):
         block = doc_block(readme, "powershell")
         block = re.sub(r"\$root = '[^']*'", lambda m: "$root = '" + str(self.root).replace("'", "''") + "'", block)
         block = re.sub(r"\$rel  = '[^']*'", lambda m: "$rel  = '" + rel + "'", block)
@@ -775,7 +778,7 @@ class RestoreDocsPowerShell(RestoreDocs, Tmp):
 
 @unittest.skipUnless(os.name != "nt" and shutil.which("awk"), "the shell restore runs on Linux, WSL and macOS")
 class RestoreDocsShell(RestoreDocs, Tmp):
-    def restore(self, rel, readme="README.md"):
+    def restore(self, rel, readme=RESTORE_DOC):
         block = doc_block(readme, "bash")
         block = re.sub(r"root=\S+", lambda m: "root='" + str(self.root) + "'", block, count=1)
         block = re.sub(r"rel='[^']*'", lambda m: "rel='" + rel + "'", block, count=1)
@@ -923,7 +926,7 @@ class ArchiveSchedules(ArchiveOutcome):
         self.assertEqual(Path(path).read_bytes(), SRC_BYTES)
         t = status(self.root)["totals"]
         self.assertEqual((t["kept_files"], t["missing_files"]), (1, 0))
-        # the README's restore, as written, now finds the original
+        # the docs' restore, as written, now finds the original
         restore = RestoreDocsPowerShell.restore if os.name == "nt" else RestoreDocsShell.restore
         if (os.name == "nt" and shutil.which("powershell.exe")) or (os.name != "nt" and shutil.which("awk")):
             r = restore(self, "sub/clip.mkv")

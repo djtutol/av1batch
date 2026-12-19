@@ -5,6 +5,8 @@
 !/av1batch.py
 !/README.md
 !/README.en.md
+# the guides the README links to, and its pictures
+!/docs/
 !/skills/
 # in the skill's scripts/ folder only its two scripts: run outputs (.av1batch/, av1batch-trial/) stay local
 /skills/av1batch/scripts/*
