@@ -2278,7 +2278,7 @@ def moving_clear(work):
         pass  # settled again by the next run: the same outcome
 
 
-def move_file_kind(path, m, source=False):
+def move_file_kind(path, m, source=False, compare_copy=False):
     """Classify without guessing that a similar timestamp or the source name proves identity."""
     state = m["state"]
     try:
@@ -2299,6 +2299,8 @@ def move_file_kind(path, m, source=False):
         return "unknown"
     if actual[2] == state[2]:
         if "sha256" in m:
+            if compare_copy:
+                return "compare"  # set_aside_copy hashes these bytes as it compares them with the original
             digest = verified_digest(path, actual, source=source)
             if not digest:
                 return "unknown"
@@ -2319,7 +2321,46 @@ def move_file_kind(path, m, source=False):
     return "different"
 
 
-def set_aside_copy(src, dst, m, live):
+def unlink_live_copy(aside, now):
+    """Only the verified private copy. Windows will not unlink a read-only file."""
+    def ours(st):
+        return S_ISREG(st.st_mode) and st.st_nlink == 1 and file_id(st) == now
+
+    if os.name != "nt":
+        if not ours(aside.lstat()):
+            return False
+        aside.unlink()
+        return True
+
+    # Keep one exclusive handle from the identity check through changing attributes
+    # and deletion. Never follow a link or chmod/unlink a replacement by name.
+    import ctypes
+    from stat import FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT
+
+    class BasicInfo(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_int64 * 4), ("attributes", ctypes.c_uint32)]
+
+    def set_info(kind, info):
+        if not ctypes.windll.kernel32.SetFileInformationByHandle(
+                ctypes.c_void_p(handle), kind, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError()
+
+    DELETE, READ_ATTRIBUTES, WRITE_ATTRIBUTES, OPEN_REPARSE_POINT = 0x10000, 0x80, 0x100, 0x00200000
+    handle = _winapi.CreateFile(str(aside), DELETE | READ_ATTRIBUTES | WRITE_ATTRIBUTES, 0, 0,
+                                _winapi.OPEN_EXISTING, OPEN_REPARSE_POINT, 0)
+    with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY), "rb") as f:
+        st = os.fstat(f.fileno())
+        if not ours(st) or st.st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        if st.st_file_attributes & FILE_ATTRIBUTE_READONLY:
+            info = BasicInfo()  # zero times leave the timestamps unchanged
+            info.attributes = (st.st_file_attributes & ~FILE_ATTRIBUTE_READONLY) or FILE_ATTRIBUTE_NORMAL
+            set_info(0, info)  # FileBasicInfo
+        set_info(4, ctypes.c_ubyte(1))  # FileDispositionInfo: delete this file on close
+    return True
+
+
+def set_aside_copy(src, dst, m, live, aside):
     """An interrupted copy can be empty, partial or complete. Require the recorded
     identity, an exact prefix and the intact original. Never delete on restart."""
     made = tuple(m.get("copy_id", ()))
@@ -2341,9 +2382,15 @@ def set_aside_copy(src, dst, m, live):
                 digest.update(block)
             if copy.tell() != part[2]:
                 return False
-        if verified_digest(src, before, source=True) != m["sha256"] or file_state(dst) != part:
+        # Every copied byte matched the source. For a complete copy this is
+        # also the source hash. A shorter prefix cannot prove the whole source.
+        if live and part[2] == before[2]:
+            if digest.hexdigest() != m["sha256"] or file_state(src) != before:
+                return False
+        elif verified_digest(src, before, source=True) != m["sha256"]:
             return False
-        aside = dst.with_name(".av1partial-" + secrets.token_hex(12))
+        if file_state(dst) != part or dst.is_symlink():
+            return False
         if rename_no_replace(dst, aside) is not None:
             return False
     except OSError:
@@ -2354,7 +2401,7 @@ def set_aside_copy(src, dst, m, live):
         try:
             st = aside.stat()
             now = file_id(st)
-            verified = (st.st_nlink == 1 and now[0] == part[0] and now[2:] == part[2:]
+            verified = (st.st_nlink == 1 and now[:2] != before[:2] and now[0] == part[0] and now[2:] == part[2:]
                         and (now[1] == part[1] or on_exfat(aside))
                         and verified_digest(aside, now) == digest.hexdigest()
                         and verified_digest(src, before, source=True) == m["sha256"]
@@ -2370,12 +2417,20 @@ def set_aside_copy(src, dst, m, live):
             say(f"    could not verify the file set aside at {aside}. Do not delete it")
             return False
         try:
-            aside.unlink()
-            return True
+            if unlink_live_copy(aside, now):
+                return True
         except OSError:
             pass
+        else:
+            say(f"    the file at {aside} changed before removal. Do not delete it")
+            return False
     say(f"    kept the interrupted copy of {src} at {aside}. Delete it only after verifying a complete backup")
     return True
+
+
+def checking_copy(m):
+    if "sha256" in m:
+        say(f"    Checking interrupted backup (SHA-256): {m['src']} -> {m['dst']}. This may take a while.")
 
 
 def settle_move(originals, work, m, prefer_back=False, out=None, moved=None, live_copy=False):
@@ -2398,6 +2453,7 @@ def settle_move(originals, work, m, prefer_back=False, out=None, moved=None, liv
     The record is removed after 'src' and 'backup' only. The others leave every file as it is and the backup path out
     of the input, and the run stops."""
     src, dst, state = Path(m["src"]), Path(m["dst"]), tuple(m["state"])
+    checking_copy(m)
     source = move_file_kind(src, m, source=True)
     if source == "absent":  # restore a file set aside by remove_verified
         try:
@@ -2453,13 +2509,19 @@ def settle_move(originals, work, m, prefer_back=False, out=None, moved=None, liv
             except OSError:
                 pass  # read again: it may be there whole after all
 
-    backup = move_file_kind(dst, m)
+    backup = move_file_kind(dst, m, compare_copy=live_copy and source == "original")
     if source in ("original", "metadata"):
         if moved is False or backup == "absent":
             where = "src"
-        elif (source == "original" and backup in ("short", "original")
-              and set_aside_copy(src, dst, m, live_copy)):
-            where = "src"
+        elif source == "original" and backup in ("short", "original", "compare") and "copy_id" in m:
+            # Keep the random name private until this run will no longer remove it.
+            aside = dst.with_name(".av1partial-" + secrets.token_hex(12))
+            try:
+                where = "src" if set_aside_copy(src, dst, m, live_copy, aside) else "unsure"
+            except KeyboardInterrupt:
+                if os.path.lexists(aside):
+                    say(f"    Kept {aside}. Re-run and delete it only after verifying a complete backup.")
+                raise
         else:
             where = "unsure"
     elif backup == "absent":
@@ -4015,6 +4077,7 @@ def main():
         # (and record its move) before the record of the move into the backup is written
         with originals.lock:
             moving = True  # only this call's copy can be discarded, never one found on restart
+            checking_failed_copy = False
             try:
                 why = None
                 moved = None  # False: the move said it moved nothing
@@ -4024,6 +4087,8 @@ def main():
                     moving = False
                 except FolderNotSynced as e:  # keep both names and the record on a directory I/O error
                     originals.keep(str(dst))
+                    checking_failed_copy = "sha256" in m
+                    checking_copy(m)
                     return f"backup move failed: {e}. " + move_stop(m, "unsure", originals.path), "unsure", None
                 except OSError as e:
                     why = f"backup move failed: {e}"
@@ -4049,6 +4114,7 @@ def main():
                         return None, "backup", unsynced
                     except OSError as e:
                         why = f"cannot write {originals.path} ({e})"
+                checking_failed_copy = moving and "sha256" in m
                 where = settle_move(originals, work, m, prefer_back=not output_at_final,
                                     out=(tmp, final) if output_at_final else None, moved=moved, live_copy=moving)
                 if where == "backup" and output_at_final and final.exists():  # its row was written after all
@@ -4057,8 +4123,9 @@ def main():
                     why += ". " + move_stop(m, where, originals.path)
                 return why, where, None
             except BaseException:  # an interrupt: settled as it is, then it goes on
-                settle_move(originals, work, m, prefer_back=not output_at_final,
-                            out=(tmp, final) if output_at_final else None, live_copy=moving)
+                if not checking_failed_copy:  # an interrupt during verification leaves the record for a re-run
+                    settle_move(originals, work, m, prefer_back=not output_at_final,
+                                out=(tmp, final) if output_at_final else None, live_copy=moving)
                 raise
 
     converted = 0
