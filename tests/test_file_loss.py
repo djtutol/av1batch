@@ -286,10 +286,10 @@ class BackupCollision(Tmp):
         # if the original cannot go back either, it stays in the backup and state.tsv says where
         real = av1batch.move_to_backup
 
-        def no_restore(src, dst):
+        def no_restore(src, dst, *pending):
             if Path(dst) == self.src:
                 raise PermissionError(13, "folder locked")
-            return real(src, dst)
+            return real(src, dst, *pending)
         with self.refuse_output_rename(), mock.patch.object(av1batch, "move_to_backup", no_restore):
             self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
         self.assertEqual(self.backup.read_bytes(), SRC_BYTES)

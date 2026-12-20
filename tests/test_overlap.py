@@ -259,10 +259,10 @@ class BackupIsRecorded(InProcess):
                 raise busy(p)
             return real_unlink(p, *a, **kw)
 
-        def move(src, dst):
+        def move(src, dst, *pending):
             if restore and Path(dst) == self.src:
                 raise busy(dst)
-            return real_move(src, dst)
+            return real_move(src, dst, *pending)
         return mock.patch.object(av1batch, "rename_no_replace", rename_), mock.patch.object(Path, "unlink", unlink_), \
             mock.patch.object(av1batch, "move_to_backup", move)
 
@@ -390,8 +390,8 @@ class MoveIsSettled(InProcess):
         real = av1batch.move_to_backup
         fire, fired = self.once(lambda a, b: Path(a) == self.src)
 
-        def move(a, b):
-            r = real(a, b)
+        def move(a, b, *pending):
+            r = real(a, b, *pending)
             if fire(a, b):
                 raise KeyboardInterrupt
             return r
@@ -452,14 +452,14 @@ class MoveIsSettled(InProcess):
         self.addCleanup(release)
         real = av1batch.move_to_backup
 
-        def move(a, b):
+        def move(a, b, *pending):
             if Path(a) == self.src and not held:
                 path.touch()
                 held.append(open(path, "r+"))
                 msvcrt.locking(held[0].fileno(), msvcrt.LK_NBLCK, 1)
             if Path(b) == self.src and refuse_back:
                 raise PermissionError(13, "The process cannot access the file because it is being used", str(b))
-            r = real(a, b)
+            r = real(a, b, *pending)
             if Path(b) == self.src and let_go == "move back":
                 release()
             return r
@@ -548,10 +548,10 @@ class RecoveryRules(InProcess):
         output at its name; no row yet)."""
         real_move, real_record = av1batch.move_to_backup, av1batch.Originals.record
 
-        def move(a, b):
+        def move(a, b, *pending):
             if Path(a) == self.src and point == "before move":
                 raise KeyboardInterrupt
-            r = real_move(a, b)
+            r = real_move(a, b, *pending)
             if Path(a) == self.src and point == "after move":
                 raise KeyboardInterrupt
             return r

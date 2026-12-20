@@ -15,6 +15,14 @@ Read this when the user asks where an original is, wants one back, or wants to u
 - `source`: the source gave errors while read (or could not be checked for them), so `--delete-original` of an earlier version left the original at its own path. Nothing needs restoring; the output is beside it (`output=` in its `state.tsv` note). Do not give the restore steps for it.
 - Files converted before this record existed: read the log's `original:` and `archive:` lines.
 
+## Interrupted backup move
+
+Check `.av1batch/moving.json` before using the ledger. Never delete or edit the record or delete either file. A converting run settles the move first. Reconnect the drives and retry with the same paths and `--retry-failed` for a failed file.
+
+- Cross-drive copies record SHA-256. A matching backup can be recorded even when exFAT rounded its timestamp. A verified source and a nonempty prefix with the copy’s recorded volume and file number allow recovery to keep the partial file as `.av1partial-<token>` and retry.
+- If stopped, read both path descriptions. A matching AV1 output at the source means the backup may be the only original. AV1 detected by codec alone does not prove it is the output. Only after independently verifying the original at the source and that the backup is a separate file may the user move the latter outside both folders without overwriting, then retry.
+- With the source absent or replaced, preserve any unverified backup separately. Restore a verified original matching the displayed hash to the empty backup path and retry. If the record lacks a hash and the metadata differs, preserve both files and the record. Use a copy of an independently verified original in a new folder with a fresh backup folder. The old folder remains pending. If no original can be verified, stop.
+
 ## Restore it
 
 Give the user the restore steps in the repository: docs/ORIGINALS.md section "원본 되돌리기" / README.en.md "Restore an original":

@@ -851,8 +851,8 @@ class ArchiveSchedules(ArchiveOutcome):
         real_move = av1batch.move_to_backup
         done = threading.Event()
 
-        def move_then_archive(src, dst):
-            ok = real_move(src, dst)
+        def move_then_archive(src, dst, *pending):
+            ok = real_move(src, dst, *pending)
             if dst.parent.name == "sub":  # the conversion's own move into the backup
                 t = threading.Thread(target=lambda: (av1batch.archive_backups(
                     self.tmp / "Videos_orig", str(self.arch), self.callback, self.guard), done.set()))
@@ -966,8 +966,8 @@ class ArchiveSchedules(ArchiveOutcome):
                 moved.wait(10)  # it lists the backup folder only once the conversion's original is there
             return real_archive(*a)
 
-        def move(src, dst):
-            ok = real_move(src, dst)
+        def move(src, dst, *pending):
+            ok = real_move(src, dst, *pending)
             if dst.parent.name == "sub":
                 moved.set()
             return ok
