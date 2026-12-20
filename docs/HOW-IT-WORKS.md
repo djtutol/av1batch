@@ -98,6 +98,7 @@ ffmpeg 는 원본의 손상된 부분을 읽지 못해도 그 부분을 빼고 �
   - 그래서 원본(`<root>_orig` 또는 `--archive-dir`)의 MD5 로 확인합니다.
 - `unconfirmed`: 이름·크기는 같지만 내용이 다르거나 원본을 찾지 못한 경우. 손상된 사본일 수 있어 지우지 않습니다.
 - 남길 파일은 변환된 쪽 → 최상위 `VR` 폴더 쪽 → 경로가 얕은 쪽 순으로 고릅니다.
+- 하위 폴더의 기록과 짝이 있는 기본 백업 폴더도 [하위 폴더를 먼저 변환했을 때의 기준](ORIGINALS.md#원본-되돌리기)으로 보호합니다.
 - 폴더 변환이 입력에서 빼는 영상(지금의 백업 폴더와 변환 폴더 안의 보관 폴더 아래, `originals.tsv` 가 원본의 백업 위치나 보관 위치로 적은 파일, 실제 위치가 그 둘인 정션·링크 경로. [원본 되돌리기](ORIGINALS.md#원본-되돌리기)의 "백업 폴더가 변환 폴더 안에 있을 때")은 검색하지 않으므로 `same`·`converted` 에서 지울 사본으로 고르지 않습니다. 두 번 변환한 파일을 원본으로 비교할 때(`converted`) `state.tsv` 로 찾은 출력이 그 자리에 있으면 그 출력은 비교하지 않습니다. 기록이 가리키지 않는 옛 백업 폴더나 보관 폴더의 원본은 검색되므로, 같은 내용의 다른 파일이 있으면 `same` 으로 지워질 수 있습니다. `converted` 를 확인할 때 원본의 MD5 는 전처럼 백업 폴더에서 읽습니다. 이번 실행이 보호 때문에 입력에서 뺀 영상(위의 영상과, 폴더를 가릴 수 없어 뺀 영상)이 하나라도 있으면 `--delete-dups` 는 그 실행에서 아무것도 지우지 않습니다. 뺀 영상이 묶음에서 빠지면 남길 사본이 바뀌어, 그 영상이 없을 때 남았을 파일(다른 변환본 등)이 다른 묶음의 사본으로 지워질 수 있기 때문입니다. 시작할 때 `delete-dups: skipped this run (N file(s) left out for safety; run again after they are resolved)` 한 줄과 Result 줄의 `delete-dups skipped: …` 로 알리고, 검색 보고(`duplicates.tsv`)는 쓰되 사본을 `kept (delete-dups skipped: …)` 로 적습니다. `--dry-run` 은 같은 줄을, `--find-dups` 는 `delete-dups: a run with --delete-dups would delete no copy (…)` 를 보여 줍니다. 빠진 영상을 정리한 뒤 다시 실행하세요.
 
 실행 방식은 다음과 같습니다.

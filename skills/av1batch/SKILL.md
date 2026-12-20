@@ -55,7 +55,7 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   (a run that backs up, `--delete-dups`), which leaves out a video whose folder cannot be told by number from the backup or archive folder or a recorded
   folder of its name (one side unreadable, one volume numbered by one path and 0 by the other, or 0 on both when one is read by a drive path and
   the other by a share), and says so in one line (`N video file(s) left out: cannot tell whether its folder is <folder>, where originals are kept: ...`,
-  with `or N other folder(s) (one named for each file)` when there are more: one folder counted for each video); `--dry-run` and `--find-dups` do not show it.
+  with `or N other folder(s) (one named for each file)` when there are more: one folder counted for each video); `--dry-run` and `--find-dups` show it only when checking subfolder records.
   `--collect-vr` gathers nothing in such a run. A share folder that is not found is missing only if the share's root answers when asked again;
   a network path or share name error (WinError 53, 67) always counts as unreadable.
   If this run's backup or archive folder cannot be read, every video in the subfolders of the root may be left out this way (videos directly in the root
@@ -79,8 +79,14 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   When it cannot be read or belongs to another folder, or the files are not as it says, a run that changes files stops (exit 1) and says what to check.
   Never suggest deleting either file or editing or deleting `moving.json`. Read `Source` and `Backup` separately. An MKV source path may hold AV1 and the backup may be the only original.
   After a crash, keep `.av1partial-*` until a complete backup is verified. See `references/originals.md` for recovery.
-- Not protected, as in earlier versions: an earlier backup or archive folder in the root that the record does not point to
-  (no `originals.tsv`, a row cut short in its path, or the root moved or renamed since: the record holds old absolute paths),
+- Folder runs also check subfolder records at every depth, including custom backup and archive locations.
+  Missing, empty or incomplete records in `X/.av1batch` protect the sibling `X_orig`. An unpaired suffix alone has no effect.
+  If a child's latest kept path is missing or inaccessible, leave out matches elsewhere by filename (ignoring case) and byte count together. Exact recorded paths stay protected regardless of size.
+  Check `left out:` in the run log and the total in `Result:`. For unrelated new videos alone in a folder without records or backups, run that folder directly. To convert a kept original, copy it under a new name to a separate input folder outside backups and archives.
+  Moving or renaming the input root itself can leave its own absolute paths stale. The name and size fallback applies only to child records. Move old backups outside the input before running, especially with `--delete-dups`.
+  Never overlap a parent and child run. An unreadable child record or a child `moving.json` stops even previews. Finish recovery in the child first.
+- Still unprotected are old backup or archive folders the checks cannot identify
+  (for example, a custom location without a record or an original whose folder and file name both changed),
   and a folder given to `--try` as `--trial-dir` inside the root (unless named `av1batch-trial`): `--try` leaves no record,
   so a folder run cannot know it, and other videos put there are input. `--trial-dir` goes with `--try` only: a folder run given it stops with exit code 2.
   Before adding `--delete-dups`, or before the user deletes `<root>_orig`, ask the user whether the root holds such an earlier backup, archive or trial folder;
