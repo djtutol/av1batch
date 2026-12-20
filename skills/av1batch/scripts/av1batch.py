@@ -17,6 +17,7 @@ try:
 except ImportError:
     _winapi = None
 from pathlib import Path
+from stat import S_ISDIR
 
 # ffmpeg/ffprobe from the folder in $AV1BATCH_FFDIR, else from PATH
 FFDIR = os.environ.get("AV1BATCH_FFDIR")
@@ -401,22 +402,33 @@ class Originals:
     replaced it, is never taken for this root's original. Hold .lock from moving an original into the backup
     until its record is written, so an archive pass already running cannot record its move first."""
 
-    def __init__(self, work):
-        self.path = work / ORIGINALS
+    def __init__(self, work=None):
+        self.path = work / ORIGINALS if work else None
         self.lock = threading.RLock()
         self.held = {}  # normalised backup path -> (rel, size, mtime_ns) of originals recorded there
         # normalised path of every 'backup' row (#44) and 'archive' row (#47), any row, whatever its size and mtime
         self.kept = set()
         self.raw = collections.defaultdict(set)  # normalised path in kept -> the paths as recorded (#52)
         self.cut = None  # set when a row this run wrote was written in part: the run stops
+        if work is None:  # read-only index of nested records
+            return
+        last, self.loose, self.unended = self.read(self.path)
+        for rel, f in last.items():
+            if f[1] == "backup" and len(f) >= 5 and f[3].isdigit() and f[4].isdigit():
+                self.held[self.norm(f[2])] = (rel, int(f[3]), int(f[4]))
+
+    def read(self, ledger):
+        """Add exclusions only. Never adopt another root's backups for moving or recording (#74)."""
         last = {}
         try:  # rows end at LF (CRLF) only: a file name may hold other line breaks, such as U+2028 (#44)
-            with self.path.open(encoding="utf-8", newline="") as f:
+            with ledger.open(encoding="utf-8", newline="") as f:
                 text = f.read()
-        except FileNotFoundError:  # no record yet. Any other error stops the run (main), never an empty record
+        except FileNotFoundError as e:  # a missing target of a link is not evidence of an empty subfolder record
+            if self.path is None and (getattr(e, "winerror", None) in NET_ERRORS or ledger.is_symlink()):
+                raise
             text = ""
-        rows, self.loose, self.unended = ledger_rows(text)  # unended: the next row starts on a new line
-        for f in self.loose:  # a row cut short or run into another: whatever path it may name stays out of the input
+        rows, loose, unended = ledger_rows(text)  # unended: the next row starts on a new line
+        for f in loose:  # a row cut short or run into another: whatever path it may name stays out of the input
             for field in f:
                 try:
                     if field:
@@ -433,9 +445,7 @@ class Originals:
                     if sep and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and not head.endswith(("\\", "/")):
                         self.keep(head)
             last[f[0]] = f
-        for rel, f in last.items():
-            if f[1] == "backup" and len(f) >= 5 and f[3].isdigit() and f[4].isdigit():
-                self.held[self.norm(f[2])] = (rel, int(f[3]), int(f[4]))
+        return last, loose, unended
 
     @staticmethod
     def norm(path):
@@ -1004,7 +1014,7 @@ def remove_verified(path, expect, also=None, copied=None):
     return False
 
 
-def restore_quarantined(folder, on_restore=None, recorded=None):
+def restore_quarantined(folder, on_restore=None, recorded=None, protected=None):
     """Give files left set aside by an interrupted run (or by an archive conflict) their names back, never
     over another file. on_restore(old, new, size, mtime_ns) is told of each one, so a record naming the
     set-aside name can follow the file. recorded(path) says whether a record names the set-aside file at path:
@@ -1017,6 +1027,8 @@ def restore_quarantined(folder, on_restore=None, recorded=None):
         for tag in QUARANTINE:
             name, sep, token = q.name.rpartition(tag)
             if sep and name and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and q.is_file():
+                if protected and (protected(q) or protected(q.with_name(name))):
+                    continue
                 st = q.stat()
                 if move_to_backup(q, q.with_name(name)):
                     if on_restore:
@@ -2001,7 +2013,7 @@ try { Archive } finally { $s.Close() }
 """
 
 
-def archive_backups(backup, archive, on_done=None, guard=None):
+def archive_backups(backup, archive, on_done=None, guard=None, protected=None):
     """Move every file under the backup dir to the same relative path under archive (a Windows path).
     The backup copy is deleted only after the archived copy is in place with the same bytes (MD5).
     on_done(path, word, dst, size, mtime_ns) is called for each backup file at path that did not stay there,
@@ -2014,7 +2026,7 @@ def archive_backups(backup, archive, on_done=None, guard=None):
         say(f"    archive: skipped, {archive} is the backup folder {backup} itself; backups kept")
         return
     restore_quarantined(backup, on_done and (lambda old, new, size, mtime_ns:
-                                             on_done(old, "RESTORED", new, size, mtime_ns)))
+                                             on_done(old, "RESTORED", new, size, mtime_ns)), protected=protected)
     files = sorted(p for p in backup.rglob("*") if p.is_file()
                    and not any(t in p.name for t in QUARANTINE)
                    and not re.fullmatch(r"\.av1partial-[0-9a-f]{24}", p.name)) if backup.is_dir() else []
@@ -2022,6 +2034,9 @@ def archive_backups(backup, archive, on_done=None, guard=None):
     for p in files:
         rel = p.relative_to(backup).as_posix()
         dst = archive + "\\" + rel.replace("/", "\\")
+        if protected and (protected(p) or protected(local_path(dst))):
+            say(f"    archive: kept on backup disk, {rel}: protected by a subfolder run")
+            continue
         if same_file(p, local_path(dst)):  # e.g. a junction in the archive leading back into the backup
             say(f"    archive: kept on backup disk, {rel}: the archive path is this backup file itself")
             continue
@@ -3149,14 +3164,15 @@ class Archiver:
     """Runs archive_backups in the background, one pass at a time."""
 
     def __init__(self, backup, archive, on_done=None, guard=None):
+        self.protected = None
         self.backup, self.archive, self.on_done, self.guard, self.thread = backup, archive, on_done, guard, None
 
     def start(self):
         if not self.archive:
             return
         self.wait()
-        self.thread = threading.Thread(target=archive_backups, args=(self.backup, self.archive, self.on_done, self.guard),
-                                       daemon=True)
+        args = (self.backup, self.archive, self.on_done, self.guard, self.protected)
+        self.thread = threading.Thread(target=archive_backups, args=args, daemon=True)
         self.thread.start()
 
     def wait(self):
@@ -3220,6 +3236,222 @@ def show_delete_warning(args):
                 stream.reconfigure(errors="replace")
         for line in lines:
             say(line)
+
+
+def original_filter(root, held, originals, changing):
+    """Return kept(path) and unsure(path) for one set of folders and recorded originals.
+    Build the indexes once, also when many subfolders have records (#74)."""
+    def folder_keys(d):
+        """d's keys: d read as the last name of a path ('BK ' read as 'bk'), and d read as the folder of a file in it,
+        as the files under d are read ('bk '). Each test below is made with both, and with 059cf30's test by path
+        parts: a file any of them finds is left out (#44)."""
+        return (os.path.join(Originals.norm(d), ""),
+                os.path.join(os.path.dirname(Originals.norm(os.path.join(d, "x"))), ""))
+    in_held = {h for h in held if root in h.parents}
+    inside_keys = tuple(kb for h in held for kr, kb in zip(folder_keys(root), folder_keys(h))
+                        if len(kb) > len(kr) and kb.startswith(kr))
+    # (real root, real backup) each way; --backup-dir root or above it: what root holds is input
+    real_keys = [k for h in held for k in zip(folder_keys(os.path.realpath(root)), folder_keys(os.path.realpath(h)))]
+    real_dirs, links = {}, set()
+
+    def real(p):
+        try:
+            if p.is_symlink():
+                links.add(p)
+                return Originals.norm(os.path.realpath(p))
+            if p.parent not in real_dirs:
+                real_dirs[p.parent] = os.path.realpath(p.parent)
+            return Originals.norm(os.path.join(real_dirs[p.parent], p.name))
+        except (OSError, ValueError):
+            return None
+    # and by the file number of a folder (#48): the same folder by a path the tests above read apart, such as a share
+    # of this PC's disk (\\localhost\C$\x) for C:\x. A folder under root that is this run's backup or archive folder,
+    # and a file whose folder a record names with its name. Each folder read once; a folder that cannot be read, or
+    # whose file system gives no number, is only compared by the tests above (but see unsure below)
+    # Each folder is read by its path (as before #52) and as a file in it is opened (file_folder): a folder name that
+    # ends in a space or dots ('BK ', 'BK..') is read as that folder by the second, as another by the first (#52)
+    stats = {}
+
+    def stat_of(d):
+        if d not in stats:
+            stats[d] = folder_stat(d)
+        return stats[d]
+
+    def readings(d):
+        """The paths to read folder d by: d itself, and d as a file in it is opened when that is another folder."""
+        s = str(d)
+        return (s,) if os.name != "nt" or s.startswith("\\\\?\\") or not s.endswith((" ", ".")) \
+            else (s, file_folder(os.path.join(s, "x")))
+
+    ids = {}
+
+    def ids_of(d):
+        if d not in ids:
+            ids[d] = {st for st in map(stat_of, readings(d)) if isinstance(st, tuple) and st[1]}
+        return ids[d]
+    held_ids = set().union(*map(ids_of, held))
+
+    moved_dirs = {}  # p.parent -> real_folder of a file in it that is not a link
+
+    def real_folder(p):
+        """p's folder with junctions and links resolved, when that is another path than p's folder; else None."""
+        if p not in links and p.parent in moved_dirs:
+            return moved_dirs[p.parent]
+        try:
+            rp = os.path.dirname(os.path.realpath(p)) if p in links else real_dirs.get(p.parent)
+        except (OSError, ValueError):
+            rp = None
+        rp = rp if rp and Originals.norm(os.path.join(rp, "x")) != Originals.norm(p.parent / "x") else None
+        if p not in links:
+            moved_dirs[p.parent] = rp
+        return rp
+
+    def real_chain(p):
+        """p's real folder and the folders that hold it, up to (not with) root: a junction under root to a folder inside
+        the backup folder, such as <root>\\J for OUT\\sub, has OUT among them, which p.parents does not (#52). Empty
+        when nothing on p's path is a link."""
+        a = real_folder(p)
+        chain = []
+        while a:
+            if ids_of(a) & ids_of(root):  # root, by its file number: what root holds is input, as for p.parents
+                break
+            chain.append(a)
+            up = os.path.dirname(a)
+            a = up if up != a else None
+        return chain
+
+    def upward(test):
+        """f(d): test(d) for folder d under root, else f of its parent, up to (not with) root, each folder once: the
+        first result that is not falsy, or None. What test gives for p's folders, p.parents up to root."""
+        memo = {}
+
+        def f(d):
+            todo = []
+            while d not in memo and d != root and d.parent != d:
+                todo.append(d)
+                d = d.parent
+            found = memo.get(d)
+            for t in reversed(todo):
+                found = memo[t] = test(t) or found
+            return found
+        return f
+    held_above = upward(lambda d: bool(ids_of(d) & held_ids))
+
+    def same_folder(p):
+        name = os.path.basename(Originals.norm(p))
+        if any(originals.named_in(i, name) for i in ids_of(p.parent)):
+            return True
+        return bool(held_above(p.parent)) or any(ids_of(d) & held_ids for d in real_chain(p))
+
+    def kept_as(p):
+        if ((in_held and any(d in in_held for d in p.parents)) or (inside_keys and Originals.norm(p).startswith(inside_keys))
+                or originals.named(p)):
+            return True
+        r = real(p)
+        return (r is None or r in originals.kept or originals.named_real(r)
+                or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys)
+                or same_folder(p))
+    # A record may name a file by its 8.3 short name (LONGVI~1.MP4 for LongVideoName.mp4: #56). Where one does, each
+    # file is also tested by its own short name when that is a recorded one; a file whose short name cannot be read is
+    # tested by each recorded short name in its folder, so a record of its folder by such a name keeps it out too
+    # (what cannot be told is not deleted). No record by such a name, or no short name (8.3 names off, not Windows):
+    # nothing changes
+    shorts, aliases = originals.short_names(), {}
+
+    def alias(p):
+        """The paths p is also tested by: p's folder with its short name, or with each recorded short name."""
+        if not shorts:
+            return ()
+        if p not in aliases:
+            s = short_name(p)
+            s = s if s is None else os.path.normcase(s)
+            aliases[p] = (tuple(p.parent / n for n in sorted(shorts)) if s is None
+                          else (p.parent / s,) if s in shorts and s != os.path.normcase(p.name) else ())
+        return aliases[p]
+
+    def kept(p):
+        return kept_as(p) or any(map(kept_as, alias(p)))
+    # A run that changes files leaves out a file when the file numbers cannot tell its folder from this run's backup
+    # or archive folder, or from where a record names a file of its name: one of the two cannot be read, or one disk
+    # gives a number by one path and none by the other (folder_unsure: #52). A run that deletes (--delete-original,
+    # --delete-dups) could delete an original; a run with the backup would move it away from the path a record names,
+    # where a later run that deletes looks for it (PR #55 review 2). A dry run and --find-dups go on as before
+    as_read = lambda d: readings(d)[-1]  # the reading that is d as a file in it is opened
+
+    held_stats = [(h, stat_of(as_read(h)), is_share(as_read(h))) for h in held]
+
+    def unsure_of_folder(d):
+        st, share = stat_of(as_read(d)), is_share(as_read(d))
+        return next((h for h, hs, hshare in held_stats if folder_unsure(st, hs, share != hshare)), None)
+    unsure_above = upward(unsure_of_folder)
+
+    def unsure(p, preview=False):
+        """The folder that p's folder cannot be told from (in a run that changes files, or preview), or None."""
+        if not (changing or preview):
+            return None
+        d = as_read(p.parent)
+        return (unsure_above(p.parent) or next(filter(None, map(unsure_of_folder, real_chain(p))), None)
+                or next(filter(None, (originals.unsure_in(stat_of(d), os.path.basename(Originals.norm(q)), is_share(d))
+                                      for q in (p, *alias(p)))), None))
+    return kept, unsure
+
+
+def scan_inputs(root, work, report_only):
+    """Find subfolder records even in empty trees and regardless of directory order, in the input walk."""
+    videos, temps, children = [], [], []
+    for p in root.rglob("*"):
+        if p.name.casefold() == ".av1batch" and p.parent != root:
+            try:  # is_dir() can turn an access error into False
+                if S_ISDIR(p.stat().st_mode):
+                    children.append(p)
+            except OSError as e:
+                sys.exit(f"Cannot check subfolder records at {p} ({e}). Make the folder readable and run again.")
+        elif p.suffix.lower() in VIDEO_EXT and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]:
+            if not report_only and os.path.normcase(p.name).endswith(TMP_SUFFIX):
+                temps.append(p)
+            elif not p.name.endswith(TMP_SUFFIX) and not p.name.startswith("._") and p.is_file():
+                videos.append(p)
+    return videos, temps, children
+
+
+def subfolder_records(children):
+    """Read other runs' records before cleanup, even for a report. Never recover a child's move here."""
+    folders, missing = [], set()
+    nested = Originals()
+    for work in children:
+        try:
+            (work / MOVING).lstat()
+        except FileNotFoundError as e:
+            if getattr(e, "winerror", None) in NET_ERRORS:
+                sys.exit(f"Cannot check {work / MOVING} ({e}). Finish the run on {work.parent} first.")
+        except OSError as e:
+            sys.exit(f"Cannot check {work / MOVING} ({e}). Finish the run on {work.parent} first.")
+        else:
+            sys.exit(f"Unfinished move in {work / MOVING}. Finish the run on {work.parent} first. "
+                     "Do not delete or edit the record.")
+        try:
+            last, loose, _ = nested.read(work / ORIGINALS)
+            if loose:
+                say(f"    note: {work / ORIGINALS} has {len(loose)} incomplete line(s)")
+            if loose or not last:
+                sibling = work.parent.with_name(work.parent.name + "_orig")
+                if folder_stat(sibling) != MISSING:
+                    folders.append(sibling)
+            for row in last.values():
+                if row[1] in ("backup", "archive") and row[2]:
+                    path = Path(Originals.local(row[1], row[2]))
+                    if not path.is_file():
+                        # A move/rename invalidates absolute paths, even for custom destinations.
+                        # A name alone can only exclude, never authorize a move or deletion.
+                        missing.add(path.name.casefold())
+                        missing.add(Path(row[0]).name.casefold())
+        except (OSError, ValueError) as e:
+            sys.exit(f"Cannot read {work / ORIGINALS} ({e}). Check the subfolder record and run again.")
+    return nested, folders, missing
+
+
+def possible_original(p, missing):
+    return p.name.casefold() in missing or any(part.casefold() == ".av1batch" for part in p.parts)
 
 
 def main():
@@ -3392,6 +3624,17 @@ def main():
     if originals.loose:
         say(f"    note: {originals.path} has {len(originals.loose)} line(s) that are not whole rows (cut short, or two "
             "rows run together); every path in them is left out of the input")
+    videos, temps, children = scan_inputs(root, work, report_only)
+    protected = None
+    if children:
+        nested, paired, missing = subfolder_records(children)
+        # Cleanup and archiving can move this root's backups. They must leave other runs' files alone.
+        child_kept, child_unsure = original_filter(root, paired, nested, True)
+
+        def protected(p):
+            return possible_original(p, missing) or child_kept(p) or child_unsure(p)
+
+    rescan = False
     # an original a run was moving into the backup folder when it stopped (#57 review): settled before anything else
     if report_only:
         try:
@@ -3410,6 +3653,7 @@ def main():
                  "--delete-dups) still runs.")
     if left and not unusable and not report_only:
         # moved back when its output never took its name: as before the run (else recorded, as its output is there)
+        rescan = True
         where = settle_move(originals, work, left, prefer_back=not os.path.lexists(left["final"]))
         if where not in ("src", "backup"):  # rule 1: left as it is, and the run stops
             sys.exit(f"Stopped at {work / MOVING}, the record of the original of {left['rel']} a run was moving from "
@@ -3423,8 +3667,8 @@ def main():
             + (unusable if unusable else f"records the original of {left['rel']} being moved to {left['dst']}")
             + "; a run that converts settles it first" + (f" ({left['dst']} is left out)" if left else ""))
     if not report_only:  # a dry run must not touch the temp output of a run in progress
-        for t in root.rglob("*" + TMP_SUFFIX):  # leftovers from an interrupted run (a --try run's are its own)
-            if TRIAL_DIR in t.relative_to(root).parts[:-1]:
+        for t in temps:
+            if protected and protected(t):
                 continue
             if tmp_in_use(t, key):  # another run's, on a folder above or below this one (#57)
                 say(f"    note: {t} is the temp output of another av1batch run going on; left as it is")
@@ -3435,25 +3679,14 @@ def main():
                 say(f"    note: cannot remove the temp output {t} ({e}); left as it is")
         # files an interrupted run had set aside to check before deleting, and originals an archive conflict
         # left under another name: the record of where an original is follows it to its name
-        restored = lambda old, new, size, mtime_ns: originals.moved(old, "backup", new, size, mtime_ns)
-        restore_quarantined(root, restored, originals.holds)  # a backup folder under root is restored here (#43)
-        restore_quarantined(backup, restored, originals.holds)
-    videos = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXT
-              and not p.name.startswith("._") and not p.name.endswith(TMP_SUFFIX)
-              and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]]
-    # originals kept under root: in this run's backup folder or --archive-dir, or where originals.tsv names one (an
-    # earlier run's backup folder, or where the archive step moved one: #47). Not sources, so --delete-original never
-    # converts and deletes one, and not duplicates (#44)
-    # Also by real path: a junction or link to the backup folder or to a recorded original is the same file, and a
-    # path that cannot be resolved is left out too (each folder resolved once)
-    # compared by Originals.norm: a path given as \\?\C:\... and one given as C:\... are the same place
-
-    def folder_keys(d):
-        """d's keys: d read as the last name of a path ('BK ' read as 'bk'), and d read as the folder of a file in it,
-        as the files under d are read ('bk '). Each test below is made with both, and with 059cf30's test by path
-        parts: a file any of them finds is left out (#44)."""
-        return (os.path.join(Originals.norm(d), ""),
-                os.path.join(os.path.dirname(Originals.norm(os.path.join(d, "x"))), ""))
+        def restored(old, new, size, mtime_ns):
+            nonlocal rescan
+            rescan = True
+            originals.moved(old, "backup", new, size, mtime_ns)
+        restore_quarantined(root, restored, originals.holds, protected)
+        restore_quarantined(backup, restored, originals.holds, protected)
+    if rescan:  # recovery can return a file to the input, including through a junction
+        videos, _, _ = scan_inputs(root, work, report_only)
     # this run's backup folder, and this run's --archive-dir (#47): the same tests for each
     held = [backup]
     arch_win = win_path(args.archive_dir) if args.archive_dir else None
@@ -3466,161 +3699,38 @@ def main():
         except (OSError, RuntimeError):  # (Python 3.8 raises for a folder it may not read): compared as given
             pass
         held.append(arch)
-    in_held = [h for h in held if root in h.parents]
-    inside_keys = tuple(kb for h in held for kr, kb in zip(folder_keys(root), folder_keys(h))
-                        if len(kb) > len(kr) and kb.startswith(kr))
-    # (real root, real backup) each way; --backup-dir root or above it: what root holds is input
-    real_keys = [k for h in held for k in zip(folder_keys(os.path.realpath(root)), folder_keys(os.path.realpath(h)))]
-    real_dirs, links = {}, set()
-
-    def real(p):
-        try:
-            if p.is_symlink():
-                links.add(p)
-                return Originals.norm(os.path.realpath(p))
-            if p.parent not in real_dirs:
-                real_dirs[p.parent] = os.path.realpath(p.parent)
-            return Originals.norm(os.path.join(real_dirs[p.parent], p.name))
-        except (OSError, ValueError):
-            return None
-    # and by the file number of a folder (#48): the same folder by a path the tests above read apart, such as a share
-    # of this PC's disk (\\localhost\C$\x) for C:\x. A folder under root that is this run's backup or archive folder,
-    # and a file whose folder a record names with its name. Each folder read once; a folder that cannot be read, or
-    # whose file system gives no number, is only compared by the tests above (but see unsure below)
-    # Each folder is read by its path (as before #52) and as a file in it is opened (file_folder): a folder name that
-    # ends in a space or dots ('BK ', 'BK..') is read as that folder by the second, as another by the first (#52)
-    stats = {}
-
-    def stat_of(d):
-        if d not in stats:
-            stats[d] = folder_stat(d)
-        return stats[d]
-
-    def readings(d):
-        """The paths to read folder d by: d itself, and d as a file in it is opened when that is another folder."""
-        s = str(d)
-        return (s,) if os.name != "nt" or s.startswith("\\\\?\\") or not s.endswith((" ", ".")) \
-            else (s, file_folder(os.path.join(s, "x")))
-
-    ids = {}
-
-    def ids_of(d):
-        if d not in ids:
-            ids[d] = {st for st in map(stat_of, readings(d)) if isinstance(st, tuple) and st[1]}
-        return ids[d]
-    held_ids = set().union(*map(ids_of, held))
-
-    moved_dirs = {}  # p.parent -> real_folder of a file in it that is not a link
-
-    def real_folder(p):
-        """p's folder with junctions and links resolved, when that is another path than p's folder; else None."""
-        if p not in links and p.parent in moved_dirs:
-            return moved_dirs[p.parent]
-        try:
-            rp = os.path.dirname(os.path.realpath(p)) if p in links else real_dirs.get(p.parent)
-        except (OSError, ValueError):
-            rp = None
-        rp = rp if rp and Originals.norm(os.path.join(rp, "x")) != Originals.norm(p.parent / "x") else None
-        if p not in links:
-            moved_dirs[p.parent] = rp
-        return rp
-
-    def real_chain(p):
-        """p's real folder and the folders that hold it, up to (not with) root: a junction under root to a folder inside
-        the backup folder, such as <root>\\J for OUT\\sub, has OUT among them, which p.parents does not (#52). Empty
-        when nothing on p's path is a link."""
-        a = real_folder(p)
-        chain = []
-        while a:
-            if ids_of(a) & ids_of(root):  # root, by its file number: what root holds is input, as for p.parents
-                break
-            chain.append(a)
-            up = os.path.dirname(a)
-            a = up if up != a else None
-        return chain
-
-    def upward(test):
-        """f(d): test(d) for folder d under root, else f of its parent, up to (not with) root, each folder once: the
-        first result that is not falsy, or None. What test gives for p's folders, p.parents up to root."""
-        memo = {}
-
-        def f(d):
-            todo = []
-            while d not in memo and d != root and d.parent != d:
-                todo.append(d)
-                d = d.parent
-            found = memo.get(d)
-            for t in reversed(todo):
-                found = memo[t] = test(t) or found
-            return found
-        return f
-    held_above = upward(lambda d: bool(ids_of(d) & held_ids))
-
-    def same_folder(p):
-        name = os.path.basename(Originals.norm(p))
-        if any(originals.named_in(i, name) for i in ids_of(p.parent)):
-            return True
-        return bool(held_above(p.parent)) or any(ids_of(d) & held_ids for d in real_chain(p))
-
-    def kept_as(p):
-        if (any(h in p.parents for h in in_held) or (inside_keys and Originals.norm(p).startswith(inside_keys))
-                or originals.named(p)):
-            return True
-        r = real(p)
-        return (r is None or r in originals.kept or originals.named_real(r)
-                or any(r.startswith(rb) and not (rr.startswith(rb) and r.startswith(rr)) for rr, rb in real_keys)
-                or same_folder(p))
-    # A record may name a file by its 8.3 short name (LONGVI~1.MP4 for LongVideoName.mp4: #56). Where one does, each
-    # file is also tested by its own short name when that is a recorded one; a file whose short name cannot be read is
-    # tested by each recorded short name in its folder, so a record of its folder by such a name keeps it out too
-    # (what cannot be told is not deleted). No record by such a name, or no short name (8.3 names off, not Windows):
-    # nothing changes
-    shorts, aliases = originals.short_names(), {}
-
-    def alias(p):
-        """The paths p is also tested by: p's folder with its short name, or with each recorded short name."""
-        if not shorts:
-            return ()
-        if p not in aliases:
-            s = short_name(p)
-            s = s if s is None else os.path.normcase(s)
-            aliases[p] = (tuple(p.parent / n for n in sorted(shorts)) if s is None
-                          else (p.parent / s,) if s in shorts and s != os.path.normcase(p.name) else ())
-        return aliases[p]
+    if children:
+        # One set of path and folder lookups per video, however many records there are. Import only
+        # exclusions, never the table of backups this run may move (originals.held).
+        held.extend(paired)
+        for paths in nested.raw.values():
+            for path in paths:
+                originals.keep(path)
+    checked = not report_only or bool(children)
+    recorded, unsure = original_filter(root, held, originals, checked)
 
     def kept(p):
-        return kept_as(p) or any(map(kept_as, alias(p)))
-    # A run that changes files leaves out a file when the file numbers cannot tell its folder from this run's backup
-    # or archive folder, or from where a record names a file of its name: one of the two cannot be read, or one disk
-    # gives a number by one path and none by the other (folder_unsure: #52). A run that deletes (--delete-original,
-    # --delete-dups) could delete an original; a run with the backup would move it away from the path a record names,
-    # where a later run that deletes looks for it (PR #55 review 2). A dry run and --find-dups go on as before
-    changing = not report_only
-    as_read = lambda d: readings(d)[-1]  # the reading that is d as a file in it is opened
+        return recorded(p) or (bool(children) and possible_original(p, missing))
 
-    held_stats = [(h, stat_of(as_read(h)), is_share(as_read(h))) for h in held]
-
-    def unsure_of_folder(d):
-        st, share = stat_of(as_read(d)), is_share(as_read(d))
-        return next((h for h, hs, hshare in held_stats if folder_unsure(st, hs, share != hshare)), None)
-    unsure_above = upward(unsure_of_folder)
-
-    def unsure(p, preview=False):
-        """The folder that p's folder cannot be told from (in a run that changes files, or preview), or None."""
-        if not (changing or preview):
-            return None
-        d = as_read(p.parent)
-        return (unsure_above(p.parent) or next(filter(None, map(unsure_of_folder, real_chain(p))), None)
-                or next(filter(None, (originals.unsure_in(stat_of(d), os.path.basename(Originals.norm(q)), is_share(d))
-                                      for q in (p, *alias(p)))), None))
     kept_out = {p for p in videos if kept(p)}
     if kept_out:
         videos = [p for p in videos if p not in kept_out]
         shown = sorted(p.relative_to(root).as_posix() for p in kept_out)
+        reasons = ""
+        if children:
+            reasons = " or a subfolder record names one"
+            if paired:
+                reasons += ", including possible originals in paired _orig folders with missing or incomplete records"
+            if missing:
+                reasons += ", including possible originals matching names at missing recorded paths"
         say(f"  {len(kept_out)} video file{'s' if len(kept_out) != 1 else ''} left out as kept originals, in {backup} "
             + (f"or {arch_win} " if arch_win else "")
-            + f"or where {work / ORIGINALS} names one: not converted, not checked for duplicates: "
+            + f"or where {work / ORIGINALS} names one{reasons}"
+            + ": not converted, not checked for duplicates: "
             + ", ".join(shown[:3]) + (", ..." if len(shown) > 3 else ""))
+        if children:
+            say("    To convert one, copy it under a new name to a separate input folder outside the backup and "
+                "archive folders and run there.")
     unsure_of = {p: w for p, w in ((p, unsure(p)) for p in videos) if w}
     if unsure_of:
         videos = [p for p in videos if p not in unsure_of]
@@ -3643,7 +3753,7 @@ def main():
     # protection keeps (a second output of the same original, an output that is another conversion's original). A dry
     # run shows the same; --find-dups says what such a run would do
     held_n = len(kept_out) + len(unsure_of) + (sum(1 for p in videos if unsure(p, preview=True))
-                                               if (args.collect_vr or args.delete_dups or args.find_dups) and report_only
+                                               if (args.collect_vr or args.delete_dups or args.find_dups) and not checked
                                                else 0)
     held_says = f"{held_n} file{'s' if held_n != 1 else ''} left out for safety"
     collect_skip = args.collect_vr and held_n > 0
@@ -3762,6 +3872,7 @@ def main():
         if rel and not kept:
             space.archived_one(rel, word, dst)
     archiver = Archiver(backup, archive, archived, originals.lock)
+    archiver.protected = protected
     archiver.start()  # backups left from earlier runs
 
     # VR groups over several folders are gathered into one once their last file has been handled
