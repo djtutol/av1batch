@@ -4,6 +4,9 @@
 
 | 증상 | 원인과 해결 |
 |---|---|
+| 영상이 빠지고 `left out as kept originals`가 나옴 | 하위 기록이 가리키는 파일이나 짝이 있는 백업 폴더를 보호합니다. 기록의 보관 경로가 사라졌거나 접근할 수 없으면 이름과 크기가 같은 영상도 빠집니다. 변환 실행의 `.av1batch/av1batch.log`에서 `left out:`을 찾아 하위 기록과 대조하세요. 별도 폴더에 새 영상만 있고 백업이나 기록이 없으면 그 폴더를 직접 실행하세요. [원본 제외 기준](ORIGINALS.md#원본-되돌리기) |
+| `Unfinished move in ... moving.json` | 하위 폴더의 백업 이동이 끊겼습니다. 하위 폴더나 상위 폴더의 이름이나 위치가 바뀌었으면 먼저 원래 경로로 되돌리고 드라이브를 연결하세요. 기록을 고치거나 지우지 말고 [하위 폴더에서 이동 복구](ORIGINALS.md#백업-이동이-끊겼을-때)를 먼저 마치세요. |
+| `Cannot check`에 보관 경로가 나옴 | 드라이브 연결, 공유 로그인, 읽기 권한을 확인하세요. `Cannot read ... originals.tsv`로 멈추면 기록을 열고 있는 프로그램을 닫고 파일 권한과 UTF-8 인코딩을 확인하세요. |
 | `Stopped at ... moving.json` 또는 `move not settled` | [백업 이동이 끊겼을 때](ORIGINALS.md#백업-이동이-끊겼을-때)를 보고 `Source`와 `Backup`을 각각 확인. MKV의 원본 자리는 AV1 변환본이고 백업이 유일한 원본일 수 있으므로 두 파일과 기록 모두 삭제 금지. 드라이브 연결과 읽기 권한부터 확인. 두 자리가 비었다면 직접 옮겼던 원본을 변경 없이 되돌리고 재실행 |
 | 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |
 | `... is too old: av1batch needs ffmpeg 6.1 or newer` | 쓰는 ffmpeg 가 6.1 미만이라 모든 변환이 쓰는 `-enc_time_base:v demux` 를 받지 않음(전에는 인코더 확인은 통과하고 파일마다 `Invalid time base: demux` 로 실패). Windows 는 `winget install -e --id Gyan.FFmpeg`, Linux·WSL 은 BtbN 빌드를 받고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정. HDR 원본은 7.1 이상 |

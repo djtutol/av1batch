@@ -81,7 +81,9 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   After a crash, keep `.av1partial-*` until a complete backup is verified. See `references/originals.md` for recovery.
 - Folder runs also check subfolder records at every depth, including custom backup and archive locations.
   Missing, empty or incomplete records in `X/.av1batch` protect the sibling `X_orig`. An unpaired suffix alone has no effect.
-  If the last kept path is missing, even unrelated files with the same name may be left out. To convert one, copy it under a new name to a separate input folder outside backups and archives.
+  If a child's latest kept path is missing or inaccessible, leave out matches elsewhere by filename (ignoring case) and byte count together. Exact recorded paths stay protected regardless of size.
+  Check `left out:` in the run log and the total in `Result:`. For unrelated new videos alone in a folder without records or backups, run that folder directly. To convert a kept original, copy it under a new name to a separate input folder outside backups and archives.
+  Moving or renaming the input root itself can leave its own absolute paths stale. The name and size fallback applies only to child records. Move old backups outside the input before running, especially with `--delete-dups`.
   Never overlap a parent and child run. An unreadable child record or a child `moving.json` stops even previews. Finish recovery in the child first.
 - Still unprotected are old backup or archive folders the checks cannot identify
   (for example, a custom location without a record or an original whose folder and file name both changed),

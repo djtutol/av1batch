@@ -17,7 +17,7 @@ try:
 except ImportError:
     _winapi = None
 from pathlib import Path
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISREG
 
 # ffmpeg/ffprobe from the folder in $AV1BATCH_FFDIR, else from PATH
 FFDIR = os.environ.get("AV1BATCH_FFDIR")
@@ -409,6 +409,8 @@ class Originals:
         # normalised path of every 'backup' row (#44) and 'archive' row (#47), any row, whatever its size and mtime
         self.kept = set()
         self.raw = collections.defaultdict(set)  # normalised path in kept -> the paths as recorded (#52)
+        self.sources = {}  # recorded path -> subfolder ledger for the exclusion notice
+        self.unavailable = set()  # missing child locations with a separate name and size check
         self.cut = None  # set when a row this run wrote was written in part: the run stops
         if work is None:  # read-only index of nested records
             return
@@ -432,18 +434,18 @@ class Originals:
             for field in f:
                 try:
                     if field:
-                        self.keep(field)
-                        self.keep(self.local("archive", field))
+                        self.keep(field, ledger)
+                        self.keep(self.local("archive", field), ledger)
                 except ValueError:  # not a path (a NUL in it)
                     pass
         for f in rows:
             if f[1] in ("backup", "archive") and f[2]:
                 path = self.local(f[1], f[2])
-                self.keep(path)
+                self.keep(path, ledger)
                 for tag in QUARANTINE:  # a set-aside name: the name it gets back is kept out too
                     head, sep, token = path.rpartition(tag)
                     if sep and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and not head.endswith(("\\", "/")):
-                        self.keep(head)
+                        self.keep(head, ledger)
             last[f[0]] = f
         return last, loose, unended
 
@@ -509,11 +511,13 @@ class Originals:
             if where in ("backup", "archive"):
                 self.keep(self.local(where, path))
 
-    def keep(self, path):
+    def keep(self, path, ledger=None):
         """path (a str, as a row gives it) is where an original was kept: its normalised form, and path itself."""
         k = self.norm(path)
         self.kept.add(k)
         self.raw[k].add(path)
+        if ledger and self.path is None:
+            self.sources[k] = ledger
 
     @staticmethod
     def local(where, path):
@@ -569,11 +573,17 @@ class Originals:
             self.by_name, self.real_dirs, self.real_named = collections.defaultdict(list), {}, {}
             self.dir_stats, self.named_ids, self.unclear = {}, {}, {}
             self.as_opened = collections.defaultdict(set)
+            self.for_uncertainty = collections.defaultdict(set) if self.unavailable else self.as_opened
             for k in self.kept:
                 name, d = os.path.basename(k), os.path.dirname(k)
                 self.by_name[name].append(d)
                 for r in self.raw[k]:
-                    self.as_opened[name].add(file_folder(r) if re.search(r"[ .](\\|/|$)", os.path.dirname(r)) else d)
+                    opened = file_folder(r) if re.search(r"[ .](\\|/|$)", os.path.dirname(r)) else d
+                    self.as_opened[name].add(opened)
+                    # An offline child destination would otherwise exclude every same-named file
+                    # despite a different size. Exact path and folder-number matches still apply.
+                    if self.unavailable and k not in self.unavailable:
+                        self.for_uncertainty[name].add(opened)
 
     def stat(self, d):
         if d not in self.dir_stats:
@@ -608,7 +618,7 @@ class Originals:
         none are compared."""
         self.index()
         if name not in self.unclear:  # (all that are there, those without a number): a missing folder is told apart
-            there = [(d, st) for d, st in ((d, self.stat(d)) for d in sorted(self.as_opened.get(name, ())))
+            there = [(d, st) for d, st in ((d, self.stat(d)) for d in sorted(self.for_uncertainty.get(name, ())))
                      if st != MISSING]
             self.unclear[name] = there, [(d, st) for d, st in there if not (isinstance(st, tuple) and st[1])]
         there, unclear = self.unclear[name]
@@ -1027,7 +1037,7 @@ def restore_quarantined(folder, on_restore=None, recorded=None, protected=None):
         for tag in QUARANTINE:
             name, sep, token = q.name.rpartition(tag)
             if sep and name and re.fullmatch(r"(\d+-)?[0-9a-f]{8}", token) and q.is_file():
-                if protected and (protected(q) or protected(q.with_name(name))):
+                if protected and (protected(q) or protected(q.with_name(name), q)):
                     continue
                 st = q.stat()
                 if move_to_backup(q, q.with_name(name)):
@@ -1913,10 +1923,11 @@ RUN_LOG = None
 SAY_LOCK = threading.Lock()
 
 
-def say(msg=""):
+def say(msg="", log_only=False):
     """Print to terminal and append a timestamped copy to <root>/.av1batch/av1batch.log."""
     with SAY_LOCK:
-        print(msg, flush=True)
+        if not log_only:
+            print(msg, flush=True)
         if RUN_LOG:
             ts = time.strftime("%Y-%m-%d %H:%M:%S")
             with RUN_LOG.open("a", encoding="utf-8") as f:
@@ -2034,7 +2045,7 @@ def archive_backups(backup, archive, on_done=None, guard=None, protected=None):
     for p in files:
         rel = p.relative_to(backup).as_posix()
         dst = archive + "\\" + rel.replace("/", "\\")
-        if protected and (protected(p) or protected(local_path(dst))):
+        if protected and (protected(p) or protected(local_path(dst), p)):
             say(f"    archive: kept on backup disk, {rel}: protected by a subfolder run")
             continue
         if same_file(p, local_path(dst)):  # e.g. a junction in the archive leading back into the backup
@@ -3416,42 +3427,109 @@ def scan_inputs(root, work, report_only):
 
 def subfolder_records(children):
     """Read other runs' records before cleanup, even for a report. Never recover a child's move here."""
-    folders, missing = [], set()
+    folders, missing = {}, collections.defaultdict(dict)
     nested = Originals()
     for work in children:
+        ledger = work / ORIGINALS
+        finish = ("If you renamed or moved the folder or its parent, restore the original path first. "
+                  f"Finish the run on {work.parent} before running its parent. Do not delete or edit the record.")
         try:
             (work / MOVING).lstat()
-        except FileNotFoundError as e:
-            if getattr(e, "winerror", None) in NET_ERRORS:
-                sys.exit(f"Cannot check {work / MOVING} ({e}). Finish the run on {work.parent} first.")
         except OSError as e:
-            sys.exit(f"Cannot check {work / MOVING} ({e}). Finish the run on {work.parent} first.")
+            if not isinstance(e, FileNotFoundError) or getattr(e, "winerror", None) in NET_ERRORS:
+                sys.exit(f"Cannot check {work / MOVING} ({e}). {finish}")
         else:
-            sys.exit(f"Unfinished move in {work / MOVING}. Finish the run on {work.parent} first. "
-                     "Do not delete or edit the record.")
+            sys.exit(f"Unfinished move in {work / MOVING}. {finish}")
         try:
-            last, loose, _ = nested.read(work / ORIGINALS)
-            if loose:
-                say(f"    note: {work / ORIGINALS} has {len(loose)} incomplete line(s)")
-            if loose or not last:
-                sibling = work.parent.with_name(work.parent.name + "_orig")
-                if folder_stat(sibling) != MISSING:
-                    folders.append(sibling)
-            for row in last.values():
-                if row[1] in ("backup", "archive") and row[2]:
-                    path = Path(Originals.local(row[1], row[2]))
-                    if not path.is_file():
-                        # A move/rename invalidates absolute paths, even for custom destinations.
-                        # A name alone can only exclude, never authorize a move or deletion.
-                        missing.add(path.name.casefold())
-                        missing.add(Path(row[0]).name.casefold())
+            last, loose, _ = nested.read(ledger)
         except (OSError, ValueError) as e:
-            sys.exit(f"Cannot read {work / ORIGINALS} ({e}). Check the subfolder record and run again.")
+            sys.exit(f"Cannot read {ledger} ({e}); no video, state.tsv or {ORIGINALS} was changed. "
+                     "Close what holds it, fix its permissions, or make it UTF-8 text, then run again.")
+        if loose:
+            say(f"    note: {ledger} has {len(loose)} incomplete line(s)")
+        if loose or not last:
+            sibling = work.parent.with_name(work.parent.name + "_orig")
+            if folder_stat(sibling) != MISSING:
+                folders[sibling] = ledger
+        for row in last.values():
+            if row[1] not in ("backup", "archive") or not row[2]:
+                continue
+            path = Path(Originals.local(row[1], row[2]))
+            try:  # Path.is_file suppresses different exceptions on different versions of Python.
+                size = int(row[3])
+                if S_ISREG(os.stat(path).st_mode):
+                    continue
+            except ValueError as e:
+                sys.exit(f"Invalid backup or archive row in {ledger} ({e}). Check the recorded path and size.")
+            except OSError as e:
+                if not isinstance(e, FileNotFoundError) or getattr(e, "winerror", None) in NET_ERRORS:
+                    say(f"    note: Cannot check {path} ({e}), recorded in {ledger}. Check the drive, share "
+                        "login and permissions. Looking for possible originals by name and size.")
+            nested.unavailable.add(Originals.norm(path))
+            # The last path may be stale, but cameras reuse names. Never use a name alone.
+            for name in (path.name, Path(row[0]).name):
+                missing[name.casefold()][size] = ledger
     return nested, folders, missing
 
 
-def possible_original(p, missing):
-    return p.name.casefold() in missing or any(part.casefold() == ".av1batch" for part in p.parts)
+def possible_original(p, missing, source=None):
+    """The ledger that could describe this file, even after a move. For a proposed rename
+    or archive destination, compare the size of the file that would be moved there."""
+    sizes = missing.get(p.name.casefold())
+    if not sizes:
+        return None
+    try:
+        return sizes.get((source or p).stat().st_size)
+    except OSError:  # cannot establish a size difference
+        return next(iter(sizes.values()))
+
+
+def in_work_folder(p):
+    return any(part.casefold() == ".av1batch" for part in p.parts)
+
+
+def show_exclusions(root, originals, nested, paired, missing, kept_out, unsure_of, report_only):
+    """Explain the selection without making a new decision. Reuse the folder lookups made for
+    junctions and mixed share/drive spellings. A preview never writes a run log."""
+    by_real, by_id = {}, {}
+    originals.index()
+    for key, ledger in nested.sources.items():
+        folder, name = os.path.split(key)
+        real = originals.real_dirs.get(folder)
+        if real:
+            by_real[Originals.norm(os.path.join(real, name))] = ledger
+        number = originals.dir_stats.get(folder)
+        if isinstance(number, tuple) and number[1]:
+            by_id[number, name] = ledger
+
+    def reason(p):
+        key = Originals.norm(p)
+        ledger = nested.sources.get(key) or next((paired[d] for d in p.parents if d in paired), None)
+        if not ledger and p in unsure_of:
+            d = unsure_of[p]
+            ledger = paired.get(d) or nested.sources.get(Originals.norm(Path(d) / p.name))
+        if not ledger:
+            ledger = possible_original(p, missing)
+        if not ledger and (by_real or by_id):
+            try:
+                real = Originals.norm(os.path.realpath(p))
+                ledger = (nested.sources.get(real) or by_real.get(real)
+                          or by_id.get((folder_id(p.parent), os.path.basename(key))))
+            except (OSError, ValueError):
+                pass
+        return ledger.relative_to(root).as_posix() if ledger else unsure_of.get(p, "protected location")
+
+    excluded = sorted(kept_out.union(unsure_of))
+    shown = excluded[:3] if report_only else excluded
+    details = [f"    left out: {p.relative_to(root).as_posix()} ({reason(p)})" for p in shown]
+    for line in details[:3]:
+        say(line)
+    if len(details) > 3:
+        say("\n".join(details[3:]), log_only=True)
+        say(f"    All {len(details)} exclusions are listed in {RUN_LOG}.")
+    say("    If these are new videos in a separate folder with no backups or records, run that folder "
+        "directly. To convert a kept original, copy it under a new name to a separate input folder "
+        "outside the backup and archive folders and run there.")
 
 
 def main():
@@ -3631,8 +3709,8 @@ def main():
         # Cleanup and archiving can move this root's backups. They must leave other runs' files alone.
         child_kept, child_unsure = original_filter(root, paired, nested, True)
 
-        def protected(p):
-            return possible_original(p, missing) or child_kept(p) or child_unsure(p)
+        def protected(p, source=None):
+            return in_work_folder(p) or possible_original(p, missing, source) or child_kept(p) or child_unsure(p)
 
     rescan = False
     # an original a run was moving into the backup folder when it stopped (#57 review): settled before anything else
@@ -3703,6 +3781,7 @@ def main():
         # One set of path and folder lookups per video, however many records there are. Import only
         # exclusions, never the table of backups this run may move (originals.held).
         held.extend(paired)
+        originals.unavailable.update(nested.unavailable - originals.kept)
         for paths in nested.raw.values():
             for path in paths:
                 originals.keep(path)
@@ -3710,7 +3789,7 @@ def main():
     recorded, unsure = original_filter(root, held, originals, checked)
 
     def kept(p):
-        return recorded(p) or (bool(children) and possible_original(p, missing))
+        return recorded(p) or (bool(children) and (in_work_folder(p) or possible_original(p, missing)))
 
     kept_out = {p for p in videos if kept(p)}
     if kept_out:
@@ -3722,15 +3801,12 @@ def main():
             if paired:
                 reasons += ", including possible originals in paired _orig folders with missing or incomplete records"
             if missing:
-                reasons += ", including possible originals matching names at missing recorded paths"
+                reasons += ", including possible originals matching the name and size of a missing file"
         say(f"  {len(kept_out)} video file{'s' if len(kept_out) != 1 else ''} left out as kept originals, in {backup} "
             + (f"or {arch_win} " if arch_win else "")
             + f"or where {work / ORIGINALS} names one{reasons}"
             + ": not converted, not checked for duplicates: "
             + ", ".join(shown[:3]) + (", ..." if len(shown) > 3 else ""))
-        if children:
-            say("    To convert one, copy it under a new name to a separate input folder outside the backup and "
-                "archive folders and run there.")
     unsure_of = {p: w for p, w in ((p, unsure(p)) for p in videos) if w}
     if unsure_of:
         videos = [p for p in videos if p not in unsure_of]
@@ -3744,6 +3820,8 @@ def main():
             "kept: a folder number cannot be read, or is read by one path and not by the other, or by neither; not "
             "converted, not deleted (give the folders by one kind of path, drive or share): " + ", ".join(shown[:3])
             + (", ..." if len(shown) > 3 else ""))
+    if children and (kept_out or unsure_of):
+        show_exclusions(root, originals, nested, paired, missing, kept_out, unsure_of, report_only)
     # --collect-vr gathers nothing in a run that leaves any file out for safety (PR #55 reviews 2 and 3): a file left
     # out changes which copy --delete-dups keeps and which files a group still has, so the target folder of any group
     # can differ from a run without the protection, and other files move. Which group it belongs to is not asked.
@@ -4363,6 +4441,7 @@ def main():
            if multi_video else []) \
         + ([f"{not_on_disk} converted whose folder could not be written to the disk"]
            if not_on_disk else []) \
+        + ([held_says] if children and held_n and not (collect_skip or dups_skip) else []) \
         + ([f"VR collect skipped: {held_says}"] if collect_skip else []) \
         + ([f"delete-dups skipped: {held_says}"] if dups_skip else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"

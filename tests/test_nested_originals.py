@@ -17,6 +17,195 @@ class NestedOriginals(Tmp):
         self.assertIn(code, (0, None), (code, out.getvalue()))
         return out.getvalue()
 
+    def record(self, root, path, size=len(SRC_BYTES), child="Trip"):
+        work = root / child / ".av1batch"
+        work.mkdir(parents=True, exist_ok=True)
+        av1batch.Originals(work).record(path.name, "backup", path, size)
+        return work / "originals.tsv"
+
+    def archive_pass(self, root, *args):
+        """Simulate an archive conflict so we can inspect each attempted move without deleting a backup."""
+        sent = []
+
+        def archive(cmd, *args, env=None, **kwargs):
+            if env and "AV1_SRC" in env:
+                sent.append(Path(env["AV1_DST"].replace("\\", "/")).name)
+                return mock.Mock(stdout=b"CONFLICT", stderr=b"")
+            return fake_run(cmd)
+
+        with mock.patch.object(av1batch.shutil, "which", return_value="powershell.exe"):
+            self.cli(root, *args, "--archive-dir", self.tmp / "Archive", run=archive)
+        return sent
+
+    def test_camera_names_repeat_after_backup_removed_or_moved(self):
+        for action in ("removed", "outside", "renamed", "disconnected"):
+            with self.subTest(action=action):
+                root = self.tmp / action / "Media"
+                path = root / "Trip_orig/DJI_0001.mp4"
+                self.record(root, path)
+                if action != "disconnected":
+                    self.write(path, SRC_BYTES)
+                    if action == "removed":
+                        path.unlink()
+                        path.parent.rmdir()
+                    elif action == "outside":
+                        path.parent.rename(root.parent / "Outside")
+                    else:
+                        path.parent.rename(root / "Old")
+                other = self.write(root / "Day2" / path.name, SRC_BYTES + b"day2")
+                self.assertIn(" GB  " + str(Path("Day2") / path.name), self.cli(root, "--dry-run"))
+                out = self.cli(root)
+                self.assertIn("Result: 1 converted", out)
+                self.assertTrue(other.with_suffix(".mkv").is_file())
+                if action == "renamed":
+                    self.assertEqual((root / "Old" / path.name).read_bytes(), SRC_BYTES)
+
+    def test_mkv_output_allows_duplicate_deletion_and_vr_collection(self):
+        for action in ("removed", "outside"):
+            with self.subTest(action=action):
+                root = self.tmp / action / "Media"
+                self.write(root / "Trip/clip.mkv", SRC_BYTES)
+                self.cli(root / "Trip")
+                if action == "removed":
+                    (root / "Trip_orig/clip.mkv").unlink()
+                    (root / "Trip_orig").rmdir()
+                else:
+                    (root / "Trip_orig").rename(root.parent / "Outside")
+                for name in ("a.mp4", "b.mp4"):
+                    self.write(root / name, SRC_BYTES)
+                for n, folder in enumerate(("A", "B"), 1):
+                    self.write(root / f"VR/{folder}/ABC-123-p{n}.mp4", SRC_BYTES + bytes(n))
+                out = self.cli(root, "--delete-dups", "--collect-vr", "--skip-codec", "h264")
+                self.assertNotIn("left out as kept originals", out)
+                self.assertEqual(len(list(root.glob("*.mp4"))), 1)
+                self.assertEqual(len({p.parent for p in (root / "VR").rglob("*.mp4")}), 1)
+                self.assertTrue((root / "Trip/clip.mkv").is_file())
+
+    def test_parent_archive_with_repeated_name(self):
+        root = self.tmp / "Media"
+        self.record(root, root / "Trip_orig/clip.mp4")
+        backup = self.write(self.tmp / "Media_orig/clip.mp4", b"another original")
+        self.assertEqual(self.archive_pass(root), [backup.name])
+
+    def test_parent_restore_with_repeated_name(self):
+        root = self.tmp / "Media"
+        self.record(root, root / "Trip_orig/clip.mp4")
+        self.write(root / "Day2/clip.mp4.av1del-1234abcd", SRC_BYTES + b"x")
+        self.cli(root, "--skip-codec", "h264")
+        self.assertTrue((root / "Day2/clip.mp4").is_file())
+
+    def test_unreadable_location_does_not_blame_the_ledger(self):
+        for number in (5, 1326):
+            with self.subTest(number=number):
+                root = self.tmp / str(number) / "Media"
+                unavailable = root.parent / "Offline/clip.mp4"
+                self.record(root, unavailable)
+                self.write(root / "Day2/clip.mp4", SRC_BYTES + b"new")
+                other = self.write(root / "Old/clip.mp4", SRC_BYTES)
+                stat = os.stat
+
+                def denied(path, *a, **kw):
+                    if isinstance(path, (str, Path)) and Path(path) in (unavailable, unavailable.parent):
+                        error = PermissionError(13, "access denied", str(path))
+                        error.winerror = number
+                        raise error
+                    return stat(path, *a, **kw)
+
+                with mock.patch.object(os, "stat", denied):
+                    for options in (("--dry-run",), ()):
+                        out = self.cli(root, *options)
+                        self.assertIn("Cannot check", out)
+                        self.assertIn("Offline", out)
+                        self.assertIn("1 files to process", out)
+                    self.assertIn("Result: 1 converted", out)
+                self.assertEqual(other.read_bytes(), SRC_BYTES)
+
+    def test_log_names_each_exclusion_and_its_record(self):
+        root = self.tmp / "Media"
+        for n in range(5):
+            p = self.write(root / f"Old/{n}.mp4", SRC_BYTES)
+            self.record(root, root / "Missing" / p.name, child=f"Trip{n}")
+        out = self.cli(root)
+        self.assertIn("Trip0/.av1batch/originals.tsv", out)
+        self.assertIn("directly", out)
+        self.assertIn("5 files left out for safety", out.splitlines()[-1])
+        log = (root / ".av1batch/av1batch.log").read_text(encoding="utf-8")
+        for n in range(5):
+            self.assertRegex(log, rf"Old/{n}\.mp4 .*Trip{n}/\.av1batch/originals\.tsv")
+
+    def test_whole_and_cut_rows_still_protect_the_sibling(self):
+        root = self.tmp / "Media"
+        ledger = self.record(root, self.write(root / "Storage/a.mp4", SRC_BYTES))
+        with ledger.open("ab") as f:
+            f.write(b"b.mp4\tbackup\t")
+        original = self.write(root / "Trip_orig/b.mp4", SRC_BYTES)
+        self.assertIn("0 files to process", self.cli(root))
+        self.assertEqual(original.read_bytes(), SRC_BYTES)
+
+    def test_cleanup_leaves_recorded_temp_name_alone(self):
+        root = self.tmp / "Media"
+        kept = self.write(root / "Storage/a.av1tmp.mkv", b"original")
+        self.record(root, kept, kept.stat().st_size)
+        other = self.write(root / "b.av1tmp.mkv", b"leftover")
+        self.cli(root)
+        self.assertTrue(kept.exists())
+        self.assertEqual(kept.read_bytes(), b"original")
+        self.assertFalse(other.exists())
+
+    def test_uncertain_folder_prevents_cleanup_and_archive(self):
+        root = self.tmp / "Media"
+        backup = self.tmp / "Media_orig"
+        other = self.tmp / "Storage"
+        aside = self.write(backup / "a.mp4.av1del-1234abcd", b"aside")
+        plain = self.write(backup / "b.mp4", b"backup")
+        for name in ("a.mp4", "b.mp4"):
+            self.record(root, self.write(other / name, SRC_BYTES))
+        folder_stat = av1batch.folder_stat
+
+        def unavailable(d):
+            return av1batch.UNREADABLE if Path(d) == other else folder_stat(d)
+
+        with mock.patch.object(av1batch, "folder_stat", unavailable):
+            sent = self.archive_pass(root)
+        self.assertFalse(sent)
+        self.assertTrue(aside.exists())
+        self.assertEqual(aside.read_bytes(), b"aside")
+        self.assertEqual(plain.read_bytes(), b"backup")
+
+    def test_network_error_and_broken_link_are_not_empty_ledgers(self):
+        for fault in ("network", "link"):
+            with self.subTest(fault=fault):
+                root = self.tmp / fault
+                ledger = root / "Trip/.av1batch/originals.tsv"
+                ledger.parent.mkdir(parents=True)
+                original = self.write(root / "Storage/clip.mp4", SRC_BYTES)
+                real_open, real_link = Path.open, Path.is_symlink
+
+                def missing(p, *args, **kwargs):
+                    if p == ledger:
+                        error = FileNotFoundError(2, "unavailable", str(p))
+                        if fault == "network":
+                            error.winerror = 53
+                        raise error
+                    return real_open(p, *args, **kwargs)
+
+                def link(p):
+                    return fault == "link" if p == ledger else real_link(p)
+
+                with mock.patch.object(Path, "open", missing), mock.patch.object(Path, "is_symlink", link), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    error = self.run_main(root, *CONV)
+                self.assertIn("Cannot read", str(error))
+                self.assertIn("UTF-8", str(error))
+                self.assertEqual(original.read_bytes(), SRC_BYTES)
+
+    def test_cleanup_restores_input_before_conversion(self):
+        root = self.tmp / "Media"
+        self.write(root / "Day2/clip.mp4.av1del-1234abcd", SRC_BYTES)
+        self.assertIn("Result: 1 converted", self.cli(root))
+        self.assertTrue((root / "Day2/clip.mkv").is_file())
+        self.assertEqual((self.tmp / "Media_orig/Day2/clip.mp4").read_bytes(), SRC_BYTES)
+
     def test_child_then_parent_leaves_the_original_at_its_recorded_path(self):
         root = self.tmp / "Media"
         child = root / "Trip"
@@ -60,6 +249,7 @@ class NestedOriginals(Tmp):
                         error = self.run_main(root, *CONV, *mode)
                     self.assertIn(record, str(error))
                     self.assertIn("Trip", str(error))
+                    self.assertIn("restore the original path" if record == "moving.json" else "UTF-8", str(error))
                     for p, data in ((marker, b"\xff"), (tmp, b"temp"), (src, SRC_BYTES), (backup, SRC_BYTES)):
                         self.assertEqual(p.read_bytes(), data)
 
@@ -105,16 +295,7 @@ class NestedOriginals(Tmp):
             av1batch.Originals(work).record(p.name, "backup", p, len(SRC_BYTES))
         before = (work / "originals.tsv").read_bytes()
         self.write(backup / "other.mp4", SRC_BYTES)
-        sent = []
-
-        def archive(cmd, *args, env=None, **kwargs):
-            if env and "AV1_SRC" in env:
-                sent.append(Path(env["AV1_DST"].replace("\\", "/")).name)
-                return mock.Mock(stdout=b"CONFLICT", stderr=b"")
-            return fake_run(cmd)
-
-        with mock.patch.object(av1batch.shutil, "which", return_value="powershell.exe"):
-            self.cli(root, "--backup-dir", backup, "--archive-dir", self.tmp / "Archive", run=archive)
+        sent = self.archive_pass(root, "--backup-dir", backup)
         self.assertEqual(sent, ["other.mp4"])
         self.assertEqual((work / "originals.tsv").read_bytes(), before)
         self.assertEqual(kept.read_bytes(), SRC_BYTES)
@@ -169,7 +350,9 @@ class NestedOriginals(Tmp):
         if os.name == "nt":
             path = "\\\\?\\" + str(path).upper()
         av1batch.Originals(work).record(original.name, "backup", path, len(SRC_BYTES))
-        self.assertIn("0 files to process", self.cli(root, "--dry-run"))
+        out = self.cli(root, "--dry-run")
+        self.assertIn("0 files to process", out)
+        self.assertIn("Storage/a.mp4 (Trip/.av1batch/originals.tsv)", out)
 
     def test_recorded_share(self):
         if not share_reaches(self.tmp):
@@ -179,7 +362,9 @@ class NestedOriginals(Tmp):
         work = root / "Trip/.av1batch"
         work.mkdir(parents=True)
         av1batch.Originals(work).record(original.name, "backup", share_of(original, "long"), len(SRC_BYTES))
-        self.assertIn("0 files to process", self.cli(root, "--dry-run"))
+        out = self.cli(root, "--dry-run")
+        self.assertIn("0 files to process", out)
+        self.assertIn("Storage/a.mp4 (Trip/.av1batch/originals.tsv)", out)
 
     def test_ordinary_inputs_match_main(self):
         # --dry-run lists captured on main (4023259). No git history needed in a shallow CI checkout.
