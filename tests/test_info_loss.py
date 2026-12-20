@@ -1,5 +1,5 @@
 """#73. Only generated clips in new temporary folders. No HDR-capable display or GPU needed."""
-import re, struct, subprocess, sys, unittest
+import json, re, struct, subprocess, sys, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +13,73 @@ class Notices(Run):
     def setUp(self):
         super().setUp()
         self.src = self.write(self.root / "clip.mp4", SRC_BYTES)
+
+    def test_already_av1_precedes_hdr_and_stays_out_of_the_queue(self):
+        info = fake_probe(self.src)
+        info["streams"][0].update(codec_name="av1", side_data_list=[{"side_data_type": "HDR10+"}])
+        for args in (("--try", self.src), (self.root, *CONV)):
+            self.main(*args, probe=lambda path: info)
+            self.assertIn("already AV1", self.out)
+            self.assertNotIn("dynamic metadata", self.out)
+        self.assertEqual(av1batch.load_state(self.root / ".av1batch" / "state.tsv"), {"clip.mp4": "skip_av1"})
+        self.main(self.root, *CONV, probe=lambda path: self.fail("probed again"))
+        self.assertIn("0 files to process", self.out)
+
+    def test_skip_codec_and_av1_need_no_frame_probe(self):
+        def headers(path):
+            reply = subprocess.CompletedProcess([], 0, json.dumps(info))
+            with mock.patch.object(subprocess, "run", return_value=reply):
+                return real_probe(path)
+
+        real_probe = av1batch.probe
+        for codec in ("hevc", "av1"):
+            info = fake_probe(self.src)
+            info["streams"][0]["codec_name"] = codec
+            info.pop("frames", None)
+            with mock.patch.object(av1batch, "probe_frames", side_effect=AssertionError("unnecessary decode")):
+                for extra in (("--dry-run",), ()):
+                    self.assertIsNone(self.main(self.root, *CONV, *extra, probe=headers))
+                    self.assertNotIn("could not check frames", self.out)
+
+    def test_frame_timeout_is_inconclusive(self):
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffprobe", 60)) as run:
+            self.assertIsNone(av1batch.probe_frames(self.src, 0))
+        self.assertEqual(run.call_count, 1)
+
+    def test_empty_sample_retries_once_with_more_packets(self):
+        replies = [subprocess.CompletedProcess([], 0, reply) for reply in
+                   ('{"frames":[]}', '{"frames":[{"interlaced_frame":1}]}')]
+        with mock.patch.object(subprocess, "run", side_effect=replies) as run:
+            self.assertEqual(av1batch.probe_frames(self.src, 1), [{"interlaced_frame": 1}])
+        cmds = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([cmd[cmd.index("-read_intervals") + 1] for cmd in cmds], ["%+#16", "%+#300"])
+
+    def test_cover_before_video_and_frame_only_interlacing(self):
+        info = fake_probe(self.src)
+        info.pop("frames", None)
+        info["streams"][0]["index"] = 1
+        info["streams"].insert(0, {"index": 0, "codec_type": "video", "disposition": {"attached_pic": 1}})
+        real = av1batch.probe_frames
+        def frames(*args, **kwargs):
+            reply = subprocess.CompletedProcess([], 0, '{"frames":[{"interlaced_frame":1}]}')
+            with mock.patch.object(subprocess, "run", return_value=reply) as run:
+                result = real(*args, **kwargs)
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("-select_streams") + 1], "1")
+                return result
+        with mock.patch.object(av1batch, "probe_frames", frames):
+            self.main("--try", self.src, "--dry-run", probe=lambda path: info)
+        self.assertIn("interlaced video", self.out)
+
+    def test_missing_rgb_matrix_tag_fails_verification(self):
+        def probe(path):
+            info = fake_probe(path)
+            if path == self.src:
+                info["streams"][0]["pix_fmt"] = "rgb24"
+            return info
+        self.assertEqual(self.main(self.root, *CONV, probe=probe), av1batch.FAILED_EXIT)
+        self.assertIn("no BT.709 matrix tag", self.out)
+        self.assertEqual(self.src.read_bytes(), SRC_BYTES)
 
     def test_dynamic_hdr_is_independent_of_codec_and_retryable(self):
         def probe(path):
@@ -62,6 +129,8 @@ class Notices(Run):
             self.assertIn(warning, self.log())
             self.assertNotIn(warning, dry)
         self.assertIn("Result: 1 converted", summary)
+        self.assertNotIn("may be lost)", summary)
+        self.assertNotIn("may change", summary)
         self.assertEqual((self.tmp / "Videos_orig" / self.src.name).read_bytes(), SRC_BYTES)
         self.assertEqual(av1batch.load_state(self.root / ".av1batch" / "state.tsv"), {"clip.mp4": "done"})
 
@@ -80,10 +149,60 @@ class Notices(Run):
         self.assertIsNone(self.main(self.root, *CONV, probe=probe))
         self.assertIn("MaxCLL/MaxFALL missing", self.out)
 
+    def test_hdr_and_odd_size_results_replace_estimates(self):
+        def probe(path):
+            info = fake_probe(path)
+            info["frames"] = [{}]
+            vs = info["streams"][0]
+            vs.update(width=641, side_data_list=[{"side_data_type": "Content light level metadata",
+                                                "max_content": 600, "max_average": 0 if path == self.src else None}])
+            return info
+        self.assertIsNone(self.main(self.root, *CONV, probe=probe))
+        summary = self.out.partition("Information changes")[2]
+        self.assertIn("MaxCLL/MaxFALL present in output", summary)
+        self.assertIn("odd size 641x360 unchanged", summary)
+        self.assertNotIn("may ", summary)
+
+    def test_zero_light_levels_are_unknown_and_output_must_have_real_values(self):
+        def levels(max_cll, max_fall):
+            return {"side_data_list": [{"side_data_type": "Content light level metadata",
+                                        "max_content": max_cll, "max_average": max_fall}]}
+        self.assertFalse(av1batch.static_hdr({}, levels(0, 0)))
+        notes = av1batch.output_changes({}, levels(500, 0), {"frames": [{}]}, levels(0, 0))
+        self.assertIn("missing in output", " ".join(notes))
+
+    def test_unchecked_output_is_not_reported_as_missing(self):
+        def probe(path):
+            info = fake_probe(path)
+            if path == self.src:
+                info["streams"][0].update(width=641, side_data_list=[{"side_data_type": "Mastering display metadata"}])
+            else:
+                info["streams"][0].pop("width")
+                info["frames"] = None
+            return info
+        self.assertIsNone(self.main(self.root, *CONV, probe=probe))
+        summary = self.out.partition("Information changes")[2]
+        self.assertIn("could not check HDR10 mastering metadata", summary)
+        self.assertIn("could not check output size", summary)
+        self.assertNotIn("missing", summary)
+        self.assertNotIn("may ", summary)
+
+    def test_only_chapter_text_is_exempt_from_data_track_warning(self):
+        info = fake_probe(self.src)
+        vs = info["streams"][0]
+        info["streams"].append({"codec_type": "data", "codec_name": "bin_data", "codec_tag_string": "text"})
+        self.assertIn("data tracks", " ".join(av1batch.source_changes(info, vs, "")))
+        info["chapters"] = [{"id": 0}]
+        self.assertNotIn("data tracks", " ".join(av1batch.source_changes(info, vs, "")))
+        info["streams"].append({"codec_type": "data", "codec_name": "bin_data", "codec_tag_string": "gpmd"})
+        self.assertIn("data tracks", " ".join(av1batch.source_changes(info, vs, "")))
+
     def test_unreadable_frames(self):
         for reply in ("{}", "{", '{"frames": []}'):
             with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, reply)):
                 self.assertIsNone(av1batch.probe_frames(self.src, 0))
+                if reply == '{"frames": []}':
+                    self.assertEqual(subprocess.run.call_count, 2)
 
         def unchecked(path):
             info = fake_probe(path)
@@ -105,17 +224,18 @@ class Notices(Run):
             self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
 
 
-def insert_sei(source, target, payload, hevc):
-    """A registered ITU-T T.35 SEI before the first slice in the generated Annex B stream."""
+def insert_sei(source, target, payload, hevc, repeat=False):
+    """A registered ITU-T T.35 SEI before the first slice, or each HEVC picture, in an Annex B stream."""
     data = source.read_bytes()
-    start = next(m.start() for m in re.finditer(b"\0\0\1", data)
-                 if (data[m.end()] >> 1 < 32 if hevc else data[m.end()] & 31 == 5))
+    starts = (m.start() for m in re.finditer(b"\0\0\1", data)
+              if (data[m.end()] >> 1 < 32 and data[m.end() + 2] & 128 if hevc else data[m.end()] & 31 == 5))
     sei = bytearray(b"\0\0\1" + (b"\x4e\1" if hevc else b"\6"))
     for b in bytes([4, len(payload)]) + payload + b"\x80":
         if sei.endswith(b"\0\0") and b < 4:
             sei.append(3)
         sei.append(b)
-    target.write_bytes(data[:start] + sei + data[start:])
+    cuts = [0, *(list(starts) if repeat else [next(starts)]), len(data)]
+    target.write_bytes(sei.join(data[a:b] for a, b in zip(cuts, cuts[1:])))
 
 
 @unittest.skipUnless(REAL, NEEDS_REAL)
@@ -149,6 +269,8 @@ class RealNotices(Tmp):
                              (b"Content light level metadata", "MaxCLL/MaxFALL")):
             self.assertIn(label, text)
             self.assertEqual(label + " missing" in text, field not in side, text)
+            self.assertIn(label + (" present in output" if field in side else " missing"), text)
+        self.assertNotIn("may be lost", text.partition("output:   ")[2])
 
     def test_dovi_configuration_even_with_no_codec_exclusion(self):
         path = self.hevc("vision.mp4")
@@ -179,6 +301,45 @@ class RealNotices(Tmp):
         self.assertIn("HDR10+ dynamic metadata will be lost", text)
         self.assertTrue(self.output(mp4).is_file())
         self.assertIn("HDR10+", self.output(mp4).with_suffix(".mkv.log").read_text(encoding="utf-8"))
+
+    def test_hdr10_plus_ts_starting_between_keyframes(self):
+        if not has_encoders("libx265"):
+            self.skipTest("needs libx265")
+        src = self.clip("gop.hevc", "testsrc2=s=320x240:r=24:d=4,format=yuv420p10le", "-c:v", "libx265",
+                        "-preset", "ultrafast", "-x265-params",
+                        "pools=2:bframes=0:keyint=48:min-keyint=48:scenecut=0:repeat-headers=1:log-level=error")
+        raw, whole = self.tmp / "plus.hevc", self.tmp / "whole.ts"
+        insert_sei(src, raw, bytes.fromhex("b5 003c 0001 04 01 40") + bytes(60), True, repeat=True)
+        make("-i", raw, "-c", "copy", "-streamid", "0:256", whole)
+        data = whole.read_bytes()
+        # Start at the 12th video PES packet. The next keyframe is beyond the initial 16-packet sample.
+        offsets = [i for i in range(0, len(data), 188) if data[i+1] & 0x5f == 0x41 and data[i+2] == 0]
+        path = self.tmp / "mid.ts"
+        path.write_bytes(data[offsets[11]:])
+        head = subprocess.run([FFPROBE, "-v", "error", "-threads", "4", "-read_intervals", "%+#16",
+                               "-select_streams", "0", "-show_entries", "frame=pts:frame_side_data", "-of", "json", str(path)],
+                              capture_output=True, check=True)
+        # 6.1 can already decode these P frames. Newer decoders wait for the next keyframe.
+        if json.loads(head.stdout).get("frames"):
+            self.assertIn(b"HDR10+", head.stdout)
+        self.assertIn("skip: HDR10+", self.trial(path, "--dry-run"))
+        self.assertIn("skip: HDR10+", self.trial(path))
+        self.assertFalse(self.output(path).parent.exists())
+
+    def test_chapters_are_copied_but_a_separate_timecode_track_is_not(self):
+        chapters = self.tmp / "chapters.txt"
+        chapters.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=A\n"
+                            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=500\nEND=1000\ntitle=B\n", encoding="ascii")
+        for name, extra in (("plain.mp4", ()), ("time.mp4", ("-timecode", "01:00:00:00"))):
+            path = self.clip(name, "testsrc2=s=320x240:d=1", "-i", chapters, "-map_chapters", "1",
+                             "-c:v", "libx264", *extra)
+            info = av1batch.probe(path)
+            self.assertTrue(any(s.get("codec_tag_string") == "text" for s in info["streams"]))
+            for args in (("--dry-run",), ()):
+                text = self.trial(path, *args)
+                self.assertEqual("data tracks" in text, bool(extra), text)
+            copied = av1batch.probe(self.output(path))["chapters"]
+            self.assertEqual([c["tags"]["title"] for c in copied], ["A", "B"])
 
     def test_captions_in_video_frames(self):
         src = self.clip("video.h264", "testsrc2=s=320x240:d=0.5", "-c:v", "libx264")

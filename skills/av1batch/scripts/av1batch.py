@@ -57,35 +57,47 @@ DETACH_TOKEN = re.compile(r"[0-9a-f]{12}")
 DETACH_START_SECS = 300
 DETACH_POLL_SECS = 0.2
 METADATA_PACKETS = 16
-METADATA_SCOPE = (f"Metadata checks cover stream information and the first {METADATA_PACKETS} video packets only. "
+RETRY_PACKETS = 300
+METADATA_SCOPE = (f"Metadata checks cover stream information and the first {METADATA_PACKETS} video packets "
+                  f"({RETRY_PACKETS} if no frame decodes). Later changes can be missed. "
                   "Keep originals if unsure.")
 
 
 def probe(path):
-    r = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
-                       capture_output=True, **TEXT)
+    r = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format",
+                        "-show_chapters", str(path)], capture_output=True, **TEXT)
     if r.returncode != 0:
         return None
     try:
-        info = json.loads(r.stdout or "")
+        return json.loads(r.stdout or "")
     except json.JSONDecodeError:
         return None
-    vs = main_video(info) if info else None
-    if vs:
-        info["frames"] = probe_frames(path, vs["index"])
-    return info
 
 
-def probe_frames(path, index):
+def read_frames(path, info, vs):
+    """Only after codec exclusions. In MP4 the video sample entry already identifies the decoder, so avoid
+    analysing the same packets twice. Keep stream discovery for TS, where streams appear as packets are read."""
+    if "frames" not in info:
+        mp4 = "mp4" in info.get("format", {}).get("format_name", "").split(",")
+        info["frames"] = probe_frames(path, vs["index"], mp4 and vs.get("codec_name") in ("h264", "hevc"))
+
+
+def probe_frames(path, index, known_stream=False):
     """Some HDR and caption data is only on decoded frames. Bound the work even on a dry run. Select by
     absolute index (the first video may be a cover), separately from the complete stream list above."""
     cmd = [FFPROBE, "-v", "error", "-threads", "4", "-select_streams", str(index),
-           "-read_intervals", f"%+#{METADATA_PACKETS}",
-           "-show_entries", "frame=interlaced_frame:frame_side_data", "-of", "json", str(path)]
+           "-show_entries", "frame=interlaced_frame:frame_side_data", "-of", "json"]
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=PROBE_TIMEOUT, **TEXT)
-        if r.returncode == 0:
-            return json.loads(r.stdout).get("frames") or None
+        # A recording can start between keyframes. Retry once, with normal stream discovery, only on an empty sample.
+        for limit in (METADATA_PACKETS, RETRY_PACKETS):
+            fast = ["-nofind_stream_info"] if known_stream and limit == METADATA_PACKETS else []
+            r = subprocess.run(cmd + fast + ["-read_intervals", f"%+#{limit}", str(path)],
+                               capture_output=True, timeout=PROBE_TIMEOUT, **TEXT)
+            if r.returncode:
+                return None
+            frames = json.loads(r.stdout).get("frames")
+            if frames:
+                return frames
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         pass
     return None
@@ -112,12 +124,11 @@ def static_hdr(info, vs):
     fields = collections.defaultdict(set)
     for name, side in side_data(info, vs):
         if name == "mastering display metadata":
-            label = "HDR10 mastering metadata"
+            fields["HDR10 mastering metadata"].update(k for k, v in side.items() if v is not None)
         elif name == "content light level metadata":
-            label = "MaxCLL/MaxFALL"
-        else:
-            continue
-        fields[label].update(k for k, v in side.items() if v is not None)
+            for key in ("max_content", "max_average"):
+                if side.get(key) not in (None, 0, "0"):  # zero denotes an unspecified light level
+                    fields["MaxCLL/MaxFALL"].add(key)
     return fields
 
 
@@ -145,8 +156,6 @@ def source_changes(info, vs, hdr):
         notes.append(f"{hdr} dynamic metadata will be lost")
     if info.get("frames") is None:
         notes.append("could not check frames for HDR metadata, interlacing or closed captions")
-    for label in static_hdr(info, vs):
-        notes.append(f"{label} present in source (may be lost)")
     pix = vs.get("pix_fmt") or ""
     tags = vs.get("tags") or {}
     if pix.startswith(("yuva", "ya", "argb", "rgba", "abgr", "bgra", "gbrap", "ayuv", "vuya", "uyva", "pal8")) \
@@ -155,7 +164,9 @@ def source_changes(info, vs, hdr):
     if vs.get("field_order") in ("tt", "bb", "tb", "bt") or any(
             f.get("interlaced_frame") == 1 for f in info.get("frames") or []):
         notes.append("interlaced video, no deinterlacing (moving edges may show combing)")
-    if any(s.get("codec_type") == "data" for s in info["streams"]):
+    # MP4 chapters appear twice in ffprobe: the chapters copied by -map_chapters, and a text data stream.
+    if any(s.get("codec_type") == "data" and not (info.get("chapters") and s.get("codec_name") == "bin_data"
+                                                   and s.get("codec_tag_string") == "text") for s in info["streams"]):
         notes.append("data tracks (such as timecode or GPS) will be lost")
     if vs.get("closed_captions") in (1, "1") or any("closed captions" in t for t, _ in side_data(info, vs)):
         notes.append("closed captions may be lost")
@@ -164,6 +175,12 @@ def source_changes(info, vs, hdr):
     depth = bit_depth(vs)
     if depth and depth > 10:
         notes.append(f"{depth}-bit source reduced to at most 10-bit")
+    return notes
+
+
+def expected_changes(info, vs):
+    """Estimates to replace with the actual comparison once an output is available."""
+    notes = [f"{label} present in source (may be lost)" for label in static_hdr(info, vs)]
     w, h = vs.get("width"), vs.get("height")
     if w and h and (w % 2 or h % 2):
         notes.append(f"odd size {w}x{h} may change by one pixel")
@@ -174,20 +191,33 @@ def output_changes(info, vs, oinfo, ovs):
     notes = []
     out = static_hdr(oinfo, ovs)
     for label, fields in static_hdr(info, vs).items():
-        if not fields <= out[label]:
-            reason = "missing in output" if oinfo.get("frames") else "could not check in output"
-            notes.append(f"{label} {reason} (all or part)")
+        if fields <= out[label]:
+            notes.append(f"{label} present in output")
+        elif not oinfo.get("frames"):
+            notes.append(f"could not check {label} in output")
+        else:
+            notes.append(f"{label} missing in output (all or part)")
     w, h = vs.get("width"), vs.get("height")
     ow, oh = ovs.get("width"), ovs.get("height")
-    if w and h and (w % 2 or h % 2) and ow and oh and (w, h) != (ow, oh):
-        notes.append(f"size changed from {w}x{h} -> {ow}x{oh}")
+    if w and h and (w % 2 or h % 2):
+        if not ow or not oh:
+            notes.append(f"odd size {w}x{h}, could not check output size")
+        elif (w, h) == (ow, oh):
+            notes.append(f"odd size {w}x{h} unchanged")
+        else:
+            notes.append(f"odd size changed from {w}x{h} -> {ow}x{oh}")
     return notes
+
+
+def source_hdr(path, info, vs, skip_codecs=()):
+    """Keep stream-level HDR notices for excluded codecs without doing an extra frame probe."""
+    if vs.get("codec_name") not in skip_codecs:
+        read_frames(path, info, vs)
+    return dynamic_hdr(info, vs)
 
 
 def hdr_skip(hdr, vs, skip_codecs=()):
     reason = f"skip: {hdr} dynamic metadata would be lost."
-    if vs.get("codec_name") == "av1":
-        return reason + " Already AV1."
     options = "--allow-hdr-loss" + (" --skip-codec none" if vs.get("codec_name") in skip_codecs else "")
     return f"{reason} To convert anyway use {options}"
 
@@ -1550,6 +1580,8 @@ def check_output(args, info, vs, tmp, log=None, delete=False, changes=None):
     if not problem and d_src and v_end is None:  # not delete: the original stays in the backup folder
         say("    note: cannot tell where the output's video ends; play its end before deleting the original")
     if not problem and changes is not None:
+        if static_hdr(info, vs):
+            read_frames(tmp, oinfo, ovs)
         changes.extend(output_changes(info, vs, oinfo, ovs))
     return problem
 
@@ -1596,12 +1628,12 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
     if not vs:
         say("    FAIL: cannot read a video stream (not a video, or ffprobe cannot open it)")
         return FAILED_EXIT
-    hdr = dynamic_hdr(info, vs)
-    if hdr and not args.allow_hdr_loss:
-        say(f"    {hdr_skip(hdr, vs)}")
-        return 0
     if vs.get("codec_name") == "av1":
         say("    already AV1: nothing to convert")
+        return 0
+    hdr = source_hdr(src, info, vs)
+    if hdr and not args.allow_hdr_loss:
+        say(f"    {hdr_skip(hdr, vs)}")
         return 0
     if len(video_streams(info)) > 1:
         say(f"    not converted: {multi_video_note(len(video_streams(info)))}; a folder run leaves it as it is too")
@@ -1609,7 +1641,7 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
     amount = lambda n: f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
     say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, {amount(src.stat().st_size)}")
     changes = source_changes(info, vs, hdr)
-    show_changes(src.name, changes)
+    show_changes(src.name, changes + expected_changes(info, vs))
     if dry:
         say(f"    would write: {trial_reserve(out_dir, src, create=False)[0]}")
         return 0
@@ -3478,11 +3510,13 @@ def main():
             if not vs:
                 say("    cannot check information changes: cannot read video stream")
                 continue
-            hdr = dynamic_hdr(info, vs)
+            if vs.get("codec_name") == "av1":
+                continue
+            hdr = source_hdr(p, info, vs, skip_codecs)
             if hdr and not args.allow_hdr_loss:
                 say(f"    {hdr_skip(hdr, vs, skip_codecs)}")
-            elif vs.get("codec_name") not in skip_codecs | {"av1"} and len(video_streams(info)) == 1:
-                show_changes(p.relative_to(root), source_changes(info, vs, hdr))
+            elif vs.get("codec_name") not in skip_codecs and len(video_streams(info)) == 1:
+                show_changes(p.relative_to(root), source_changes(info, vs, hdr) + expected_changes(info, vs))
         return
 
     # free space before anything moves, the archive step included: every folder a source sits in (one may be
@@ -3641,16 +3675,16 @@ def main():
             say("    skip: cannot read video stream")
             outcome(rel, "skip_noprobe", size)
             continue
-        hdr = dynamic_hdr(info, vs)
+        if vs.get("codec_name") == "av1":
+            say("    skip: already AV1")
+            outcome(rel, "skip_av1", size)
+            continue
+        hdr = source_hdr(src, info, vs, skip_codecs)
         if hdr and not args.allow_hdr_loss:  # no state row: a later run can opt in
             reason = hdr_skip(hdr, vs, skip_codecs)
             changes_by_file[rel] = [reason]
             say(f"    {reason}")
             counts["skip"] += 1
-            continue
-        if vs.get("codec_name") == "av1":
-            say("    skip: already AV1")
-            outcome(rel, "skip_av1", size)
             continue
         if vs.get("codec_name") in skip_codecs:
             say(f"    skip: codec {vs.get('codec_name')} excluded by --skip-codec")
@@ -3662,9 +3696,10 @@ def main():
             multi_video += 1
             continue
         changes = source_changes(info, vs, hdr)
-        if changes:
-            changes_by_file[rel] = changes
-            show_changes(rel, changes)
+        preview = changes + expected_changes(info, vs)
+        if preview:
+            changes_by_file[rel] = preview
+            show_changes(rel, preview)
         final = src.with_suffix(".mkv")
         if final != src and final.exists():
             say(f"    skip: {final.name} already exists")
@@ -3748,10 +3783,11 @@ def main():
         written = file_state(tmp)
         out_size = written[2] if written else 0
         try:
-            before = len(changes)
-            problem = check_output(file_args, info, vs, tmp, used_log, delete, changes)
-            if len(changes) > before:
-                show_changes(rel, changes[before:])
+            compared = []
+            problem = check_output(file_args, info, vs, tmp, used_log, delete, compared)
+            if compared:
+                changes_by_file[rel] = changes + compared
+                show_changes(rel, compared)
         except KeyboardInterrupt:  # during the output check (test decode, frame count)
             discard(tmp)
             say("\nInterrupted. Partial output removed; re-run to resume.")

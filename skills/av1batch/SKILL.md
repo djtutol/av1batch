@@ -10,7 +10,8 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 - Video files of 1,000,000 bytes or less are left out; the dry run and the `Result:` line say how many (`--try` converts one of any size). During the run, HEVC files are skipped unless `--skip-codec` says otherwise.
 - Dolby Vision and HDR10+ dynamic metadata cause a skip for any codec, even with `--skip-codec none` or `--try`. Explain what would be lost. Use `--allow-hdr-loss` only when the user accepts that loss. Folder runs still need `--skip-codec none` for HEVC. AV1 stays excluded.
 - Show the per-file notices from `--dry-run`, the run and the final `Information changes` list. Find them later in `.av1batch/av1batch.log` or the trial output's `.log`. A dynamic HDR skip adds no state row, so the next run checks again.
-  ffprobe checks stream information and frames from the main video's first 16 packets. It can miss later metadata or information the decoder does not expose. Never take silence or exit code 0 as proof that everything was preserved.
+  A dry run reads video files and can take time with many files or high resolutions. AV1 and excluded codecs get only the stream check. Otherwise ffprobe reads the first 16 video packets and retries once with 300 if no frame decodes.
+  The check can miss later metadata or information the decoder does not expose. Never take silence or exit code 0 as proof that everything was preserved.
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves the original to the backup folder.
   It also fails an output whose video track ends early (`output video ends early`), whose source changed its picture size partway (`picture size changes partway`),
   or whose source had a video stream appear partway, as a TS whose video moves to another PID for a while (`a video stream appears partway`): the original stays where it is.

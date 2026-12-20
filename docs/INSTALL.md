@@ -102,7 +102,7 @@ ffmpeg 위치는 이렇게 정합니다.
 1. 환경 변수 `AV1BATCH_FFDIR` 에 폴더를 주면, 그 폴더의 `ffmpeg`·`ffprobe` 를 씁니다.
 2. 없으면 PATH 에 있는 것을 씁니다.
 3. 기본(`--encoder auto`)은 실행을 시작할 때 생성한 시험 화면을 0.5초 인코딩해 봅니다. NVENC 가 되면 NVENC, 안 되면 SVT 를 쓰고, 고른 인코더와 이유를 로그에 남깁니다. 둘 다 안 되면 할 일을 알려 주고 종료합니다.
-   - `--dry-run`·`--find-dups` 는 빠르게 끝나도록 시험 인코딩 없이 ffmpeg 의 인코더 목록으로만 판단합니다. 다만 ffmpeg 가 6.1 이상인지 보려고, 만들어 낸 64x64 그림 한 장을 출력 없이 처리하는 기능 검사를 한 번 합니다(영상 파일은 읽지도 쓰지도 않음).
+   - `--dry-run`과 `--find-dups`는 시험 인코딩 없이 ffmpeg의 인코더 목록에서 고릅니다. ffmpeg 6.1 이상에서 필요한 기능은 합성한 64×64 그림 한 장으로 검사합니다. `--dry-run`은 정보 손실을 미리 알리려고 영상 파일도 읽습니다. 파일이 많거나 해상도가 높으면 시간이 걸릴 수 있습니다.
    - `--encoder nvenc`·`--encoder svt` 로 정하면 시험 없이 그대로 씁니다. 그 인코더가 ffmpeg 에 없을 때만 바로 종료합니다. 파일이 줄줄이 실패로 기록되지 않게 하기 위해서입니다.
    - 자동 선택이 NVENC 를 고르고 ffmpeg 에 `libsvtav1` 도 있으면, NVENC 인코딩이 ffmpeg 오류로 끝난 파일을 같은 실행 안에서 SVT 로 한 번 더 인코딩합니다(폴더 변환과 `--try` 모두). 로그에 `retrying with libsvtav1 (CPU)` 가 남고, `encoder choice:` 줄 끝에 `a file NVENC cannot encode is tried again with libsvtav1 (CPU)` 가 붙습니다. 출력 검증에서 실패한 파일은 다시 인코딩하지 않습니다. SVT 도 실패하면 전처럼 `fail` 로 기록합니다.
      - 흔한 경우는 4:2:2·4:4:4 원본(캠코더, 화면 녹화, 편집용 중간 파일)입니다. RTX 4060 의 AV1 NVENC 는 둘 다 받지 않았습니다.
