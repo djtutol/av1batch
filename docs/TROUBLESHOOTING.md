@@ -4,7 +4,7 @@
 
 | 증상 | 원인과 해결 |
 |---|---|
-| `Stopped at ... moving.json` 또는 `move not settled` | [백업 이동이 끊겼을 때](ORIGINALS.md#백업-이동이-끊겼을-때)를 보고 `Source`와 `Backup`을 각각 확인. MKV의 원본 자리는 AV1 변환본이고 백업이 유일한 원본일 수 있으므로 두 파일과 기록 모두 삭제 금지. 드라이브 연결과 읽기 권한부터 확인 |
+| `Stopped at ... moving.json` 또는 `move not settled` | [백업 이동이 끊겼을 때](ORIGINALS.md#백업-이동이-끊겼을-때)를 보고 `Source`와 `Backup`을 각각 확인. MKV의 원본 자리는 AV1 변환본이고 백업이 유일한 원본일 수 있으므로 두 파일과 기록 모두 삭제 금지. 드라이브 연결과 읽기 권한부터 확인. 두 자리가 비었다면 직접 옮겼던 원본을 변경 없이 되돌리고 재실행 |
 | 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |
 | `... is too old: av1batch needs ffmpeg 6.1 or newer` | 쓰는 ffmpeg 가 6.1 미만이라 모든 변환이 쓰는 `-enc_time_base:v demux` 를 받지 않음(전에는 인코더 확인은 통과하고 파일마다 `Invalid time base: demux` 로 실패). Windows 는 `winget install -e --id Gyan.FFmpeg`, Linux·WSL 은 BtbN 빌드를 받고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정. HDR 원본은 7.1 이상 |
 | `No usable AV1 encoder` | NVENC·SVT 모두 시험 인코딩 실패. 출력의 이유를 보고 `Fix:` 를 따름: libsvtav1 이 든 ffmpeg(Gyan full, BtbN)를 설치하고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정 |

@@ -1,7 +1,11 @@
 """#72: interrupted backup copies. Only synthetic bytes, including the stand-in AV1 output."""
+import contextlib
 import hashlib
 import itertools
 import os
+import shutil
+import tempfile
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -101,7 +105,6 @@ class CopyRecovery(InProcess):
         self.assertIn(original[:100], [p.read_bytes() for p in self.backup.parent.iterdir()])
         self.assertIsNone(moving(self.root))
 
-
     def test_verified_backup_can_go_back_before_output_even_with_time_drift(self):
         src, dst, work, m = self.left("back", ".mp4", None, ORIGINAL, 1500000000)
         with no_fast_path(dst):
@@ -146,7 +149,7 @@ class CopyRecovery(InProcess):
                 self.assertEqual(dst.read_bytes(), other if fault == "backup" else ORIGINAL)
 
     def test_unproven_partial_stays_put(self):
-        for fault in ("different ID", "wrong bytes", "empty", "bad source", "unreadable"):
+        for fault in ("different ID", "wrong bytes", "unidentified empty", "bad source", "unreadable"):
             with self.subTest(fault=fault):
                 src, dst, work, m = self.left(fault, ".mp4", ORIGINAL, SHORT, 0)
                 m["copy_id"] = av1batch.file_state(dst)[:2]
@@ -154,7 +157,8 @@ class CopyRecovery(InProcess):
                     m["copy_id"] = (0, 0)
                 if fault == "wrong bytes":
                     dst.write_bytes(b"x" * len(SHORT))
-                if fault == "empty":
+                if fault == "unidentified empty":
+                    del m["copy_id"]
                     dst.write_bytes(b"")
                 if fault == "bad source":
                     src.write_bytes(b"x" * len(ORIGINAL))
@@ -217,3 +221,263 @@ class CopyRecovery(InProcess):
         with mock.patch.object(av1batch.subprocess, "run", side_effect=AssertionError("archive step ran")):
             av1batch.archive_backups(partial.parent, av1batch.win_path(self.tmp / "archive"))
         self.assertEqual(partial.read_bytes(), SHORT)
+
+    def test_live_copy_failure_only_fails_that_file_and_frees_space(self):
+        for fault in ("locked", "empty", "partial", "sync", "record", "attributes"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                root = self.tmp / fault / "root"
+                src = self.write(root / "a.mp4", self.src.read_bytes())
+                other = self.write(root / "b.mp4", src.read_bytes()[:-1])  # smaller, runs second
+                backup = root.with_name("root_orig")
+                a, b = backup / src.name, backup / other.name
+                copy, replace, rename = shutil.copyfileobj, os.replace, os.rename
+                sync, copystat = av1batch.sync_fd, shutil.copystat
+
+                def fail_copy(fi, fo, length):
+                    if Path(fi.name) == src:
+                        if fault == "partial":
+                            fo.write(fi.read(42))
+                        raise OSError(28, "disk full")
+                    copy(fi, fo, length)
+
+                def fail_replace(old, new):
+                    if Path(new).name == av1batch.MOVING and a.exists():
+                        raise PermissionError("record busy")
+                    replace(old, new)
+
+                def fail_attributes(old, new, *args, **kw):
+                    if Path(old) == src:
+                        raise PermissionError("attributes denied")
+                    copystat(old, new, *args, **kw)
+
+                def interrupt(fd):
+                    sync(fd)
+                    if a.exists() and os.fstat(fd).st_size == src.stat().st_size:
+                        raise KeyboardInterrupt
+
+                def locked(old, new, *args, **kw):
+                    if Path(old) == src:
+                        raise PermissionError("source held open")
+                    rename(old, new, *args, **kw)
+
+                stack.enter_context(no_fast_path(src))
+                if fault == "locked":
+                    if os.name == "nt":
+                        stack.enter_context(src.open("rb"))  # disallows rename
+                    else:
+                        stack.enter_context(mock.patch.object(os, "rename", locked))
+                elif fault in ("empty", "partial"):
+                    stack.enter_context(mock.patch.object(shutil, "copyfileobj", fail_copy))
+                elif fault == "record":
+                    stack.enter_context(mock.patch.object(os, "replace", fail_replace))
+                elif fault == "attributes":
+                    stack.enter_context(mock.patch.object(shutil, "copystat", fail_attributes))
+                else:
+                    stack.enter_context(mock.patch.object(av1batch, "sync_fd", interrupt))
+                if fault == "sync":
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.convert(root=root)
+                else:
+                    self.assertEqual(self.convert(root=root), av1batch.FAILED_EXIT, self.out)
+                    self.assertEqual(b.read_bytes(), self.src.read_bytes()[:-1], self.out)
+                stack.close()
+                self.assertEqual(src.read_bytes(), self.src.read_bytes())
+                self.assertFalse(a.exists())
+                self.assertFalse(list(backup.glob(".av1partial-*")))
+                self.assertIsNone(moving(root))
+                self.assertIsNone(self.convert("--retry-failed", root=root), self.out)
+                self.assertEqual(a.read_bytes(), self.src.read_bytes())
+                self.assertEqual(b.read_bytes(), self.src.read_bytes()[:-1])
+
+    def test_crash_copy_needs_identity_even_if_empty_or_complete(self):
+        for data, identified in itertools.product((b"", SHORT, ORIGINAL), (True, False)):
+            with self.subTest(size=len(data), identified=identified):
+                src, dst, work, m = self.left(f"{len(data)}-{identified}", ".mp4", ORIGINAL, data, 1500000000)
+                if identified:
+                    m["copy_id"] = av1batch.file_state(dst)[:2]
+                av1batch.moving_write(work, m)
+                code = self.convert(root=src.parent)
+                self.assertEqual(src.read_bytes(), ORIGINAL)
+                if identified:
+                    self.assertIsNone(code, self.out)
+                    self.assertIsNone(moving(src.parent))
+                    self.assertFalse(dst.exists())
+                    self.assertEqual([p.read_bytes() for p in dst.parent.glob(".av1partial-*")], [data])
+                    self.assertIn("only after", self.out)
+                else:
+                    self.assertIn("Do not delete", code)
+                    self.assertEqual(dst.read_bytes(), data)
+                    self.assertIsNotNone(moving(src.parent))
+
+    def test_missing_same_volume_move_can_be_returned_and_retried(self):
+        src, dst, work, m = self.left("away", ".mp4", ORIGINAL, None, 0)
+        del m["sha256"]
+        av1batch.moving_write(work, m)
+        away = src.rename(self.tmp / "away.mp4")
+        code = self.convert(root=src.parent)
+        self.assertIn("put it back", code)
+        self.assertNotIn("new input folder", code)
+        dst.parent.mkdir()
+        away.rename(dst)
+        self.assertIsNone(self.convert(root=src.parent), self.out)
+        self.assertIsNone(moving(src.parent))
+        self.assertEqual(src.read_bytes(), ORIGINAL)
+
+    @unittest.skipIf(os.name == "nt", "file symlink creation can require privileges on Windows")
+    def test_real_source_symlink_copy(self):
+        target = self.src.rename(self.tmp / "target")
+        self.src.symlink_to(target)
+        with no_fast_path(self.src):
+            self.assertIsNone(self.convert(), self.out)
+        self.assertIsNone(moving(self.root))
+        self.assertFalse(os.path.lexists(self.src))
+        self.assertEqual(self.backup.read_bytes(), target.read_bytes())
+
+    def test_source_changed_between_hash_and_copy(self):
+        real = av1batch.verified_digest
+        work = self.root
+        m = dict(state=av1batch.file_state(self.src))
+
+        def swap(path, *args, **kw):
+            result = real(path, *args, **kw)
+            os.replace(self.write(self.tmp / "swap", b"other"), self.src)
+            return result
+
+        with no_fast_path(self.src), mock.patch.object(av1batch, "verified_digest", swap), \
+                self.assertRaisesRegex(OSError, "changed before copying"):
+            av1batch.move_to_backup(self.src, self.backup, (work, m))
+        self.assertEqual(self.src.read_bytes(), b"other")
+
+    def test_restore_from_exfat_keeps_backup_if_copy_back_differs(self):
+        src, dst, work, m = self.left("restore", ".mp4", None, ORIGINAL, 1500000000)
+        real = av1batch.sync_fd
+
+        def damage(fd):
+            real(fd)
+            with src.open("r+b") as f:
+                f.write(b"X")
+
+        with no_fast_path(dst), mock.patch.object(av1batch, "on_exfat", return_value=True), \
+                mock.patch.object(av1batch, "sync_fd", damage), self.assertRaises(OSError):
+            av1batch.move_to_backup(dst, src)
+        self.assertEqual(dst.read_bytes(), ORIGINAL)
+
+    def test_unreadable_source_prevents_settling_even_on_a_legacy_move(self):
+        src, dst, work, m = self.left("unreadable", ".mkv", OUTPUT, ORIGINAL, 0)
+        del m["sha256"]
+        real = Path.lstat
+
+        def deny(p, *args, **kw):
+            if p == src:
+                raise PermissionError("unknown file")
+            return real(p, *args, **kw)
+
+        with mock.patch.object(Path, "lstat", deny):
+            self.assertEqual(av1batch.settle_move(av1batch.Originals(work), work, m), "unsure")
+        self.assertEqual((src.read_bytes(), dst.read_bytes()), (OUTPUT, ORIGINAL))
+        self.assertIsNotNone(moving(src.parent))
+        self.assertFalse(ledger(src.parent))
+
+    def test_wrong_quarantined_file_is_not_restored(self):
+        src, dst, work, m = self.left("quarantine", ".mp4", None, None, 0)
+        q = self.write(src.with_name(src.name + ".av1del-12345678"), b"x" * len(ORIGINAL))
+        os.utime(q, ns=(m["state"][3], m["state"][3]))
+        self.assertEqual(av1batch.settle_move(av1batch.Originals(work), work, m), "missing")
+        self.assertFalse(src.exists())
+        self.assertEqual(q.read_bytes(), b"x" * len(ORIGINAL))
+
+    def test_hard_link_to_copy_stays_put(self):
+        src, dst, work, m = self.left("hardlink", ".mp4", ORIGINAL, SHORT, 0)
+        m["copy_id"] = av1batch.file_state(dst)[:2]
+        os.link(dst, self.tmp / "linked")
+        self.assertEqual(av1batch.settle_move(av1batch.Originals(work), work, m), "unsure")
+        self.assertEqual((src.read_bytes(), dst.read_bytes()), (ORIGINAL, SHORT))
+
+    def test_on_exfat_matches_the_volume_of_a_real_file(self):
+        if os.name != "nt":
+            self.assertFalse(av1batch.on_exfat(self.src))
+            return
+        import ctypes
+        for folder in (self.tmp, os.environ.get("AV1BATCH_TEST_OTHER_VOLUME")):
+            if not folder:
+                continue
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                path = self.write(Path(tmp).resolve() / "file", ORIGINAL)
+                volume = ctypes.create_unicode_buffer(1024)
+                filesystem = ctypes.create_unicode_buffer(64)
+                kernel = ctypes.windll.kernel32
+                self.assertTrue(kernel.GetVolumePathNameW(str(path), volume, len(volume)))
+                self.assertTrue(kernel.GetVolumeInformationW(volume.value, None, 0, None, None, None,
+                                                             filesystem, len(filesystem)))
+                self.assertEqual(av1batch.on_exfat(path), filesystem.value.lower() == "exfat")
+
+    def test_live_cleanup_never_deletes_a_file_swapped_under_the_private_name(self):
+        rename = av1batch.rename_no_replace
+        for fault in ("source", "copy"):
+            with self.subTest(fault=fault):
+                src, dst, work, m = self.left(fault, ".mp4", ORIGINAL, SHORT, 0)
+                m["copy_id"] = av1batch.file_state(dst)[:2]
+
+                def changed(old, new):
+                    result = rename(old, new)
+                    if old != dst:
+                        return result
+                    target = src if fault == "source" else new
+                    stamp = target.stat().st_mtime_ns
+                    target.write_bytes(b"!" * target.stat().st_size)
+                    os.utime(target, ns=(stamp, stamp))
+                    return result
+
+                with mock.patch.object(av1batch, "rename_no_replace", changed):
+                    result = av1batch.settle_move(av1batch.Originals(work), work, m, live_copy=True)
+                self.assertEqual(result, "unsure")
+                self.assertIsNotNone(moving(src.parent))
+                self.assertEqual(dst.read_bytes(), SHORT if fault == "source" else b"!" * len(SHORT))
+                self.assertEqual(src.read_bytes(), ORIGINAL if fault == "copy" else b"!" * len(ORIGINAL))
+
+    def test_unverified_source_stops_a_live_copy_failure_before_the_next_file(self):
+        original = self.src.read_bytes()
+        other = self.write(self.root / "b.mp4", original[:-1])
+
+        def cut(fi, fo, length):
+            fo.write(fi.read(100))
+            with self.src.open("r+b") as f:
+                f.write(b"changed")
+            raise OSError("interrupted")
+
+        with no_fast_path(self.src), mock.patch.object(shutil, "copyfileobj", cut):
+            self.assertEqual(self.convert(), av1batch.FAILED_EXIT)
+        self.assertIsNotNone(moving(self.root))
+        self.assertEqual(self.backup.read_bytes(), original[:100])
+        self.assertEqual(other.read_bytes(), original[:-1])
+        self.assertFalse(other.with_suffix(".mkv").exists())
+
+    def test_short_read_does_not_remove_a_source(self):
+        original = self.src.read_bytes()
+
+        def short(fi, fo, length):
+            fo.write(fi.read(42))
+
+        with no_fast_path(self.src), mock.patch.object(shutil, "copyfileobj", short), \
+                self.assertRaisesRegex(OSError, "incomplete"):
+            av1batch.move_to_backup(self.src, self.backup)
+        self.assertEqual(self.src.read_bytes(), original)
+
+    def test_same_volume_source_link_after_interrupted_move(self):
+        src, dst, work, m = self.left("link", ".mp4", ORIGINAL, None, 0)
+        del m["sha256"]
+        av1batch.moving_write(work, m)
+        dst.parent.mkdir()
+        if os.name == "nt":
+            src.rename(dst)
+            link = mock.patch.object(Path, "is_symlink", lambda path: path == dst)
+        else:
+            target = src.rename(self.tmp / "target")
+            src.symlink_to(target)
+            self.assertTrue(av1batch.move_to_backup(src, dst))
+            link = contextlib.nullcontext()
+        with link:
+            where = av1batch.settle_move(av1batch.Originals(work), work, m, prefer_back=True)
+        self.assertEqual(where, "src")
+        self.assertEqual(src.read_bytes(), ORIGINAL)
+        self.assertIsNone(moving(src.parent))
