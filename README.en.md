@@ -16,14 +16,13 @@ Without an AI: `git clone https://github.com/djtutol/av1batch.git`, then `python
 - **ffmpeg 6.1 or later** is needed; for HDR sources, 7.1 or later (before 7.1 the HDR10 mastering data is lost). A distribution's ffmpeg is often older (Ubuntu 22.04 has 4.4, Debian 12 has 5.1): use a build from [Linux, WSL and macOS](#linux-wsl-and-macos). With an ffmpeg before 6.1, av1batch stops at the start and says which version it needs.
 - **It takes time.** A whole collection can take hours to days. A stopped run resumes where it left off when run again.
 - **File types**: `.mp4` `.m4v` `.mov` `.mkv` `.avi` `.wmv` `.flv` `.ts` `.m2ts` `.mpg` `.mpeg` `.webm`. Other extensions (`.mts`, `.vob`, `.3gp` and so on) are skipped without a word.
-- **Not kept, or changed**, mostly without a word from av1batch: do not delete originals that have them ([#73](https://github.com/djtutol/av1batch/issues/73)).
-  - Dolby Vision and HDR10+ dynamic metadata
-  - with ffmpeg before 7.1: HDR10 mastering data (MaxCLL and the like)
-  - transparency (alpha)
-  - interlacing: nothing is deinterlaced, so moving parts can show combing
-  - data tracks (timecode, GPS) and closed captions (CEA-608/708)
-  - 12-bit and deeper become 10-bit; 4:2:2 and 4:4:4 become 4:2:0
-  - the colours of an RGB source (they can shift in HD and above)
+- **Information that may change or be lost.** Check the per-file notices in `--dry-run`, during conversion and under `Information changes` at the end of a folder run. Keep the originals if you need this information.
+  - Dolby Vision and HDR10+ dynamic metadata trigger a skip with any codec, including in `--try`. To accept this loss, add `--allow-hdr-loss`. For HEVC in a folder also add `--skip-codec none`. AV1 is always skipped.
+  - av1batch compares the HDR10 mastering and MaxCLL/MaxFALL fields reported for the source and output. It flags missing fields or an inconclusive check. It does not verify exact values.
+  - The output loses transparency (alpha) and data tracks (timecode, GPS). Embedded closed captions (CEA-608/708) can disappear. There is no deinterlacing, so moving edges may show combing.
+  - Depth above 10 bits is reduced. Odd dimensions can change by one pixel depending on the encoder. If they change, the notice gives both sizes. SVT also reports a change from 4:2:2 or 4:4:4 to 4:2:0 after conversion.
+  - RGB sources use CPU decoding even with NVENC. Both the RGB to YUV conversion and the output matrix tag use BT.709.
+  - The check reads ffprobe's stream information and frames decoded from the first 16 packets of the main video. It can miss metadata that appears later or that ffprobe does not report. Silence does not guarantee preservation.
   - A file with more than one video track (a dashcam's front and rear cameras, multi-angle video) is not converted: it is skipped, and every run says so (`skip: N video tracks: ...`, counted in the `Result:` line). When its first video is AV1 already or of a `--skip-codec` codec (`hevc` by default), it is skipped for that first, with no word on its tracks.
 - **Audio that goes on after the video**: an MKV or WebM with a `DURATION` tag on its video track, and an MP4 or MOV, say where their video ends, so such a file converts. A TS, an MKV without that tag and the like do not, and such a source cannot be told from an output whose video stopped early: when its video ends before the file's length by more than the larger of 1 s and 0.5% of its length, it fails and its original stays where it is.
 - **A TS whose video moves to another stream for a while** (a broadcast recording whose video PID changes and comes back): when ffmpeg finds a new video stream partway through the encode, the output would leave that part out, so the file fails and its original stays where it is (`a video stream appears partway`).
@@ -120,7 +119,7 @@ Once the one-file trial looks good. `D:\Videos` stands for your folder. Nothing 
    ```
    `--detach` starts the conversion as a background process apart from the terminal and waits until that run holds the folder's lock and has opened its log (the encoder test before that can take a minute or two). Then it prints the PID and where the log (`<folder>\.av1batch\av1batch.log`) and the output file (`<folder>\.av1batch\run.out`) are, and returns 0. That 0 means the conversion is under way, not that it succeeded: the outcome is the last `Result:` line below `=== run start (pid <PID>)` with that PID in the log. The run keeps going when the terminal closes, and a path with spaces needs only one pair of quotes, as in `'D:\My Videos'`. If the run ends before it converts (another run on the folder, no encoder), it shows that output and exit code instead (only that run's lines: a background run starts each line it writes to `run.out` with `[<token>] `, the token in its `=== ... --detach <token>:` header, and writes the line whole once it ends; other runs on the folder write to the same file); if it cannot confirm the start within 5 minutes, it says `Could not confirm that the background run started` and returns 1.
    To free the space, check the outputs, then delete the originals in `D:\Videos_orig` yourself ([Before you delete originals](#before-you-delete-originals)). `--delete-original` is turned off in this version.
-   With NVENC and no `--no-hwdec`, `--try` and the default run decode a codec the GPU supports on the GPU, which passes over some damage the CPU decoder gives error lines for. To check a file more before you delete its backup, run `--try <file> --no-hwdec` to see the CPU decode's check too.
+   With NVENC and no `--no-hwdec`, `--try` and the default run use GPU decoding for supported non-RGB sources. The GPU passes over some damage the CPU decoder reports. To check a file more before you delete its backup, run `--try <file> --no-hwdec` to see the CPU decode's check too.
 
 - Stop after the current file: `New-Item D:\Videos\.av1batch\STOP`. Resume: run the same command again.
 - Progress: `Get-Content D:\Videos\.av1batch\av1batch.log -Tail 20 -Wait`.
@@ -134,6 +133,7 @@ In this version (0.4.1) `--delete-original` is turned off: av1batch never delete
 1. Trial: `python av1batch.py --try 'D:\Videos\summer trip.mp4'` converts one file; play the output.
 2. Default run: `python av1batch.py D:\Videos`. No original is deleted; they are moved to `D:\Videos_orig`.
 3. Check: play several of the outputs (`.mkv`) yourself, to the end, and see that the last `Result:` line gives exit code 0 ([Exit codes](#exit-codes-and-the-last-line)).
+   Even with exit code 0, look up each source name or `Information changes` in `.av1batch/av1batch.log`. A successful trial saves notices in the output's `.log`. Keep originals when important information is missing or could not be checked.
 4. Check `_orig` yourself, then delete by hand: see that each original there has its output, and delete only the originals you are sure of from `D:\Videos_orig`.
 
 A run given `--delete-original` or `--delete-vr-original` reads and changes nothing: it says `turned off in this version` and ends with exit code 2. Turning it back on is worked on in [#79](https://github.com/djtutol/av1batch/issues/79).

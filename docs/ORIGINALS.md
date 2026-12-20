@@ -9,6 +9,7 @@
 1. 시험 실행: `python av1batch.py --try 'D:\Videos\여름 휴가.mp4'` 로 파일 하나를 변환하고 결과를 재생해 봅니다.
 2. 기본 실행: `python av1batch.py D:\Videos` 로 변환합니다. 원본은 지워지지 않고 `D:\Videos_orig` 로 옮겨집니다.
 3. 결과 확인: 변환본(`.mkv`) 여러 개를 직접 끝까지 재생해 봅니다. 마지막 `Result:` 줄의 종료 코드가 0 인지도 봅니다([종료 코드](USAGE.md#종료-코드와-마지막-줄)).
+   종료 코드가 0이어도 원본의 정보가 사라질 수 있습니다. `.av1batch/av1batch.log`에서 `Information changes`나 원본 이름을 찾아 [파일별 알림](LIMITS.md#시작하기-전에)을 확인하세요. 필요한 정보가 빠졌거나 확인할 수 없다면 그 원본은 남기세요.
 4. `_orig` 를 직접 확인한 뒤 지우기: 변환본과 짝이 맞는지 확인하고, 확인이 끝난 원본만 `D:\Videos_orig` 에서 손으로 지웁니다.
 
 `--delete-original`·`--delete-vr-original` 을 붙이면 아무것도 읽거나 바꾸지 않고 `turned off in this version` 안내와 함께 종료 코드 2 로 끝납니다. 다시 켜는 일은 [#79](https://github.com/djtutol/av1batch/issues/79) 에서 진행 중입니다.
