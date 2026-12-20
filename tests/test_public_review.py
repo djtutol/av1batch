@@ -886,9 +886,9 @@ class FolderSync(Tmp):
         src = self.write(root / "a.mp4", SRC_BYTES)
         real_move = av1batch.move_to_backup
 
-        def move(a, b):
+        def move(a, b, *pending):
             with self.folder_ops(fsync_error=errno.EIO, only=Path(b).parent):
-                return real_move(a, b)
+                return real_move(a, b, *pending)
         with mock.patch.object(av1batch, "move_to_backup", move):
             code = self.run_main(root, *CONV)
         self.assertNotIn(code, (None, 0))

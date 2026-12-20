@@ -799,7 +799,10 @@ if (-not [IO.File]::Exists($env:AV1_SRC)) { 'MISSING'; exit }
 
 
 def md5_file(p):
-    h = hashlib.md5()
+    return file_digest(p, hashlib.md5())
+
+
+def file_digest(p, h):
     with open(p, "rb") as f:
         for b in iter(lambda: f.read(8 << 20), b""):
             h.update(b)
@@ -953,17 +956,40 @@ def file_id(st):
 QUARANTINE = (".av1del-", ".av1arch-")  # name suffixes of files set aside while they are checked
 
 
-def remove_verified(path, expect, also=None):
+def on_exfat(path):
+    """Ask about the open file itself: the drive letter may point through a junction."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    with open(path, "rb") as f:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
+        name = ctypes.create_unicode_buffer(32)
+        ok = ctypes.windll.kernel32.GetVolumeInformationByHandleW(
+            handle, None, 0, None, None, None, name, len(name))
+        return ok and name.value.lower() == "exfat"
+
+
+def remove_verified(path, expect, also=None, copied=None):
     """Delete path only if it is still the file that was checked (file_id expect) and also() holds.
     The file is first renamed to a name nobody else uses, so what is checked is what gets deleted,
     even if path is swapped meanwhile. Otherwise it goes back unchanged. Returns True when deleted."""
+    if copied and file_state(path) != expect:
+        return False
     q = path.with_name(f"{path.name}{QUARANTINE[0]}{os.getpid()}-{secrets.token_hex(4)}")
     try:
         os.rename(path, q)
     except FileNotFoundError:
         return False
     try:
-        ok = file_id(os.stat(q)) == expect and (also is None or also())
+        current = file_id(os.stat(q))
+        ok = current == expect
+        # Only a move by copy. exFAT may give the file another number on rename (#72).
+        # Require both files to match the original bytes, as well as the other identity checks.
+        if copied and current[0] == expect[0] and current[2:] == expect[2:] and on_exfat(q):
+            dst, digest = copied
+            ok = (verified_digest(q, current) == digest == verified_digest(dst, file_state(dst))
+                  and file_state(q) == current)
+        ok = ok and (also is None or also())
         if ok:
             try:
                 q.unlink()
@@ -1990,7 +2016,8 @@ def archive_backups(backup, archive, on_done=None, guard=None):
     restore_quarantined(backup, on_done and (lambda old, new, size, mtime_ns:
                                              on_done(old, "RESTORED", new, size, mtime_ns)))
     files = sorted(p for p in backup.rglob("*") if p.is_file()
-                   and not any(t in p.name for t in QUARANTINE)) if backup.is_dir() else []
+                   and not any(t in p.name for t in QUARANTINE)
+                   and not re.fullmatch(r"\.av1partial-[0-9a-f]{24}", p.name)) if backup.is_dir() else []
     enc = base64.b64encode(ARCHIVE_PS.encode("utf-16-le")).decode()
     for p in files:
         rel = p.relative_to(backup).as_posix()
@@ -2047,9 +2074,24 @@ def archive_backups(backup, archive, on_done=None, guard=None):
 BACKUP_TAKEN = "a file is already at the backup path"
 
 
-def move_to_backup(src, dst):
+def verified_digest(path, state, source=False):
+    """Hash a stable regular file. Follow a source link as the copy does, never a replacement at the backup."""
+    if not state:
+        return None
+    try:
+        if path.is_file() and (source or not path.is_symlink()) and file_state(path) == state:
+            digest = file_digest(path, hashlib.sha256())
+            if file_state(path) == state:
+                return digest
+    except OSError:
+        pass
+    return None
+
+
+def move_to_backup(src, dst, pending=None):
     """Move original src to backup path dst. Never replaces a file already there (an earlier backup
-    with the same relative path): returns False and leaves both files as they are."""
+    with the same relative path): returns False and leaves both files as they are. For a conversion,
+    pending is (work, move record), updated before copying so a restart can identify a partial copy."""
     # Not shutil.move: it replaces an existing dst (on Windows by falling back to a copy), and a check
     # before it leaves a window for another process (another root sharing the backup folder) to write
     # there. Each step below fails by itself when dst exists, however late dst appeared.
@@ -2078,6 +2120,18 @@ def move_to_backup(src, dst):
                 remove_verified(dst, file_id(os.stat(dst)))  # the extra name just made; src is unchanged
             raise OSError(f"{src} changed while it was being moved to the backup; left in place")
         return True
+    # No extra read for a rename or hard link. Persist the original's digest before
+    # writing any bytes, while the source is still available for comparison.
+    digest = None
+    if pending:
+        work, m = pending
+        digest = verified_digest(src, m["state"], source=True)
+        if not digest:
+            raise OSError(f"cannot verify the original before copying {src}")
+    elif on_exfat(src):  # also a copy back from the backup drive during recovery
+        digest = verified_digest(src, file_state(src))
+        if not digest:
+            raise OSError(f"cannot verify {src} before copying back")
     src_id = None  # the original as the copy below reads it
     try:
         fo = open(dst, "xb")  # exclusive create: fails if anything is at dst
@@ -2089,6 +2143,11 @@ def move_to_backup(src, dst):
         with fo:
             with open(src, "rb") as fi:
                 src_id = file_id(os.fstat(fi.fileno()))
+                if pending:
+                    if src_id != m["state"]:
+                        raise OSError(f"{src} changed before copying")
+                    m.update(sha256=digest, copy_id=made)
+                    moving_write(work, m)
                 shutil.copyfileobj(fi, fo, 8 << 20)
             fo.flush()
             # fo stays open: on Windows nobody can replace dst meanwhile (no delete sharing)
@@ -2104,11 +2163,14 @@ def move_to_backup(src, dst):
             sync_folder(dst.parent)
         except OSError as e:
             raise FolderNotSynced(f"cannot write {dst.parent}'s names to the disk ({e}); {src} and {dst} both kept")
-        if not remove_verified(src, src_id, also=is_made):
+        copied = (dst, digest) if digest else None
+        if not remove_verified(src, src_id, also=is_made, copied=copied):
             raise OSError(f"{src} or its backup copy changed meanwhile; both left in place")
     except FolderNotSynced:
         raise  # the copy is whole on the disk: kept, and the caller settles both (settle_move)
     except BaseException:
+        if pending:
+            raise  # settle_move checks the recorded copy against the intact source
         # remove only the copy this call made, never a file put at dst since, and only while the original is still at
         # src as it was: once remove_verified has set it aside or deleted it, the copy may be the only one left
         # (#57 review: an interrupt just after that deleted both). Left there, the caller records it (settle_move)
@@ -2161,7 +2223,11 @@ def moving_read(work, root, key):
         ok = (isinstance(m, dict)
               and all(isinstance(m.get(k), str) and m[k] for k in ("rel", "src", "dst", "final", "root", "key"))
               and isinstance(m.get("state"), list) and len(m["state"]) == 4
-              and all(type(v) is int for v in m["state"]))
+              and all(type(v) is int for v in m["state"])
+              and all(k not in m or (isinstance(m[k], str) and re.fullmatch("[0-9a-f]{%d}" % n, m[k]))
+                      for k, n in (("sha256", 64), ("out_md5", 32)))
+              and ("copy_id" not in m or ("sha256" in m and isinstance(m["copy_id"], list)
+                  and len(m["copy_id"]) == 2 and all(type(v) is int for v in m["copy_id"]))))
     except ValueError:  # (UnicodeDecodeError and JSONDecodeError are ValueErrors)
         ok = False
     if not ok:
@@ -2186,16 +2252,115 @@ def moving_clear(work):
         pass  # settled again by the next run: the same outcome
 
 
-def settle_move(originals, work, m, prefer_back=False, out=None, moved=None):
+def move_file_kind(path, m, source=False):
+    """Classify without guessing that a similar timestamp or the source name proves identity."""
+    state = m["state"]
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unknown"
+    try:
+        if not path.is_file():
+            return "unknown"
+        actual = file_id(path.stat())
+        # A same-volume move can carry the original link itself. Accept it only
+        # with the exact target identity, never as a separately created copy.
+        if not source and path.is_symlink() and ("sha256" in m or actual != state):
+            return "unknown"
+    except OSError:
+        return "unknown"
+    if actual[2] == state[2]:
+        if "sha256" in m:
+            digest = verified_digest(path, actual, source=source)
+            if not digest:
+                return "unknown"
+            if digest == m["sha256"]:
+                return "original"
+        elif actual == state or (not source and actual[3] == state[3]):
+            return "metadata"
+    if m.get("out_md5"):
+        try:
+            if md5_file(path) == m["out_md5"] and file_state(path) == actual:
+                return "output"
+        except OSError:
+            return "unknown"
+    if actual[2] < state[2]:
+        return "short"
+    if actual[2] == state[2] and "sha256" not in m:
+        return "unverified"
+    return "different"
+
+
+def set_aside_copy(src, dst, m, live):
+    """An interrupted copy can be empty, partial or complete. Require the recorded
+    identity, an exact prefix and the intact original. Never delete on restart."""
+    made = tuple(m.get("copy_id", ()))
+    before, part = file_state(src), file_state(dst)
+    if (not before or not part or not part[1] or part[:2] != made or before[:2] == made
+            or part[2] > before[2] or before[2] != m["state"][2]):
+        return False
+    try:
+        if dst.is_symlink():
+            return False
+        digest = hashlib.sha256()
+        with open(src, "rb") as original, open(dst, "rb") as copy:
+            st = os.fstat(copy.fileno())
+            if st.st_nlink != 1 or file_id(st) != part or file_id(os.fstat(original.fileno())) != before:
+                return False
+            for block in iter(lambda: copy.read(8 << 20), b""):
+                if original.read(len(block)) != block:
+                    return False
+                digest.update(block)
+            if copy.tell() != part[2]:
+                return False
+        if verified_digest(src, before, source=True) != m["sha256"] or file_state(dst) != part:
+            return False
+        aside = dst.with_name(".av1partial-" + secrets.token_hex(12))
+        if rename_no_replace(dst, aside) is not None:
+            return False
+    except OSError:
+        return False
+    if live:
+        # Reclaim space for the next file only for this call's failed copy. Check
+        # again under the private name, including exFAT's change of file number.
+        try:
+            st = aside.stat()
+            now = file_id(st)
+            verified = (st.st_nlink == 1 and now[0] == part[0] and now[2:] == part[2:]
+                        and (now[1] == part[1] or on_exfat(aside))
+                        and verified_digest(aside, now) == digest.hexdigest()
+                        and verified_digest(src, before, source=True) == m["sha256"]
+                        and file_state(aside) == now)
+        except OSError:
+            verified = False
+        if not verified:
+            try:
+                if rename_no_replace(aside, dst) is None:
+                    return False
+            except OSError:
+                pass
+            say(f"    could not verify the file set aside at {aside}. Do not delete it")
+            return False
+        try:
+            aside.unlink()
+            return True
+        except OSError:
+            pass
+    say(f"    kept the interrupted copy of {src} at {aside}. Delete it only after verifying a complete backup")
+    return True
+
+
+def settle_move(originals, work, m, prefer_back=False, out=None, moved=None, live_copy=False):
     """Make where the original of a move into the backup folder is (m, as moving_write wrote it) and originals.tsv
     agree, by the files themselves, not by how far the move got (#57 review): after the move or what follows it failed
-    or was interrupted, and at a run's start for a record a run left. It moves files and writes rows, and deletes none
-    (#57 review 2, rule 1). Returns
+    or was interrupted, and at a run's start for a record a run left. Recovery never deletes files. Only a failed
+    copy made by this call (live_copy) can be discarded after verification. Returns
       'src'         the original at its own path as it was, and nothing at the backup path: no row. With prefer_back
                     it is first moved back there (out: the output's (tmp, final), when the output had taken final: back
-                    to tmp first, so the original never goes over it). moved=False: the move said it moved nothing (it
-                    removes a copy it made itself), so a file at the backup path is not its doing
-      'backup'      at the backup path as it was moved (same size and modification time), and its row is
+                    to tmp first, so the original never goes over it). moved=False: the destination was already taken
+      'backup'      matches the move at the backup path (hash when available), and its row is
                     originals.tsv's last whole row for it, read again as the next run reads it (written now if need be;
                     if it cannot be, it is moved back as with prefer_back)
       'unrecorded'  at the backup path, and no row can be written nor read, nor can it go back
@@ -2203,20 +2368,22 @@ def settle_move(originals, work, m, prefer_back=False, out=None, moved=None):
                     second name, a copy, or the very file by another path: a junction, a share), or a file at the
                     backup path that is not the one moved (another size or modification time)
       'missing'     found at neither path.
+    A partial copy is set aside only after verifying both its identity and contents and the intact source.
     The record is removed after 'src' and 'backup' only. The others leave every file as it is and the backup path out
     of the input, and the run stops."""
     src, dst, state = Path(m["src"]), Path(m["dst"]), tuple(m["state"])
-    at_src = lambda: file_state(src) == state
-    if not at_src() and not os.path.lexists(src):  # set aside by remove_verified and left there: back to its name
+    source = move_file_kind(src, m, source=True)
+    if source == "absent":  # restore a file set aside by remove_verified
         try:
             names = [n for n in os.listdir(src.parent) if n.startswith(src.name + QUARANTINE[0])]
         except OSError:
             names = []
         for n in names:
             q = src.parent / n
-            if (file_state(q) or ())[2:] == state[2:]:
+            if move_file_kind(q, m) in ("original", "metadata"):
                 try:
                     move_to_backup(q, src)
+                    source = move_file_kind(src, m, source=True)
                 except OSError:
                     pass
                 break
@@ -2260,11 +2427,19 @@ def settle_move(originals, work, m, prefer_back=False, out=None, moved=None):
             except OSError:
                 pass  # read again: it may be there whole after all
 
-    if at_src():
-        where = "src" if moved is False or not os.path.lexists(dst) else "unsure"
-    elif not os.path.lexists(dst):
+    backup = move_file_kind(dst, m)
+    if source in ("original", "metadata"):
+        if moved is False or backup == "absent":
+            where = "src"
+        elif (source == "original" and backup in ("short", "original")
+              and set_aside_copy(src, dst, m, live_copy)):
+            where = "src"
+        else:
+            where = "unsure"
+    elif backup == "absent":
         where = "missing"
-    elif (file_state(dst) or ())[2:] != state[2:]:
+    elif (backup not in ("original", "metadata") or source == "unknown"
+          or ("sha256" in m and source not in ("absent", "output"))):
         where = "unsure"
     elif prefer_back and put_back():
         where = "src"
@@ -2278,16 +2453,69 @@ def settle_move(originals, work, m, prefer_back=False, out=None, moved=None):
     return where
 
 
-SETTLE_STOP = {  # why a run stops at a move it cannot settle (settle_move), and what the user does
-    "unsure": "{src} holds the original and {dst} holds a file too (a second name, a copy, or the very same file by "
-              "another path: a junction, a share), or {dst} holds another file than the one moved. Nothing was "
-              "deleted. Look at both: if the file at {dst} is not a separate copy of the original you want kept as "
-              "its backup, move it away from {dst} (or remove the junction); then run again",
-    "unrecorded": "the original is at {dst}, and it can be neither recorded in {ledger} nor moved back to {src}. "
-                  "Close what holds {ledger} or makes {src} busy, then run again",
-    "missing": "the original was found neither at {src} nor at {dst}. If you moved it, put it back at one of these "
-               "paths, then run again",
-}
+def move_stop(m, where, ledger):
+    """Explain the files at both names, including an MKV output at the original name."""
+    def describe(path, kind):
+        facts = {
+            "absent": "absent",
+            "unknown": "could not check this path",
+            "original": "matches the recorded original (SHA-256)",
+            "metadata": "matches the recorded original metadata only (no recorded hash)",
+            "output": "matches the recorded AV1 output (MD5)",
+            "short": "smaller than the recorded original (identity unconfirmed)",
+            "unverified": "same size, other file number or time, no recorded hash to verify the original",
+            "different": "does not match the recorded original",
+        }
+        fact = facts[kind]
+        if kind in ("short", "unverified", "different", "metadata"):
+            try:
+                video = main_video(probe(path) or {}) or {}
+            except OSError:
+                video = {}
+            if video.get("codec_name") == "av1":
+                fact += ", AV1 video detected (output identity unconfirmed)"
+            elif not video.get("codec_name"):
+                fact += ", could not check video codec"
+            else:
+                fact += ", video codec " + video["codec_name"]
+        return f"{path} ({fact})"
+
+    src, dst = Path(m["src"]), Path(m["dst"])
+    source, backup = move_file_kind(src, m, source=True), move_file_kind(dst, m)
+    warning = (f"Source: {describe(src, source)}. Backup: {describe(dst, backup)}. "
+               "Do not delete either file or edit or delete moving.json. One may be the only original. ")
+    if where == "unrecorded":
+        return warning + (f"The backup can be neither recorded in {ledger} nor moved back to {src}. "
+                          "Restore write access and close programs holding these files, then run again")
+    if "unknown" in (source, backup):
+        return warning + "Check drive connections and read access, then run again"
+    if source == backup == "absent" and "sha256" not in m:
+        return warning + ("If you moved the original, put it back at its source or backup path "
+                          "without changing it, then run again with --retry-failed")
+    if source in ("original", "metadata"):
+        if same_file(src, dst):
+            return warning + ("Both paths point to the same file. Check for a junction, share or hard link. "
+                              "Keep the source in place and make the backup path independent and empty before retrying")
+        if source == "metadata" and backup in ("metadata", "unverified"):
+            # Renames, hard links and earlier versions have no original hash. Compare both files directly.
+            a = verified_digest(src, file_state(src), source=True)
+            b = verified_digest(dst, file_state(dst))
+            if a and b:
+                warning += "Both files have the same SHA-256. " if a == b else "The two SHA-256 hashes differ. "
+            else:
+                return warning + "Could not compare contents. Check drive connections and read access, then run again"
+        return warning + ("After verifying the original at the source and confirming the backup is a separate file, "
+                          "move the backup file outside both folders without overwriting anything. "
+                          "Leave the source in place and run again with --retry-failed")
+    if backup == "original":
+        return warning + ("Keep the verified backup in place. Preserve the unidentified source file outside "
+                          "both folders without overwriting anything, then run again with --retry-failed")
+    if "sha256" in m:
+        return warning + (f"Preserve any file at the backup path separately. Restore a verified original "
+                          f"(SHA-256 {m['sha256']}) to the empty backup path and run again with --retry-failed")
+    return warning + ("The original cannot be verified from this record. Keep both paths intact. "
+                      "If you have an independently verified original, copy it to a new input folder and run "
+                      "on that folder with a new empty backup folder")
 
 
 ENCODERS = {"nvenc": "av1_nvenc", "svt": "libsvtav1"}
@@ -3185,8 +3413,7 @@ def main():
         where = settle_move(originals, work, left, prefer_back=not os.path.lexists(left["final"]))
         if where not in ("src", "backup"):  # rule 1: left as it is, and the run stops
             sys.exit(f"Stopped at {work / MOVING}, the record of the original of {left['rel']} a run was moving from "
-                     f"{left['src']} to {left['dst']}: " + SETTLE_STOP[where].format(
-                         src=left["src"], dst=left["dst"], ledger=originals.path) + ".")
+                     f"{left['src']} to {left['dst']}: " + move_stop(left, where, originals.path) + ".")
         say(f"    settled the move a run had left unfinished: the original of {left['rel']} is "
             + (f"at {left['src']}" if where == "src" else f"in the backup folder, recorded: {left['dst']}"))
     elif left or unusable:  # a run that changes nothing: the file at the backup path is no input, nor a duplicate
@@ -3586,7 +3813,7 @@ def main():
         if os.path.lexists(work / MOVING):  # one written down before is not settled: it is not written over
             return f"an earlier move into the backup folder is not settled yet ({work / MOVING})", "src", None
         m = {"rel": rel, "src": str(src), "dst": str(dst), "state": file_state(src), "final": str(final),
-             "root": str(root), "key": key}
+             "root": str(root), "key": key, "out_md5": out_hash}
         try:
             if not m["state"]:
                 raise OSError(f"cannot read {src}")
@@ -3598,16 +3825,19 @@ def main():
         # originals.lock is held until the row is written: an archive pass already running cannot pick the file up
         # (and record its move) before the record of the move into the backup is written
         with originals.lock:
+            moving = True  # only this call's copy can be discarded, never one found on restart
             try:
                 why = None
                 moved = None  # False: the move said it moved nothing
                 try:
-                    if not move_to_backup(src, dst):
+                    if not move_to_backup(src, dst, (work, m)):
                         why, moved = BACKUP_TAKEN, False
-                except FolderNotSynced as e:  # both names left: not known to be on the disk, so settled as unsure
-                    why = f"backup move failed: {e}"
+                    moving = False
+                except FolderNotSynced as e:  # keep both names and the record on a directory I/O error
+                    originals.keep(str(dst))
+                    return f"backup move failed: {e}. " + move_stop(m, "unsure", originals.path), "unsure", None
                 except OSError as e:
-                    why, moved = f"backup move failed: {e}", False
+                    why = f"backup move failed: {e}"
                 if why is None:
                     try:
                         second_name = rename_no_replace(tmp, final)  # never over a file that took the name meanwhile
@@ -3631,13 +3861,15 @@ def main():
                     except OSError as e:
                         why = f"cannot write {originals.path} ({e})"
                 where = settle_move(originals, work, m, prefer_back=not output_at_final,
-                                    out=(tmp, final) if output_at_final else None, moved=moved)
+                                    out=(tmp, final) if output_at_final else None, moved=moved, live_copy=moving)
                 if where == "backup" and output_at_final and final.exists():  # its row was written after all
                     return None, "backup", unsynced
+                if where not in ("src", "backup"):
+                    why += ". " + move_stop(m, where, originals.path)
                 return why, where, None
             except BaseException:  # an interrupt: settled as it is, then it goes on
                 settle_move(originals, work, m, prefer_back=not output_at_final,
-                            out=(tmp, final) if output_at_final else None)
+                            out=(tmp, final) if output_at_final else None, live_copy=moving)
                 raise
 
     converted = 0
@@ -3948,14 +4180,12 @@ def main():
                     say(f"    FAIL: {why} ({backup / rel}); original left in place")
                     outcome(rel, "fail", size, out_size, secs, why)
                 elif where == "backup":
-                    say(f"    FAIL: {why}; original kept at {backup / rel}, recorded in {originals.path}; move it "
-                        "back by hand")
+                    say(f"    FAIL: {why}. Original kept at {backup / rel}, recorded in {originals.path}. "
+                        f"Do not delete it. To retry, restore it to {src} only if empty, then use --retry-failed")
                     outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}")
                 else:  # 'unsure', 'unrecorded' or 'missing': left as it is, and the run stops (rule 1)
-                    say(f"    FAIL: {why}; " + SETTLE_STOP[where].format(src=src, dst=backup / rel,
-                                                                       ledger=originals.path)
-                        + f"; {work / MOVING} keeps the move, and the next run settles it before anything else")
-                    outcome(rel, "fail", size, out_size, secs, f"{why}; original at {backup / rel}, not in {ORIGINALS}")
+                    say(f"    FAIL: {why}. {work / MOVING} keeps the move for the next run")
+                    outcome(rel, "fail", size, out_size, secs, f"{why}; move not settled ({where})")
                     stopped = f"the move of the original of {rel} is not settled ({where}; see the FAIL line above)"
                 continue
         say(f"    output: {final}")
