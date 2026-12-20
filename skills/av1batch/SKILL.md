@@ -8,6 +8,10 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
 `av1batch.py` converts the videos under a folder to AV1 (`.mkv`), usually largest first: the files of one VR group run back to back, and a group already started comes first.
 
 - Video files of 1,000,000 bytes or less are left out; the dry run and the `Result:` line say how many (`--try` converts one of any size). During the run, HEVC files are skipped unless `--skip-codec` says otherwise.
+- Dolby Vision and HDR10+ dynamic metadata cause a skip for any codec, even with `--skip-codec none` or `--try`. Explain what would be lost. Use `--allow-hdr-loss` only when the user accepts that loss. Folder runs still need `--skip-codec none` for HEVC. AV1 stays excluded.
+- Show the per-file notices from `--dry-run`, the run and the final `Information changes` list. Find them later in `.av1batch/av1batch.log` or the trial output's `.log`. A dynamic HDR skip adds no state row, so the next run checks again.
+  A dry run reads video files and can take time with many files or high resolutions. AV1 and excluded codecs get only the stream check. Otherwise ffprobe reads the first 16 video packets and retries once with 300 if no frame decodes.
+  The check can miss later metadata or information the decoder does not expose. Never take silence or exit code 0 as proof that everything was preserved.
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves the original to the backup folder.
   It also fails an output whose video track ends early (`output video ends early`), whose source changed its picture size partway (`picture size changes partway`),
   or whose source had a video stream appear partway, as a TS whose video moves to another PID for a while (`a video stream appears partway`): the original stays where it is.
@@ -124,9 +128,9 @@ These hold for every request, whether or not a reference file was read.
   - `--delete-original` and `--delete-vr-original` are turned off in this version: never add them. A run given either says `turned off in this version`, changes nothing and ends with exit code 2.
     When the user asks to delete originals, run the default (originals go to `<root>_orig`) and tell them that av1batch does not delete originals in this version:
     they check the outputs (a `--try`, a default run, several outputs played to the end, a `Result:` line with exit code 0) and `<root>_orig`, then delete what they are sure of from `<root>_orig` by hand.
-    Say then that the conversion is lossy (each output loses a little quality; a deleted original cannot be brought back) and what an output does not keep:
-    Dolby Vision and HDR10+, HDR10 mastering data with ffmpeg before 7.1, transparency (alpha), interlacing (not deinterlaced), data tracks (timecode, GPS) and closed captions,
-    depth above 10 bits, 4:2:2 or 4:4:4 colour (made 4:2:0), and RGB colours. Ask whether their videos have any of these, and suggest keeping those originals.
+    Explain that conversion is lossy and a deleted original cannot be brought back. Check the log for HDR10 mastering and MaxCLL/MaxFALL fields missing from the output, including on recent ffmpeg builds. The check compares field presence, not exact values.
+    Check for dynamic HDR, transparency (alpha), interlacing (no deinterlacing), data tracks (timecode, GPS), closed captions, depth above 10 bits and odd dimensions. SVT reduces 4:2:2 or 4:4:4 colour to 4:2:0. RGB conversion and its matrix tag use BT.709.
+    Recommend keeping originals with information the user needs or could not verify.
   - `--delete-dups` deletes duplicate copies at run start: get explicit user confirmation before adding it.
     A run with it prints a block starting `WARNING: this run deletes files.` (what it deletes, that it cannot be undone, the checks to do first) and goes on without asking: the block is no confirmation, so ask before adding the option.
 - Before `--delete-dups`, run `--find-dups`, show its report and ask the user which copy to keep.
@@ -154,7 +158,7 @@ When the user names one video file (or asks to try one first and picks one), con
 - The original is only read: it is not moved, renamed or deleted. No other file in its folder is looked at or changed, and no `.av1batch` state folder is made.
 - The output goes to a new `av1batch-trial` folder beside the file as `<name>.av1.mkv`; a repeat gets `<name>.av1 (2).mkv`, so nothing is overwritten.
 - `--trial-dir <folder>` puts it elsewhere (with `--try` only). A later folder run does not leave that folder out unless it is named `av1batch-trial`. Existing files of the same names (output, temp output, `.log`) are never written over; the next free number is used instead.
-- `--try <file> --dry-run` writes nothing and only shows the file it would make.
+- `--try <file> --dry-run` writes nothing. It shows the planned output or skip and known risks.
 - Quote paths with spaces; non-ASCII names work.
 - Show the user the `output:` and `original:` lines and the size line, and ask them to play the output.
 - A `note: above --max-ratio` means a folder run would keep that original as it is.

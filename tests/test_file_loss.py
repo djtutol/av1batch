@@ -43,7 +43,7 @@ OLD_BACKUP = b"an earlier, different original that must survive" * 1000
 
 def fake_probe(path):
     av1 = str(path).endswith(av1batch.TMP_SUFFIX)
-    return {"format": {"duration": "10.0"},
+    return {"format": {"duration": "10.0"}, "frames": [{}],
             "streams": [{"index": 0, "codec_type": "video", "codec_name": "av1" if av1 else "h264",
                          "width": 640, "height": 360, "pix_fmt": "yuv420p",
                          # where the video ends, as ffmpeg's MKV muxer writes it for each track
