@@ -11,7 +11,7 @@ Without an AI: `git clone https://github.com/djtutol/av1batch.git`, then `python
 ## Before you start
 
 - **The conversion is lossy.** Each video is encoded again, so the output has a little less quality than the original, and an original that is deleted cannot be brought back. A default run keeps every original in `<folder>_orig`.
-- **`--delete-original` is turned off in this version (0.4.1)**, and so is `--delete-vr-original`: a run given either says so and stops with exit code 2 before it reads or changes anything. Every original stays in `<folder>_orig`; check that folder yourself and delete it by hand ([Before you delete originals](#before-you-delete-originals)). Turning it back on is worked on in [#79](https://github.com/djtutol/av1batch/issues/79).
+- **`--delete-original` is turned off in this version (0.5.0)**, and so is `--delete-vr-original`: a run given either says so and stops with exit code 2 before it reads or changes anything. Every original stays in `<folder>_orig`; check that folder yourself and delete it by hand ([Before you delete originals](#before-you-delete-originals)). Turning it back on is worked on in [#79](https://github.com/djtutol/av1batch/issues/79).
 - **Check your players.** Some older TVs, phones, set-top boxes and players cannot play AV1 or MKV. Play a `--try` output on the devices you use first.
 - **ffmpeg 6.1 or later** is needed; for HDR sources, 7.1 or later (before 7.1 the HDR10 mastering data is lost). A distribution's ffmpeg is often older (Ubuntu 22.04 has 4.4, Debian 12 has 5.1): use a build from [Linux, WSL and macOS](#linux-wsl-and-macos). With an ffmpeg before 6.1, av1batch stops at the start and says which version it needs.
 - **It takes time.** A whole collection can take hours to days. A stopped run resumes where it left off when run again.
@@ -128,7 +128,7 @@ Linux, WSL and macOS work the same with `python3` and paths such as `/mnt/d/Vide
 
 ## Before you delete originals
 
-In this version (0.4.1) `--delete-original` is turned off: av1batch never deletes an original, it moves each one to `<folder>_orig`. To free the space, delete originals from there yourself, only after these steps. A deleted original cannot be brought back.
+In this version (0.5.0) `--delete-original` is turned off: av1batch never deletes an original, it moves each one to `<folder>_orig`. To free the space, delete originals from there yourself, only after these steps. A deleted original cannot be brought back.
 
 1. Trial: `python av1batch.py --try 'D:\Videos\summer trip.mp4'` converts one file; play the output.
 2. Default run: `python av1batch.py D:\Videos`. No original is deleted; they are moved to `D:\Videos_orig`.
