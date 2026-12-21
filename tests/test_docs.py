@@ -19,6 +19,7 @@ README, README_EN = REPO / "README.md", REPO / "README.en.md"
 GUIDES = ("INSTALL.md", "USAGE.md", "ORIGINALS.md", "HOW-IT-WORKS.md", "OPTIONS.md", "LIMITS.md", "TROUBLESHOOTING.md")
 LIGHT, DARK = "docs/images/example-run-light.svg", "docs/images/example-run-dark.svg"
 RUN = REPO / "docs" / "images" / "example-run.txt"
+VERSION = json.loads((REPO / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
 
 
 def read(path):
@@ -109,7 +110,7 @@ class SafetyNotes(unittest.TestCase):
                 # whole sentences where a changed word would turn the meaning round ("무손실 변환" holds "손실 변환")
                 "- **손실 변환이에요.** 화질이 조금 떨어지고, 원본을 지우면 되돌릴 수 없어요.",
                 "`<폴더>_orig`", "(docs/ORIGINALS.md#원본-되돌리기)",               # originals are kept, and come back
-                "0.4.1", "`--delete-original`", "꺼져 있어요",                      # the delete option is off
+                f"이 버전({VERSION})", "`--delete-original`", "꺼져 있어요",                      # the delete option is off
                 "(docs/ORIGINALS.md#원본을-지우기-전에)",                            # what to check before deleting by hand
                 "변환본을 재생해 확인한 원본만 직접 지우세요.", "오래된", "재생하지 못할 수 있어요",
                 "Dolby Vision", "HDR10+", "인터레이스", "(docs/LIMITS.md#시작하기-전에)",  # not kept
@@ -140,7 +141,7 @@ class SafetyNotes(unittest.TestCase):
                        "인터레이스", "데이터 트랙", "폐쇄 자막", "12비트 이상은 10비트로", "RGB 원본의 색", "비디오 트랙이 둘 이상인 파일"):
             self.assertIn(needle, before)
         delete = section(guide("ORIGINALS.md"), "원본을 지우기 전에")
-        for needle in ("이 버전(0.4.1)에서는 `--delete-original` 이 꺼져 있어", "지운 원본은 되돌릴 수 없습니다", "1. 시험 실행",
+        for needle in (f"이 버전({VERSION})에서는 `--delete-original` 이 꺼져 있어", "지운 원본은 되돌릴 수 없습니다", "1. 시험 실행",
                        "2. 기본 실행", "3. 결과 확인", "4. `_orig` 를 직접 확인한 뒤 지우기: 변환본과 짝이 맞는지 확인하고, 확인이 끝난 원본만 `D:\\Videos_orig` 에서 손으로 지웁니다.",
                        "`turned off in this version`",
                        "`WARNING: this run deletes files.`"):
@@ -165,6 +166,18 @@ class SafetyNotes(unittest.TestCase):
                        "7.1 or later", "Dolby Vision and HDR10+", "transparency", "interlacing", "data tracks", "exit code 2",
                        "before it reads or changes anything", "`<folder>_orig`", "delete it by hand", "issues/79"):
             self.assertIn(needle, before)
+
+    def test_this_version_is_the_manifests(self):
+        """"이 버전(x.y.z)" and "this version (x.y.z)" name the version being released (.claude-plugin/plugin.json),
+        so a release that bumps the manifests cannot leave a guide saying the delete option is off in an older one.
+        A measurement's conditions ("av1batch 0.4.1" in OPTIONS.md) name the version measured and are not checked."""
+        pattern = re.compile(r"(?:이 버전|this version) ?\((\d+\.\d+\.\d+)\)", re.I)
+        found = {}
+        for path in (README, README_EN, *(REPO / "docs" / name for name in GUIDES)):
+            for named in pattern.findall(read(path)):
+                found.setdefault(named, []).append(path.name)
+        self.assertIn(VERSION, found)
+        self.assertEqual(set(found), {VERSION}, found)
 
 
 class Picture(unittest.TestCase):
