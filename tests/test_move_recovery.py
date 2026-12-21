@@ -222,6 +222,138 @@ class CopyRecovery(InProcess):
             av1batch.archive_backups(partial.parent, av1batch.win_path(self.tmp / "archive"))
         self.assertEqual(partial.read_bytes(), SHORT)
 
+    def test_complete_failed_copy_reads_and_checks_both_files_again_after_rename(self):
+        src, dst, work, m = self.left("reads", ".mp4", ORIGINAL, ORIGINAL, 0)
+        m["copy_id"] = av1batch.file_state(dst)[:2]
+        reads = []
+
+        @contextlib.contextmanager
+        def track(path, mode):
+            with open(path, mode) as f:
+                yield f
+                if mode == "rb" and f.tell():
+                    reads.append((path, f.tell()))
+
+        with mock.patch.object(av1batch, "open", track, create=True):
+            self.assertEqual(av1batch.settle_move(av1batch.Originals(work), work, m, live_copy=True), "src")
+        self.assertEqual([n for p, n in reads if p == src], [len(ORIGINAL)] * 3)
+        self.assertEqual([n for p, n in reads if p != src], [len(ORIGINAL)] * 2)
+        self.assertEqual(reads[-1][0], src)
+        self.assertTrue(reads[-2][0].name.startswith(".av1partial-"))
+        self.assertEqual(src.read_bytes(), ORIGINAL)
+        self.assertFalse(dst.exists())
+
+    def test_complete_copy_matching_a_changed_source_stays_put(self):
+        src, dst, work, m = self.left("changed", ".mp4", ORIGINAL, ORIGINAL, 0)
+        m["copy_id"] = av1batch.file_state(dst)[:2]
+        digest = av1batch.verified_digest
+        changed = b"!" * len(ORIGINAL)
+
+        def swap(path, *args, **kwargs):
+            result = digest(path, *args, **kwargs)
+            for p in (src, dst):
+                p.write_bytes(changed)
+                os.utime(p, ns=(m["state"][3], m["state"][3]))
+            return result
+
+        with mock.patch.object(av1batch, "verified_digest", swap), \
+                mock.patch.object(av1batch, "rename_no_replace", side_effect=AssertionError("moved unverified copy")):
+            self.assertEqual(av1batch.settle_move(av1batch.Originals(work), work, m, live_copy=True), "unsure")
+        self.assertEqual((src.read_bytes(), dst.read_bytes()), (changed, changed))
+        self.assertIsNotNone(moving(src.parent))
+
+    def test_interrupted_check_announces_the_paths_before_reading_and_leaves_retry_advice(self):
+        for error in (OSError, KeyboardInterrupt):
+            with self.subTest(error=error):
+                root = self.tmp / error.__name__ / "root"
+                src = self.write(root / "a.mp4", self.src.read_bytes())
+                dst = root.with_name("root_orig") / src.name
+                log = root / ".av1batch" / "av1batch.log"
+                digest = av1batch.verified_digest
+                sync = av1batch.sync_fd
+                checks = []
+
+                def fail(fd):
+                    sync(fd)
+                    if dst.exists() and os.fstat(fd).st_size == src.stat().st_size:
+                        raise error
+
+                def interrupt(path, *args, **kwargs):
+                    if dst.exists() or path.name.startswith(".av1partial-"):
+                        lines = [s for s in log.read_text(encoding="utf-8").splitlines()
+                                 if "Checking interrupted backup" in s]
+                        self.assertEqual(len(lines), 1)
+                        self.assertIn(str(src), lines[0])
+                        self.assertIn(str(dst), lines[0])
+                        checks.append(path)
+                        if path != src:
+                            self.assertNotIn(str(path), lines[0])
+                            raise KeyboardInterrupt
+                    return digest(path, *args, **kwargs)
+
+                with no_fast_path(src), mock.patch.object(av1batch, "sync_fd", fail), \
+                        mock.patch.object(av1batch, "verified_digest", interrupt), self.assertRaises(KeyboardInterrupt):
+                    self.convert(root=root)
+                partial, = dst.parent.glob(".av1partial-*")
+                self.assertEqual(checks, [src, partial])
+                advice, = [s for s in log.read_text(encoding="utf-8").splitlines() if str(partial) in s]
+                self.assertIn("Re-run", advice)
+                self.assertIn("only after verifying a complete backup", advice)
+                self.assertEqual(src.read_bytes(), self.src.read_bytes())
+                self.assertEqual(partial.read_bytes(), src.read_bytes())
+                self.assertIsNotNone(moving(root))
+                self.assertIsNone(self.convert("--retry-failed", root=root), self.out)
+                self.assertEqual(dst.read_bytes(), partial.read_bytes())
+
+    def test_read_only_original_keeps_its_mode_and_failed_copy_is_removed(self):
+        original = self.src.read_bytes()
+        self.src.chmod(0o444)
+        self.addCleanup(self.src.chmod, 0o666)
+        before = self.src.stat()
+        sync = av1batch.sync_fd
+
+        def fail(fd):
+            sync(fd)
+            if self.backup.exists() and os.fstat(fd).st_size == before.st_size:
+                self.assertFalse(self.backup.stat().st_mode & 0o200)
+                raise OSError("sync failed")
+
+        with no_fast_path(self.src), mock.patch.object(av1batch, "sync_fd", fail):
+            self.assertEqual(self.convert(), av1batch.FAILED_EXIT, self.out)
+        self.assertIn("sync failed", self.out)
+        self.assertEqual(self.src.read_bytes(), original)
+        self.assertEqual(self.src.stat().st_mode, before.st_mode)
+        self.assertEqual(av1batch.file_state(self.src), av1batch.file_id(before))
+        self.assertFalse(self.backup.exists())
+        self.assertFalse(list(self.backup.parent.glob(".av1partial-*")))
+
+    def test_read_only_replacement_or_new_link_is_never_made_writable_or_removed(self):
+        for fault in ("replace", "link"):
+            with self.subTest(fault=fault):
+                src, dst, work, m = self.left(fault, ".mp4", ORIGINAL, ORIGINAL, 0)
+                m["copy_id"] = av1batch.file_state(dst)[:2]
+                unlink = av1batch.unlink_live_copy
+
+                def change(aside, now):
+                    other = aside.with_name("other")
+                    if fault == "replace":
+                        self.write(other, ORIGINAL)
+                        os.utime(other, ns=(now[3], now[3]))
+                        os.replace(other, aside)
+                    else:
+                        os.link(aside, other)
+                    aside.chmod(0o444)
+                    self.addCleanup(aside.chmod, 0o666)
+                    return unlink(aside, now)
+
+                with mock.patch.object(av1batch, "unlink_live_copy", change):
+                    self.assertEqual(av1batch.settle_move(av1batch.Originals(work), work, m, live_copy=True), "unsure")
+                self.assertIsNotNone(moving(src.parent))
+                partial, = dst.parent.glob(".av1partial-*")
+                self.assertFalse(partial.stat().st_mode & 0o200)
+                self.assertEqual(partial.read_bytes(), ORIGINAL)
+                self.assertEqual(src.read_bytes(), ORIGINAL)
+
     def test_live_copy_failure_only_fails_that_file_and_frees_space(self):
         for fault in ("locked", "empty", "partial", "sync", "record", "attributes"):
             with self.subTest(fault=fault), contextlib.ExitStack() as stack:
