@@ -2,7 +2,7 @@
 
 av1batch 의 버전별 변경 내용입니다. 버전은 `.claude-plugin/plugin.json` 의 `version` 과 같습니다. 진행 패널 플러그인(`claude-plugin/av1-progress`)은 자체 버전을 따로 씁니다. 항목 끝의 괄호는 근거가 되는 커밋, PR, 이슈입니다.
 
-## 아직 내지 않음
+## 0.5.1 - 2026-12-23
 
 ### 고침
 
