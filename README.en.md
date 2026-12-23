@@ -321,7 +321,7 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 
 | Exit code | Meaning |
 |---|---|
-| 0 | ran to the end, and in this run no file failed and no file was converted from a source that gave errors while read or could not be checked for them. Skipped files, files left by a stop and earlier failures that were not retried still give 0 |
+| 0 | ran to the end, and in this run no file failed and no file was converted from a source that gave errors while read or could not be checked for them. Skipped files, files left by a stop and earlier failures that were not retried still give 0. `--try` gives 0 too when it skips the file with a reason |
 | 1 | could not start: no usable encoder, another run on the same folder, an `--archive-dir` problem, an `originals.tsv` that exists but cannot be read and the like. `--check-encoder` gives 1 when no encoder works |
 | 2 | wrong options or arguments; also `--delete-original` or `--delete-vr-original`, turned off in this version (nothing is read or changed) |
 | 3 | ran to the end, but at least one file failed in this run (`fail` in `state.tsv`), or the folder of a converted file could not be written to the disk (an I/O error: `WARNING: cannot write ... to the disk`, the files left where they are). `--try` gives 3 when it could not convert the file |

@@ -6,7 +6,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_file_loss import SRC_BYTES, Tmp, av1batch, fake_probe, state_rows
-from test_public_review import CONV, NEEDS_REAL, REAL, X264, make, run_script
+from test_public_review import CONV, FFMPEG, NEEDS_REAL, REAL, X264, run_script
 from test_release_usability import Run
 
 UNKNOWN = {"index": 1, "codec_type": "audio", "codec_tag_string": "qg[0][0]", "codec_tag": "0x6771"}
@@ -108,6 +108,17 @@ class Skip(Run):
             self.assertEqual(av1batch.load_state(self.root / ".av1batch" / "state.tsv")[name], "done")
 
 
+def ffmpeg(*args):
+    """Run ffmpeg to its end within a minute (a hang is an error, not a wait)."""
+    return subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-y", *map(str, args)],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+
+
+def make(*args):
+    r = ffmpeg(*args)
+    assert r.returncode == 0, r.stderr
+
+
 def retag(src, dst, which, tag=0x6771):
     """src with the format tag (strf's wFormatTag) of its audio track number which (from 0) set to tag."""
     data = bytearray(src.read_bytes())
@@ -137,6 +148,11 @@ class RealFiles(Tmp):
              *(codec or ("-c:a", "pcm_s16le")), path)
         self.assertGreater(path.stat().st_size, av1batch.MIN_BYTES)
         return path
+
+    def refused(self, *args):
+        r = ffmpeg(*args)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Could not write header", r.stderr)
 
     def run_folder(self, *extra):
         code, out = run_script(self.root, *CONV, "--preset", "12", "--max-ratio", "2", *extra)
@@ -169,18 +185,14 @@ class RealFiles(Tmp):
             streams = av1batch.probe(self.root / (name + ".mkv"))["streams"]
             self.assertEqual([s["codec_name"] for s in streams if s["codec_type"] == "audio"], ["pcm_s16le"] * n)
 
-    def test_the_encode_of_such_a_file_does_fail(self):
-        """What the skip rests on: no header is written, with a known track beside it or not."""
+    def test_mkv_refuses_to_copy_such_audio(self):
+        """What the skip rests on: no MKV header is written, whichever track is the unknown one. The video is copied:
+        the refusal does not depend on an encoder, and some ffmpeg builds hang after it when one is running."""
         two = self.clip(self.tmp / "two.avi", 2)
         for which in (0, 1):
             path = self.tmp / f"mixed{which}.avi"
             retag(two, path, which)
-            info = av1batch.probe(path)
-            args = mock.Mock(encoder="svt", preset=12, crf=35)
-            cmd = av1batch.build_cmd(args, path, self.tmp / "out.mkv", info, av1batch.main_video(info))
-            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("Could not write header", r.stderr)
+            self.refused("-i", path, "-map", "0:v", "-map", "0:a", "-c", "copy", self.tmp / "out.mkv")
 
     def test_another_container(self):
         known = self.clip(self.tmp / "known.mkv", 1, "-c:a", "aac")
@@ -199,10 +211,16 @@ class RealFiles(Tmp):
         plain, path = self.clip(self.tmp / "plain.avi"), self.tmp / "unknown.avi"
         retag(plain, path, 0)
         make("-f", "lavfi", "-i", "sine=d=2", self.tmp / "sound.wav")
-        make("-fflags", "+genpts", "-i", path, "-i", self.tmp / "sound.wav", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
-             self.tmp / "replaced.mkv")
+        make("-fflags", "+genpts", "-i", path, "-i", self.tmp / "sound.wav", "-map", "0:v", "-map", "1:a",
+             "-c:v", "copy", "-c:a", "aac", self.tmp / "replaced.mkv")
         make("-fflags", "+genpts", "-i", path, "-map", "0", "-map", "-0:1", "-c", "copy", self.tmp / "without.mkv")
-        for name, n in (("replaced", 1), ("without", 0)):
+        # two unknown tracks: each one is left out by its own -map
+        retag(self.clip(self.tmp / "two.avi", 2), self.tmp / "one-left.avi", 0)
+        retag(self.tmp / "one-left.avi", self.tmp / "unknown2.avi", 1)
+        two = ("-fflags", "+genpts", "-i", self.tmp / "unknown2.avi", "-map", "0", "-map", "-0:1")
+        self.refused(*two, "-c", "copy", self.tmp / "refused.mkv")
+        make(*two, "-map", "-0:2", "-c", "copy", self.tmp / "without2.mkv")
+        for name, n in (("replaced", 1), ("without", 0), ("without2", 0)):
             code, out = run_script("--try", self.tmp / (name + ".mkv"), *CONV, "--preset", "12")
             self.assertEqual(code, 0, out)
             streams = av1batch.probe(self.tmp / av1batch.TRIAL_DIR / (name + ".av1.mkv"))["streams"]
