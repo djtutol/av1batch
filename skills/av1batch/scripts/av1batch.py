@@ -1387,8 +1387,10 @@ def decode_errors(path, dur, hwdec):
                                 "-f", "null", "-"], capture_output=True, **TEXT, timeout=STALL_SECS)
         except subprocess.TimeoutExpired:
             return f"decode at {pos:.0f}s: no result in {STALL_SECS // 60} min"
-        # "[null @" lines are timestamp notes from the discard muxer, not decode errors
-        errs = [l for l in r.stderr.splitlines() if l.strip() and not l.startswith("[null @")]
+        # "[null @" lines are timestamp notes from the discard muxer, not decode errors. ffmpeg writes a repeated
+        # line once, then "Last message repeated N times": leave the count out too; a repeated error keeps its own line
+        errs = [l for l in r.stderr.splitlines()
+                if l.strip() and not l.startswith("[null @") and not l.strip().startswith("Last message repeated")]
         if r.returncode != 0 or errs:
             return f"decode at {pos:.0f}s: rc={r.returncode} {' | '.join(errs)[:200]}"
     return None

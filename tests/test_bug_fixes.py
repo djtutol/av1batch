@@ -2456,5 +2456,82 @@ class SmallFiles(Run):
         self.assertTrue((self.root / av1batch.TRIAL_DIR / "tiny.av1.mkv").is_file())
 
 
+class OutputCheckRepeatedNote(unittest.TestCase):
+    """A sound output failed its check with "decode at 0s: rc=0     Last message repeated 1 times" (0.5.0): the check
+    leaves out the discard muxer's "[null @" timestamp notes, but not the count ffmpeg writes when it repeats one."""
+
+    NOTE = ("[null @ 0000014ec6cac200] Application provided invalid, non monotonically increasing dts to muxer in "
+            "stream 1: 11264 >= 11246\n")
+    ERROR = "[mp3float @ 000002a1fa7078c0] Header missing\n"
+    REPEAT = "    Last message repeated 1 times\n"
+
+    def check(self, stderr, rc=0):
+        done = SimpleNamespace(returncode=rc, stderr=stderr, stdout="")
+        with mock.patch.object(av1batch.subprocess, "run", return_value=done):
+            return av1batch.decode_errors("out.mkv", 100.0, False)
+
+    def test_a_repeated_note_is_not_an_error(self):
+        self.assertIsNone(self.check(self.NOTE + self.REPEAT))
+        self.assertIsNone(self.check((self.NOTE + self.REPEAT) * 2))
+
+    def test_a_repeated_error_is_still_an_error(self):
+        self.assertEqual(self.check(self.ERROR + self.REPEAT), "decode at 0s: rc=0 " + self.ERROR.strip())
+
+    def test_an_error_among_notes_is_still_an_error(self):
+        note, error = self.NOTE + self.REPEAT, self.ERROR + self.REPEAT
+        for text in (note + error, error + note):
+            self.assertEqual(self.check(text), "decode at 0s: rc=0 " + self.ERROR.strip(), text)
+
+    def test_a_failed_decode_with_only_notes_is_still_an_error(self):
+        for text in (self.NOTE, self.NOTE + self.REPEAT):
+            self.assertIn("decode at 0s: rc=1", self.check(text, rc=1) or "", text)
+
+
+@unittest.skipUnless(FFMPEG and FFPROBE, "needs ffmpeg and ffprobe (PATH or AV1BATCH_FFDIR)")
+class OutputCheckRepeatedNoteRealFFmpeg(Tmp):
+    """The same with real ffmpeg: a sound H.264 + AAC MP4 whose audio times step back 12 packets partway, copied to MKV
+    as a conversion copies its audio. No AV1 encode: whether the note appears depends on how the encoder's packets are
+    interleaved with the audio (NVENC's gave it, SVT-AV1's did not)."""
+
+    def setUp(self):
+        super().setUp()
+        mp4, self.mkv = self.tmp / "step.mp4", self.tmp / "step.mkv"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=3", "-f", "lavfi", "-i",
+                        "sine=r=48000:d=3", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "4", "-c:a", "aac",
+                        "-bsf:a", "setts=ts='if(gte(N,20),TS-12*1024,TS)'", str(mp4)], capture_output=True, check=True)
+        subprocess.run([FFMPEG, "-v", "error", "-i", str(mp4), "-c", "copy", str(self.mkv)], capture_output=True,
+                       check=True)
+
+    def check(self, path):
+        """(decode_errors' answer, what ffmpeg wrote for it)."""
+        real, wrote = subprocess.run, []
+
+        def run(*args, **kwargs):
+            r = real(*args, **kwargs)
+            wrote.append(r.stderr)
+            return r
+
+        with mock.patch.object(av1batch.subprocess, "run", run):
+            return av1batch.decode_errors(path, 3.0, False), "".join(wrote)
+
+    def test_a_sound_file_passes_and_a_damaged_one_does_not(self):
+        problem, wrote = self.check(self.mkv)
+        self.assertIsNone(problem, wrote)
+        if not re.search(r"^\[null @ .*\n +Last message repeated \d+ times", wrote, re.M):
+            self.skipTest(f"this ffmpeg does not repeat the timestamp note here: {wrote!r}")
+        r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pos,size", "-of",
+                            "json", str(self.mkv)], capture_output=True, text=True, check=True)
+        data = bytearray(self.mkv.read_bytes())
+        for p in json.loads(r.stdout)["packets"][40:60]:  # past the 4-byte block header
+            start = int(p["pos"]) + 4
+            data[start:start + int(p["size"])] = b"\xff" * int(p["size"])
+        broken = self.tmp / "broken.mkv"
+        broken.write_bytes(bytes(data))
+        problem, wrote = self.check(broken)
+        self.assertIn("[null @", wrote)
+        self.assertRegex(problem or "", r"^decode at 0s: rc=\d+ .*\[", wrote)
+        self.assertNotIn("[null @", problem)
+
+
 if __name__ == "__main__":
     unittest.main()
