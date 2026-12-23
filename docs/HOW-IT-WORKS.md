@@ -17,7 +17,7 @@
 
 1,000,000 바이트 이하인 영상 파일은 처리하지 않습니다. 그 수를 `--dry-run` 과 실제 실행의 `N files to process` 줄 아래 `N video files of 1,000,000 bytes or less left out` 줄과 `Result:` 줄에 알립니다. 이전 실행에서 변환한 결과물(`state.tsv` 에 `done` 으로 기록된 원본과 같은 경로의 `.mkv`. `--collect-vr` 로 옮겨진 결과물은 셀 수 있음)과 `state.tsv` 의 마지막 상태가 `done` 이나 `skip_` 으로 시작하는 파일은 세지 않습니다. 이런 파일 하나는 `--try` 로 변환할 수 있습니다.
 
-1. 큰 파일부터 처리합니다. 첫 비디오 트랙이 이미 AV1이면 `skip_av1`으로 기록하고 다음 실행부터 뺍니다. `--skip-codec` 코덱(기본 `hevc`)은 프레임 검사 없이 건너뜁니다. [동적 HDR](LIMITS.md#시작하기-전에)을 발견하면 `--allow-hdr-loss`가 없는 한 건너뜁니다. 코덱 설정이나 동적 HDR로 건너뛴 파일은 `state.tsv`에 기록하지 않아 다음 실행에서 다시 판단합니다. 그 밖에 비디오 트랙(커버 제외)이 둘 이상이면 하나만 변환하면 나머지를 잃으므로 변환하지 않고 건너뜁니다(`skip: N video tracks: ...`). `state.tsv` 에 기록하지 않아 실행할 때마다 다시 알리고, `Result:` 줄에도 `N with more than one video track left as ...` 로 셉니다. VR 은 파일명이 같은 계열끼리 묶습니다(확인·정리하기 쉽게):
+1. 큰 파일부터 처리합니다. 첫 비디오 트랙이 이미 AV1이면 `skip_av1`으로 기록하고 다음 실행부터 뺍니다. `--skip-codec` 코덱(기본 `hevc`)은 프레임 검사 없이 건너뜁니다. [동적 HDR](LIMITS.md#시작하기-전에)을 발견하면 `--allow-hdr-loss`가 없는 한 건너뜁니다. 코덱 설정이나 동적 HDR로 건너뛴 파일은 `state.tsv`에 기록하지 않아 다음 실행에서 다시 판단합니다. 그 밖에 비디오 트랙(커버 제외)이 둘 이상이면 하나만 변환하면 나머지를 잃으므로 변환하지 않고 건너뜁니다(`skip: N video tracks: ...`). `state.tsv` 에 기록하지 않아 실행할 때마다 다시 알리고, `Result:` 줄에도 `N with more than one video track left as ...` 로 셉니다. ffmpeg가 코덱을 모르는 오디오가 있는 파일도 같은 방식으로 건너뜁니다(`skip: ffmpeg does not know the codec of ...`). VR 은 파일명이 같은 계열끼리 묶습니다(확인·정리하기 쉽게):
    - 파일명의 기본 이름(영문자+숫자 부분, 예: `ABC-123A`·`ABC-123_B` → `ABC-123`)이 같으면 폴더가 달라도(`part 1 of 2` / `part 2 of 2` 등) 한 묶음, 기본 이름이 없으면 폴더 단위
    - 일부가 이미 변환된 묶음을 먼저, 나머지 묶음은 가장 큰 파일 차례에 파일명 순으로 이어서 처리
    - 처리 순서만 바꾸며, 기본 실행은 파일을 다른 폴더로 옮기지 않습니다.

@@ -15,7 +15,7 @@
    ```powershell
    python av1batch.py D:\Videos --dry-run
    ```
-   각 파일의 앞부분도 읽으므로 파일이 많으면 시간이 걸립니다. `skip: Dolby Vision`이나 `skip: HDR10+`은 기본으로 건너뜁니다. `Keep the original`은 [변환하면 바뀌거나 사라질 수 있는 정보](LIMITS.md#시작하기-전에)를 알려 줍니다.
+   각 파일의 앞부분도 읽으므로 파일이 많으면 시간이 걸립니다. `skip: Dolby Vision`이나 `skip: HDR10+`은 기본으로 건너뜁니다. `skip: ffmpeg does not know the codec of audio track ...`는 [변환할 수 없는 오디오](TROUBLESHOOTING.md)가 있어 건너뛴다는 뜻입니다. `Keep the original`은 [변환하면 바뀌거나 사라질 수 있는 정보](LIMITS.md#시작하기-전에)를 알려 줍니다.
 3. 한 개만 제자리에서 변환해 봅니다. 대기열 순서대로 처리하다가 변환에 성공한 파일이 1개가 되면 멈춥니다. 건너뛰거나 실패한 파일은 세지 않으므로, 변환되는 파일이 목록의 첫 파일이 아닐 수 있습니다. 변환된 파일의 원본은 지우지 않고 `D:\Videos_orig` 아래 같은 경로로 옮깁니다. 특정 파일 하나만 시험하려면 `--try <파일>` 을 쓰세요.
    ```powershell
    python av1batch.py D:\Videos --limit 1
@@ -171,7 +171,7 @@ Result: 12 converted, 3 skipped, 1 failed; exit code 3 (see the FAIL lines above
 
 | 종료 코드 | 뜻 |
 |---|---|
-| 0 | 끝까지 실행했고 이번 실행에서 실패한 파일도, 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일도 없음. 건너뛴 파일, 멈춰서 남은 파일, 다시 시도하지 않은 이전 실패가 있어도 0 |
+| 0 | 끝까지 실행했고 이번 실행에서 실패한 파일도, 원본을 읽다 오류가 났거나 그 확인을 끝내지 못한 파일도 없음. 건너뛴 파일, 멈춰서 남은 파일, 다시 시도하지 않은 이전 실패가 있어도 0. `--try` 는 이유를 알리고 건너뛰었을 때도 0 |
 | 1 | 시작하지 못함: 쓸 수 있는 인코더 없음, 같은 폴더의 다른 실행, `--archive-dir` 조건, 있는데 읽지 못한 `originals.tsv` 등. `--check-encoder` 는 쓸 수 있는 인코더가 없을 때 1 |
 | 2 | 옵션이나 인자가 잘못됨. 이 버전에서 꺼진 `--delete-original`·`--delete-vr-original` 을 붙였을 때도 2(아무것도 읽거나 바꾸지 않음) |
 | 3 | 끝까지 실행했지만 이번 실행에서 실패한 파일(`state.tsv` 의 `fail`)이 하나 이상 있음, 또는 변환한 파일의 폴더를 디스크에 기록하다 입출력 오류가 남(`WARNING: cannot write ... to the disk`, 파일은 제자리). `--try` 는 그 파일을 변환하지 못했을 때 3 |
