@@ -20,6 +20,9 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   within the larger of 1 s and 0.5% of the source's length: a TS whose audio goes on after its video by more than that fails (its original stays). Frame counts allow the larger of 1% and two frames.
 - Only `.mp4 .m4v .mov .mkv .avi .wmv .flv .ts .m2ts .mpg .mpeg .webm` are converted; other extensions (`.mts`, `.vob`, `.3gp`, ...) are skipped without a word: tell the user.
 - A source with more than one video track (covers not counted) is not converted, since only one track would be kept: every run says `skip: N video tracks: ...` and counts it in the `Result:` line.
+- A source with an audio track whose codec ffmpeg does not know is skipped, with `--try` too: `skip: ffmpeg does not know the codec of audio track ...`.
+  No encoder or option changes that, and the audio is not dropped. Tell the user the track and tag. They can convert a copy whose audio another program made readable.
+  It adds no state row. A file that an earlier version recorded as `fail` needs `--retry-failed`.
   If its first video is AV1 already or of a `--skip-codec` codec, it is skipped for that instead, with no word on its tracks.
 - A file whose last successful encode gave errors from reading the source (a damaged or cut-short file), or could not be checked for them, is still converted, and its original goes to the backup folder like any other (`original=backup`).
   Tell the user that parts of the source may be missing from the output, and to play it before deleting the backup.

@@ -15,7 +15,7 @@
    ```powershell
    python av1batch.py D:\Videos --dry-run
    ```
-   각 파일의 앞부분도 읽으므로 파일이 많으면 시간이 걸립니다. `skip: Dolby Vision`이나 `skip: HDR10+`은 기본으로 건너뜁니다. `Keep the original`은 [변환하면 바뀌거나 사라질 수 있는 정보](LIMITS.md#시작하기-전에)를 알려 줍니다.
+   각 파일의 앞부분도 읽으므로 파일이 많으면 시간이 걸립니다. `skip: Dolby Vision`이나 `skip: HDR10+`은 기본으로 건너뜁니다. `skip: ffmpeg does not know the codec of audio track ...`는 [변환할 수 없는 오디오](TROUBLESHOOTING.md)가 있어 건너뛴다는 뜻입니다. `Keep the original`은 [변환하면 바뀌거나 사라질 수 있는 정보](LIMITS.md#시작하기-전에)를 알려 줍니다.
 3. 한 개만 제자리에서 변환해 봅니다. 대기열 순서대로 처리하다가 변환에 성공한 파일이 1개가 되면 멈춥니다. 건너뛰거나 실패한 파일은 세지 않으므로, 변환되는 파일이 목록의 첫 파일이 아닐 수 있습니다. 변환된 파일의 원본은 지우지 않고 `D:\Videos_orig` 아래 같은 경로로 옮깁니다. 특정 파일 하나만 시험하려면 `--try <파일>` 을 쓰세요.
    ```powershell
    python av1batch.py D:\Videos --limit 1

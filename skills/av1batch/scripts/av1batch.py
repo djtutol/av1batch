@@ -223,6 +223,24 @@ def hdr_skip(hdr, vs, skip_codecs=()):
     return f"{reason} To convert anyway use {options}"
 
 
+def unknown_audio_skip(info):
+    """Why a source is not converted when ffmpeg cannot name the codec of an audio track (#93), or None. ffprobe then
+    leaves codec_name out of its JSON (it prints "unknown" in other formats). The MKV muxer has no ID for such a codec
+    and fails to write the header, whatever the container, the tag, the video encoder or the other audio tracks. A
+    codec with a name is not judged here, even one ffmpeg has no decoder for: copying needs none."""
+    tracks = []
+    audio = [s for s in info.get("streams", []) if s.get("codec_type") == "audio"]
+    for n, s in enumerate(audio, 1):
+        if s.get("codec_name", "unknown") == "unknown":
+            tag, text = s.get("codec_tag"), s.get("codec_tag_string") or ""
+            tag = "no tag" if tag in (None, "0x0000") else f"tag {tag}" + (f" {text}" if text.isalnum() else "")
+            tracks.append(f"audio track {n} (stream {s.get('index', '?')}, {tag})")
+    if not tracks:
+        return None
+    return (f"skip: ffmpeg does not know the codec of {', '.join(tracks)}, so it cannot be copied to MKV. "
+            "The original is left as it is")
+
+
 def show_changes(rel, notes):
     if notes:
         say(f"    Keep the original: {rel}: " + "; ".join(notes))
@@ -1687,6 +1705,9 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
         return 0
     if len(video_streams(info)) > 1:
         say(f"    not converted: {multi_video_note(len(video_streams(info)))}; a folder run leaves it as it is too")
+        return 0
+    if unknown_audio_skip(info):
+        say(f"    {unknown_audio_skip(info)}")
         return 0
     amount = lambda n: f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
     say(f"    {vs.get('codec_name')} {vs.get('width')}x{vs.get('height')}, {amount(src.stat().st_size)}")
@@ -3995,6 +4016,9 @@ def main():
             if hdr and not args.allow_hdr_loss:
                 say(f"    {hdr_skip(hdr, vs, skip_codecs)}")
             elif vs.get("codec_name") not in skip_codecs and len(video_streams(info)) == 1:
+                if unknown_audio_skip(info):
+                    say(f"    {unknown_audio_skip(info)}")
+                    continue
                 show_changes(p.relative_to(root), source_changes(info, vs, hdr) + expected_changes(info, vs))
         return
 
@@ -4133,6 +4157,7 @@ def main():
     converted = 0
     changes_by_file = {}
     multi_video = 0  # this run's files left as they are for more than one video track
+    unknown_audio = 0  # this run's files left as they are for an audio codec ffmpeg does not know
     source_errors_done = 0  # this run's files converted from a source that gave errors while it was read
     unchecked_done = 0  # this run's files converted whose encode could not be checked for such errors
     not_on_disk = 0  # this run's files converted whose folder's names could not be written to the disk (I/O error)
@@ -4184,6 +4209,13 @@ def main():
             say(f"    skip: {multi_video_note(len(video_streams(info)))}")
             counts["skip"] += 1
             multi_video += 1
+            continue
+        reason = unknown_audio_skip(info)
+        if reason:  # no row: a later ffmpeg may know the codec
+            changes_by_file[rel] = [reason]
+            say(f"    {reason}")
+            counts["skip"] += 1
+            unknown_audio += 1
             continue
         changes = source_changes(info, vs, hdr)
         preview = changes + expected_changes(info, vs)
@@ -4508,6 +4540,8 @@ def main():
         + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else []) \
         + ([f"{multi_video} with more than one video track left as {'they are' if multi_video != 1 else 'it is'}"]
            if multi_video else []) \
+        + ([f"{unknown_audio} with an audio codec unknown to ffmpeg left as {'they are' if unknown_audio != 1 else 'it is'}"]
+           if unknown_audio else []) \
         + ([f"{not_on_disk} converted whose folder could not be written to the disk"]
            if not_on_disk else []) \
         + ([held_says] if children and held_n and not (collect_skip or dups_skip) else []) \
