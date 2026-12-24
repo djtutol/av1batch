@@ -14,7 +14,8 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   The check can miss later metadata or information the decoder does not expose. Never take silence or exit code 0 as proof that everything was preserved.
 - It checks each result (codec, duration, track count, frame count, test decode) before it moves the original to the backup folder.
   It also fails an output whose video track ends early (`output video ends early`), whose source changed its picture size partway (`picture size changes partway`),
-  or whose source had a video stream appear partway, as a TS whose video moves to another PID for a while (`a video stream appears partway`): the original stays where it is.
+  or whose source had a video stream appear partway, as a TS whose video moves to another PID for a while (`a video stream appears partway`), or an audio track
+  that the first look at the file did not list (`an audio track appears partway`): the original stays where it is.
   A check it cannot make fails the file too: ffmpeg's report unreadable, cut short or without a size (`picture size could not be checked`).
   The video end is held to the source's own video end when the source gives it (an MKV or WebM with a `DURATION` tag on its video track, an MP4 or MOV), else to the file's length,
   within the larger of 1 s and 0.5% of the source's length: a TS whose audio goes on after its video by more than that fails (its original stays). Frame counts allow the larger of 1% and two frames.
@@ -208,7 +209,8 @@ Report back in the user's language.
    - each drive's free-space change: `expected` is computed from file sizes, `observed` is measured and includes any other writes. Say "not available" where the log does, and do not add numbers from earlier runs.
 3. With the default backup on the same drive, the drive has less free space after converting; say so plainly.
 4. Then list anything the user should check. Files with a `skip: N video tracks` line were not converted (their originals are untouched).
-   `output video ends early`, `picture size changes partway` and `a video stream appears partway` failures keep the original as it was.
+   `output video ends early`, `picture size changes partway`, `a video stream appears partway` and `an audio track appears partway` failures keep the original as it was.
+   For the audio one, `--retry-failed` gives the same result: offer the copy with sound described in docs/TROUBLESHOOTING.md.
    A `WARNING: cannot write <folder>'s names to the disk` line (exit code 3) means the file was converted and moved, but the drive gave an I/O error: tell the user to check that drive before deleting the original from the backup folder.
    VR originals are kept in `<root>_orig`, or on the archive drive given with `--archive-dir`; the user may want to check playback before deleting them.
    Files with a `note: source pixel format ... is not 4:2:0` line were made 4:2:0 (less colour detail): the note comes after the file's `done:` line (`--try`: after its `output:` line). Their originals are in the backup folder.
