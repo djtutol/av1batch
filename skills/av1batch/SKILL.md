@@ -212,7 +212,10 @@ Report back in the user's language.
 3. With the default backup on the same drive, the drive has less free space after converting; say so plainly.
 4. Then list anything the user should check. Files with a `skip: N video tracks` line were not converted (their originals are untouched).
    `output video ends early`, `picture size changes partway`, `a video stream appears partway` and `an audio track appears partway` failures keep the original as it was.
-   `an audio track appears partway`: the sound is there, and `--retry-failed` gives the same result; offer the copy with sound described in docs/TROUBLESHOOTING.md.
+   `an audio track appears partway`: a track was found that the first look did not list. It may be in the track list only, with no sound in it, so do not say that sound was found.
+   `--retry-failed` gives the same result; offer the copy with sound described in docs/TROUBLESHOOTING.md. When both of its copy commands (`-c copy`, then `-c:v copy -c:a aac`) fail,
+   keep the original and look at the tracks with the ffprobe command there: a track without `nb_read_packets` had no sound packets. Once the user has listened to the original,
+   offer a copy of only the tracks that have packets. If that fails too, or every track has packets, say that av1batch cannot convert this file for now.
    `could not check for audio that appears partway`: not known, so do not say that sound was found. Give the reason in the line, check the drive, try `--retry-failed` once,
    then look at the file's tracks (the ffprobe command in docs/TROUBLESHOOTING.md) before offering a copy.
    A `WARNING: cannot write <folder>'s names to the disk` line (exit code 3) means the file was converted and moved, but the drive gave an I/O error: tell the user to check that drive before deleting the original from the backup folder.
