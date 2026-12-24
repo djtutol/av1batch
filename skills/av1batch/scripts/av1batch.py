@@ -1437,10 +1437,11 @@ FRAMES = {}
 # str(log) -> what ffmpeg's report (FFREPORT, run_ffmpeg) says of the last run written to that log: a dict with "sizes",
 # {"<file>:<stream>": [(w, h), ...]}, the sizes ffmpeg set each video filter graph input up for, in order, and "ended",
 # the streams ("<file>:<stream>") of the summary ffmpeg writes of each video stream it read once it is done (REPORT_END):
-# a report that has it for a stream was written and read to its end; and "new", the index of each video stream the
-# demuxer found only partway through (REPORT_NEW_VIDEO); or a str, why it could not be read. ffmpeg sets the graph up
-# from the first frame and, when a later frame has another size, sets it up again and scales every frame to the first
-# size: a source that goes from 720x480 to 1920x1080 partway becomes 720x480 throughout
+# a report that has it for a stream was written and read to its end; and "new", (type, index, byte position) of
+# each stream the demuxer found only partway through (REPORT_NEW), the position None when not given; or a str, why it
+# could not be read. ffmpeg sets the graph up from the first frame and, when a later frame has another size, sets it
+# up again and scales every frame to the first size: a source that goes from 720x480 to 1920x1080 partway becomes
+# 720x480 throughout
 FRAME_SIZES = {}
 # a line of the report that gives a size: the filter graph's input as it is set up (verbose; ffmpeg 6.1 numbers the
 # graph from 0, 7.0 and later write -1). Only at the start of a line: text from the source (a title, a comment) is
@@ -1448,9 +1449,11 @@ FRAME_SIZES = {}
 REPORT_SIZE = re.compile(r"\[graph -?\d+ input from stream (\d+:\d+) @ [0-9A-Fa-fx]+\] w:(\d+) h:(\d+) pixfmt:")
 # the summary of an input video stream ffmpeg writes to the report once it is done (verbose; 6.1 to 9.1 alike)
 REPORT_END = re.compile(r"\[in#(\d+)/[^\]]*\] +Input stream #\d+:(\d+) \(video\): \d+ packets read .*\d+ frames decoded")
-# a video stream the demuxer finds only partway through the file (warning; 6.1 to 9.1 write "with index N", older ones
-# "0:N"): a TS whose video moves to another PID for a while (PMT change), whose frames there the output leaves out
-REPORT_NEW_VIDEO = re.compile(r"\[[^\]]* @ [0-9A-Fa-fx]+\] New video stream (?:with index (\d+)|\d+:(\d+))")
+# a stream the demuxer finds only partway through the file (warning; 6.1 to 9.1 write "with index N", older ones "0:N"):
+# a TS whose video moves to another PID for a while (PMT change), or whose audio starts late. It is written at the first
+# packet of the stream, and only when the index is above every index known or told before
+REPORT_NEW = re.compile(r"\[[^\]]* @ [0-9A-Fa-fx]+\] New (\S+) stream (?:with index (\d+)|\d+:(\d+))"
+                        r"(?: at pos:(\d+))?")
 STATS_END = re.compile(r"frame=\s*\d+ .*\bLsize=")  # ffmpeg's final statistics line on stderr (not one on the way)
 REPORT_LEVEL = 40  # verbose: the level of the graph-input line above
 REPORT_NAME = "ffreport.log"  # in a temp folder of its own (run_ffmpeg): an ASCII name, as FFREPORT wants
@@ -1463,9 +1466,10 @@ def read_report(path):
     sizes, ended, new = {}, set(), []
     with open(path, encoding="utf-8", errors="replace", newline="") as f:
         for line in f:
-            m = REPORT_NEW_VIDEO.match(line)
+            m = REPORT_NEW.match(line)
             if m:
-                new.append(m.group(1) or m.group(2))
+                kind, index, old_index, pos = m.groups()
+                new.append((kind, int(index or old_index), int(pos) if pos else None))
             m = REPORT_SIZE.match(line)
             if m:
                 sizes.setdefault(m.group(1), []).append((int(m.group(2)), int(m.group(3))))
@@ -1476,10 +1480,78 @@ def read_report(path):
 
 
 def new_video_problem(new):
-    """Why a run whose report found the video streams new (indexes) only partway through is not taken, or None."""
-    return new and (f"a video stream appears partway (ffmpeg: New video stream, index {', '.join(new)}): the video may "
-                    "move to another stream for a while (a TS whose video PID changes), and the output would leave "
-                    "those frames out")
+    """Why a run whose report found the streams new only partway through is not taken: one is video; or None."""
+    found = ", ".join(str(index) for kind, index, *_ in new or () if kind == "video")
+    return found and (f"a video stream appears partway (ffmpeg: New video stream, index {found}): the video may "
+                      "move to another stream for a while (a TS whose video PID changes), and the output would leave "
+                      "those frames out") or None
+
+
+# how the reasons of late_audio_problem start: audio found, and not known (they are counted apart)
+LATE_AUDIO = "an audio track appears partway"
+LATE_UNCHECKED = "could not check for audio that appears partway"
+LATE_AUDIO_WHY = ("the first look at the file did not list it, and the output would leave its sound out (see "
+                  "docs/TROUBLESHOOTING.md)")
+# ts_streams_at's -probesize. ffprobe counts what the packets hold, not the bytes of the file: it reads somewhat more,
+# and far more of a TS filled up with empty packets (52 MB seen)
+TS_LOOK = 7_000_000
+TS_LOOK_BEFORE = 2_000_000  # bytes before the place looked at: the stream list (PMT) comes before the packets
+
+
+def ts_streams_at(path, start):
+    """The streams ffprobe lists in the TS at path from byte start on (seeking, not reading what comes before). Raises
+    OSError, subprocess.SubprocessError or ValueError when they cannot be read, or there are none. A stream's index
+    there is not its index in the file: its PID (id) is."""
+    r = subprocess.run([FFPROBE, "-v", "quiet", "-threads", "4", "-f", "mpegts", "-skip_initial_bytes", str(start),
+                        "-probesize", str(TS_LOOK), "-analyzeduration", "600000000", "-show_entries",
+                        "stream=id,codec_type", "-of", "json", str(path)],
+                       capture_output=True, timeout=PROBE_TIMEOUT, **TEXT)
+    if r.returncode:
+        raise ValueError(f"ffprobe rc={r.returncode}")
+    found = json.loads(r.stdout)
+    streams = found.get("streams") if isinstance(found, dict) else None
+    if not streams:
+        raise ValueError("ffprobe lists no streams there")
+    return streams
+
+
+def late_audio_problem(log, info, src):
+    """Why the last encode written to log is not taken, or None: the source src has audio that its probe info does not
+    list, as it starts after what ffprobe reads to list the streams (#97), so the output has no sound from it; or that
+    cannot be told. ffmpeg's report of the encode, which read the whole source, tells of each new stream (FRAME_SIZES,
+    "new"), but in a TS, which lists streams before their packets, not of one with a lower index than a stream that
+    spoke before it: the streams of the source there are then looked at (ts_streams_at). Not found: audio that takes
+    over the PID of a data stream (#100), which is no new stream."""
+    rec = FRAME_SIZES.get(str(log))
+    new = rec.get("new") or [] if isinstance(rec, dict) else []
+    for kind, index, pos in new:
+        if kind == "audio":
+            at = f", at byte {pos:,}" if pos is not None else ""
+            return f"{LATE_AUDIO} (ffmpeg: New audio stream, index {index}{at}): {LATE_AUDIO_WHY}"
+    if (info.get("format") or {}).get("format_name") != "mpegts":
+        return None
+    listed = {s.get("id") for s in info["streams"]}
+    expected = len(info["streams"])
+    for kind, index, pos in new:
+        if index > expected:  # the streams from expected to index - 1 are not told of, nor will be
+            if pos is None:
+                raise ValueError("ffmpeg gives no place for a new stream")
+            audio = [str(s.get("id")) for s in ts_streams_at(src, max(0, pos - TS_LOOK_BEFORE))
+                     if s.get("codec_type") == "audio" and s.get("id") not in listed]
+            if audio:
+                return f"{LATE_AUDIO} (PID {', '.join(audio)}, somewhere near byte {pos:,}): {LATE_AUDIO_WHY}"
+        expected = max(expected, index + 1)
+    return None
+
+
+def late_audio_check(log, info, src):
+    """late_audio_problem, but an error in it is a reason too: what is not known is not taken, and the caller then
+    removes the output and records the failure as for any other."""
+    try:
+        return late_audio_problem(log, info, src)
+    except Exception as e:
+        return (f"{LATE_UNCHECKED} ({type(e).__name__}: {' '.join(str(e).split())[:200]}): the output may leave sound out (see "
+                "docs/TROUBLESHOOTING.md)")
 
 
 def report_problem(log, vindex):
@@ -1491,8 +1563,9 @@ def report_problem(log, vindex):
         return f"{NO_SIZE_CHECK}: ffmpeg wrote no report"
     if isinstance(rec, str):
         return f"{NO_SIZE_CHECK}: {rec}"
-    if new_video_problem(rec.get("new")):
-        return new_video_problem(rec["new"])
+    problem = new_video_problem(rec.get("new"))
+    if problem:
+        return problem
     if f"0:{vindex}" not in rec["ended"]:
         return f"{NO_SIZE_CHECK}: ffmpeg's report ends before its summary of video stream {vindex} (cut short)"
     sizes = list(dict.fromkeys(rec["sizes"].get(f"0:{vindex}") or []))
@@ -1592,11 +1665,12 @@ def frames_problem(src_frames, tmp, oindex, what="src"):
     return None
 
 
-def check_output(args, info, vs, tmp, log=None, delete=False, changes=None):
+def check_output(args, info, vs, tmp, log=None, delete=False, changes=None, src=None):
     """Why the encoded tmp does not match the source, or None if it does. log: the encode's log, whose run_ffmpeg
-    record says whether a video stream appeared or the picture size changed during the encode (report_problem). delete: the original is to be
-    deleted or replaced after: a check that cannot be made (where the output's video ends) fails the output then, and
-    is only noted otherwise (the original stays in the backup folder)."""
+    record says whether a video stream appeared or the picture size changed during the encode (report_problem), and,
+    with src, the source, whether audio did (late_audio_check). delete: the original is to be deleted or replaced
+    after: a check that cannot be made (where the output's video ends) fails the output then, and is only noted
+    otherwise (the original stays in the backup folder)."""
     oinfo = probe(tmp)
     ovs = main_video(oinfo) if oinfo else None
     d_src, d_out = duration(info, vs), duration(oinfo, ovs) if ovs else None
@@ -1614,6 +1688,8 @@ def check_output(args, info, vs, tmp, log=None, delete=False, changes=None):
         problem = "output has no AV1 video"
     elif log is not None and report_problem(log, vs["index"]):
         problem = report_problem(log, vs["index"])
+    elif log is not None and src is not None and (late := late_audio_check(log, info, src)):
+        problem = late
     elif len(video_streams(oinfo)) != len(video_streams(info)):
         problem = f"video stream count differs src={len(video_streams(info))} out={len(video_streams(oinfo))}"
     elif d_src and (not d_out or abs(d_out - d_src) > tol):
@@ -1746,7 +1822,7 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
     secs = time.time() - t0
     try:
         problem = (f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists()
-                   else check_output(args, info, vs, tmp, log, changes=changes))
+                   else check_output(args, info, vs, tmp, log, changes=changes, src=src))
     except KeyboardInterrupt:  # during the output check (test decode, frame count)
         tmp.unlink(missing_ok=True)
         final.unlink(missing_ok=True)
@@ -4158,6 +4234,8 @@ def main():
     changes_by_file = {}
     multi_video = 0  # this run's files left as they are for more than one video track
     unknown_audio = 0  # this run's files left as they are for an audio codec ffmpeg does not know
+    late_audio = 0  # this run's files that failed for audio that appears partway (late_audio_check)
+    late_unchecked = 0  # and those for which that could not be told
     source_errors_done = 0  # this run's files converted from a source that gave errors while it was read
     unchecked_done = 0  # this run's files converted whose encode could not be checked for such errors
     not_on_disk = 0  # this run's files converted whose folder's names could not be written to the disk (I/O error)
@@ -4306,7 +4384,7 @@ def main():
         out_size = written[2] if written else 0
         try:
             compared = []
-            problem = check_output(file_args, info, vs, tmp, used_log, delete, compared)
+            problem = check_output(file_args, info, vs, tmp, used_log, delete, compared, src)
             if compared:
                 changes_by_file[rel] = changes + compared
                 show_changes(rel, compared)
@@ -4318,6 +4396,10 @@ def main():
         if problem:
             discard(tmp)
             say(f"    FAIL verify: {problem}")
+            if problem.startswith((LATE_AUDIO, LATE_UNCHECKED)):
+                changes_by_file[rel] = [f"not converted: {problem}"]
+                late_audio += problem.startswith(LATE_AUDIO)
+                late_unchecked += problem.startswith(LATE_UNCHECKED)
             outcome(rel, "fail", size, out_size, secs, problem)
             continue
 
@@ -4542,6 +4624,10 @@ def main():
            if multi_video else []) \
         + ([f"{unknown_audio} with an audio codec unknown to ffmpeg left as {'they are' if unknown_audio != 1 else 'it is'}"]
            if unknown_audio else []) \
+        + ([f"{late_audio} with audio that appears partway left as {'they are' if late_audio != 1 else 'it is'}"]
+           if late_audio else []) \
+        + ([f"{late_unchecked} not checked for audio that appears partway left as "
+            f"{'they are' if late_unchecked != 1 else 'it is'}"] if late_unchecked else []) \
         + ([f"{not_on_disk} converted whose folder could not be written to the disk"]
            if not_on_disk else []) \
         + ([held_says] if children and held_n and not (collect_skip or dups_skip) else []) \

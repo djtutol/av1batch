@@ -10,6 +10,8 @@
 | `Checking interrupted backup` | 복사 실패나 Ctrl+C 뒤에 원본과 사본을 확인 중입니다. 큰 파일은 오래 걸릴 수 있으니 기다리세요. 중단하면 같은 명령을 다시 실행하고, 표시된 `.av1partial-*`가 남았다면 [온전한 백업을 확인한 뒤에만](ORIGINALS.md#백업-이동이-끊겼을-때) 지우세요. |
 | `Stopped at ... moving.json` 또는 `move not settled` | [백업 이동이 끊겼을 때](ORIGINALS.md#백업-이동이-끊겼을-때)를 보고 `Source`와 `Backup`을 각각 확인. MKV의 원본 자리는 AV1 변환본이고 백업이 유일한 원본일 수 있으므로 두 파일과 기록 모두 삭제 금지. 드라이브 연결과 읽기 권한부터 확인. 두 자리가 비었다면 직접 옮겼던 원본을 변경 없이 되돌리고 재실행 |
 | `skip: ffmpeg does not know the codec of audio track ...` | 쓰는 ffmpeg가 그 오디오의 코덱을 몰라 MKV에 담을 수 없습니다. 인코더를 바꿔도 같으므로 변환하지 않고 원본을 그대로 둡니다. 0.5.1까지는 재시도 뒤 `Could not write header`로 실패했습니다. 그 오디오를 읽는 다른 프로그램으로 소리를 WAV 등으로 꺼낼 수 있으면, 원본의 영상과 합친 사본을 만들어 변환하세요: `ffmpeg -fflags +genpts -i 원본.avi -i 소리.wav -map 0:v -map 1:a -c:v copy -c:a aac 사본.mkv`. 이 명령은 영상과 새 소리만 담으므로, 원본의 다른 오디오(정상인 것도), 자막, 첨부는 사본에 들어가지 않습니다. 그 소리가 필요 없으면 직접 뺀 사본을 만들 수 있습니다: `ffmpeg -fflags +genpts -i 원본.avi -map 0 -map -0:1 -c copy 사본.mkv`(`-0:1`의 1은 안내에 나온 `stream` 번호). 안내에 트랙이 여럿 나오면 번호마다 되풀이하세요(예: `-map -0:1 -map -0:2`). 하나라도 남으면 `Could not write header`로 실패합니다. 원본은 지우지 마세요. ffmpeg가 나중에 이 코덱을 읽게 되면 다시 실행할 때 변환합니다. 전에 실패로 기록된 파일은 `--retry-failed`를 붙여야 다시 확인합니다. |
+| `an audio track appears partway` | 처음 조사에 없던 오디오 트랙이 파일 중간에 나타났습니다. 그대로 변환하면 그 소리가 빠질 수 있습니다. 트랙 목록에만 있고 실제 소리는 없는 오디오도 이렇게 실패할 수 있습니다. 변환본은 지우고 원본을 제자리에 그대로 둡니다. 인코더를 바꾸거나 `--retry-failed`로 다시 해도 원본이 같으면 결과도 같습니다. [소리를 담은 사본](#소리가-중간에-나타나는-파일)을 만들어 변환하세요. |
+| `could not check for audio that appears partway` | 소리가 있다는 뜻이 아니라, 중간에 새 오디오가 있는지 확인하지 못했다는 뜻입니다. 괄호 안에 이유가 있습니다. 변환본은 지우고 원본을 제자리에 그대로 둡니다. 드라이브 연결과 읽기 권한을 확인하고 `--retry-failed`로 다시 해 보세요. 그래도 같으면 [트랙 구성을 먼저 확인](#트랙-구성-확인하기)하세요. |
 | 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |
 | `... is too old: av1batch needs ffmpeg 6.1 or newer` | 쓰는 ffmpeg 가 6.1 미만이라 모든 변환이 쓰는 `-enc_time_base:v demux` 를 받지 않음(전에는 인코더 확인은 통과하고 파일마다 `Invalid time base: demux` 로 실패). Windows 는 `winget install -e --id Gyan.FFmpeg`, Linux·WSL 은 BtbN 빌드를 받고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정. HDR 원본은 7.1 이상 |
 | `No usable AV1 encoder` | NVENC·SVT 모두 시험 인코딩 실패. 출력의 이유를 보고 `Fix:` 를 따름: libsvtav1 이 든 ffmpeg(Gyan full, BtbN)를 설치하고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정 |
@@ -25,3 +27,61 @@
 | Windows 에서 파일명이 `?` 로 보이거나 출력 오류 | `$env:PYTHONUTF8 = 1` 설정 후 실행 |
 | 테스트 클립이 길이·프레임 수 검증에서 실패 | `-ss` + `-c copy` 로 잘라낸 클립은 앞부분 프리롤 프레임 때문에 오탐. 처음부터 자르거나 `testsrc2` 등으로 만든 클립 사용 |
 | Windows 에서 `ffmpeg.exe` 가 실행되지 않음 | 스마트 앱 컨트롤이 서명 없는 실행 파일을 막는 경우. WSL 에서 Linux 빌드 사용 |
+
+## 소리가 중간에 나타나는 파일
+
+`an audio track appears partway`로 실패한 파일은 앞부분을 더 많이 읽게 해서, 소리가 든 사본을 먼저 만듭니다.
+
+```
+ffmpeg -probesize 50M -analyzeduration 36000M -fflags +genpts -i 원본.ts -map 0:v -map 0:a -c copy 사본.mkv
+```
+
+- `-probesize`는 안내에 나온 바이트 위치보다 크게 적으세요. `at byte 9,242,456`이면 약 9.2 MB이므로 `50M`(50 MB)이면 넉넉합니다. 그만큼 메모리도 씁니다.
+- `somewhere near byte ...`는 대략의 위치입니다. 소리는 그보다 뒤에서 시작할 수 있으니, 명령이 오디오를 찾지 못하면 `-probesize`를 두 배씩 늘려 보세요.
+- 명령이 오류로 끝나면 그 사본은 지우고, `-c copy`를 `-c:v copy -c:a aac`로 바꿔 다시 해 보세요. 그래도 오류가 나면 [두 사본 명령이 모두 실패할 때](#두-사본-명령이-모두-실패할-때)를 보세요.
+- 사본을 재생해 소리가 나는지 확인한 뒤 `--try`나 폴더 변환으로 변환하세요. 자막과 데이터 트랙은 사본에 들어가지 않으니 원본은 남겨 두세요.
+
+### 트랙 구성 확인하기
+
+앞부분을 더 많이 읽어 오디오 트랙을 찾고, 트랙마다 소리 패킷을 세는 명령입니다. 파일을 바꾸지 않습니다. 패킷을 세느라 파일 전체를 읽으므로 큰 파일은 오래 걸릴 수 있습니다. 소리가 늦게 나올 것 같으면 `-probesize`를 늘리세요.
+
+```
+ffprobe -v error -probesize 200M -analyzeduration 36000M -count_packets -select_streams a -show_entries stream=index,id,codec_type,codec_name,nb_read_packets -of json 원본.ts
+```
+
+맨 바깥의 `streams`만 보세요. 오디오 트랙이 한 번씩 나옵니다. ffmpeg 6.1.1처럼 `programs`도 나오는 버전에서는 그 안에 같은 트랙이 한 번 더 나오니 세지 마세요.
+
+- `nb_read_packets`에 숫자가 있으면 소리 패킷이 있는 트랙입니다. 이런 트랙이 처음부터 들리던 소리보다 많으면 위의 방법으로 사본을 만드세요.
+- `nb_read_packets`가 없으면 트랙 목록에는 있지만 소리 패킷을 찾지 못한 트랙입니다.
+- `streams`가 비어 있으면 오디오를 찾지 못한 것이고, 위의 사본 명령은 `matches no streams`로 끝납니다. 원본을 재생해 소리가 있는지 확인하세요.
+
+이 명령에도 나오지 않는 소리가 있을 수 있습니다. 데이터 트랙의 PID를 이어 쓴 소리([#100](https://github.com/djtutol/av1batch/issues/100))가 그렇습니다. 원본을 재생해 함께 확인하세요.
+
+### 두 사본 명령이 모두 실패할 때
+
+트랙 목록에만 있고 실제 소리는 없는 오디오가 섞여 있으면 `-c copy`와 `-c:a aac`가 모두 오류로 끝날 수 있습니다. 실패한 사본만 지우고 원본은 그대로 둔 채, 위의 명령으로 트랙 구성을 확인하세요.
+
+- **`nb_read_packets`가 없는 트랙이 있으면**: 원본을 재생해 빠질 소리가 없는지 확인한 뒤, 숫자가 있는 트랙만 골라 사본을 만드세요. `0:1`의 1은 그 트랙의 `index`이고, 트랙이 여럿이면 `-map 0:1 -map 0:2`처럼 이어 적습니다. 숫자가 있는 트랙이 하나도 없으면 `-map 0:1`을 빼세요. 이때 사본에는 소리가 없습니다. `-probesize`는 트랙을 확인할 때와 같은 값을 쓰세요.
+
+  ```
+  ffmpeg -probesize 200M -analyzeduration 36000M -fflags +genpts -i 원본.ts -map 0:v -map 0:1 -c copy 사본.mkv
+  ```
+
+  사본의 소리를 원본과 비교한 뒤 변환하세요.
+- **모든 트랙에 숫자가 있거나 이 명령도 실패하면**: 지금은 av1batch로 이 파일을 변환할 방법이 없습니다. 원본을 그대로 두세요. `--retry-failed`나 다른 인코더로도 결과가 같습니다.
+
+## 0.5.1까지 변환한 파일 확인하기
+
+0.5.1까지 변환한 파일 중에는, 첫 조사에서 놓친 소리가 빠졌는데도 성공(`done`)으로 기록된 것이 있을 수 있습니다. 새 버전도 이미 `done`인 파일은 다시 보지 않습니다. 원본은 `<폴더>_orig`에 남아 있으니(직접 지우거나 옮기지 않았다면) `_orig`를 비우기 전에 확인하세요.
+
+아래 PowerShell 명령은 파일을 읽기만 하고, 중간에 새 오디오가 나타나는 원본의 경로를 보여 줍니다. 파일 전체를 읽으므로 많으면 오래 걸립니다.
+
+```powershell
+Get-ChildItem 'D:\Videos_orig' -Recurse -Include *.ts,*.m2ts,*.mpg,*.mpeg,*.flv | Where-Object {
+  ffmpeg -hide_banner -nostdin -v warning -i $_.FullName -map 0:v:0 -c copy -f null - 2>&1 | Select-String 'New audio stream'
+} | ForEach-Object { $_.FullName }
+```
+
+나온 파일은 원본으로 [소리가 든 사본](#소리가-중간에-나타나는-파일)을 만들어 변환하세요.
+
+**목록에 없다고 소리가 모두 남았다는 뜻은 아닙니다.** 다른 트랙보다 늦게 나와 가려진 소리와, 데이터 트랙의 PID를 이어 쓴 소리([#100](https://github.com/djtutol/av1batch/issues/100))는 이 명령에 나오지 않습니다. 원본을 지우기 전에 변환본을 재생해 소리를 원본과 비교하세요.
