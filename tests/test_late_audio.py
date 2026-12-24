@@ -212,8 +212,9 @@ class FolderRun(Run):
 
     def test_an_error_nobody_expected(self):
         """PR #99 review, 4: an error in this check ended the run, with the temp output left and no state row."""
-        with mock.patch.object(av1batch, "ts_streams_at", side_effect=RuntimeError("the drive went away")):
+        with mock.patch.object(av1batch, "ts_streams_at", side_effect=RuntimeError("the drive\n\twent away")):
             self.unchecked(None, "the drive went away")
+        self.assertEqual([len(r) for r in state_rows(self.root)], [7])  # one row, whatever the error says
 
 
 def make(*args):

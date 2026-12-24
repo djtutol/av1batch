@@ -1550,7 +1550,7 @@ def late_audio_check(log, info, src):
     try:
         return late_audio_problem(log, info, src)
     except Exception as e:
-        return (f"{LATE_UNCHECKED} ({type(e).__name__}: {str(e)[:200]}): the output may leave sound out (see "
+        return (f"{LATE_UNCHECKED} ({type(e).__name__}: {' '.join(str(e).split())[:200]}): the output may leave sound out (see "
                 "docs/TROUBLESHOOTING.md)")
 
 
