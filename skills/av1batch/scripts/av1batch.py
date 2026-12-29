@@ -1336,6 +1336,12 @@ def build_cmd(args, src, tmp, info, vs, sample_at=None, covers=(), strict=False)
         return cmd + ["-an", "-sn", "-f", "matroska", "-"]
     cmd += ["-c:a", "copy", "-c:s", "copy"]
     subs = [s for s in info["streams"] if s.get("codec_type") == "subtitle"]
+    audio = [s for s in info["streams"] if s.get("codec_type") == "audio"]
+    # With multiple tracks and no default, ffmpeg otherwise promotes the first (possibly a commentary).
+    # Explicitly leave its default flag off, retaining other flags such as forced or hearing_impaired.
+    for spec, tracks in (("a", audio), ("s", subs)):
+        if len(tracks) > 1 and all(s.get("disposition", {}).get("default") == 0 for s in tracks):
+            cmd += [f"-disposition:{spec}:0", "-default"]
     for i, s in enumerate(subs):
         if s.get("codec_name") == "mov_text":  # MKV cannot hold mov_text
             cmd += [f"-c:s:{i}", "srt"]

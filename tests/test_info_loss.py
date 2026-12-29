@@ -341,6 +341,26 @@ class RealNotices(Tmp):
             copied = av1batch.probe(self.output(path))["chapters"]
             self.assertEqual([c["tags"]["title"] for c in copied], ["A", "B"])
 
+    def test_copy_keeps_audio_and_subtitle_defaults_unset(self):
+        def flags(path):
+            return [(s["codec_type"], {k for k, v in s["disposition"].items() if v})
+                    for s in av1batch.probe(path)["streams"] if s["codec_type"] in ("audio", "subtitle")]
+
+        sub = self.write(self.tmp / "line.srt", b"1\n00:00:00,000 --> 00:00:00,800\nLine\n\n")
+        for second in ("0", "default"):
+            with self.subTest(second=second):
+                path = self.clip(f"tracks-{second}.mkv", "testsrc2=s=160x96:r=12:d=1",
+                                 "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=1", "-i", sub,
+                                 "-map", "0:v", "-map", "1:a", "-map", "1:a", "-map", "2:s", "-map", "2:s",
+                                 "-c:v", "libx264", "-c:a", "aac", "-c:s", "srt",
+                                 "-disposition:a:0", "comment", "-disposition:a:1", second,
+                                 "-disposition:s:0", "forced", "-disposition:s:1", "0")
+                before = flags(path)
+                self.assertEqual([i for i, (_, f) in enumerate(before) if "default" in f],
+                                 [] if second == "0" else [1])
+                self.trial(path)
+                self.assertEqual(flags(self.output(path)), before)
+
     def test_captions_in_video_frames(self):
         src = self.clip("video.h264", "testsrc2=s=320x240:d=0.5", "-c:v", "libx264")
         path = self.tmp / "cc.h264"
