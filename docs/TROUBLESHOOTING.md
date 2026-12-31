@@ -11,7 +11,8 @@
 | `Stopped at ... moving.json` 또는 `move not settled` | [백업 이동이 끊겼을 때](ORIGINALS.md#백업-이동이-끊겼을-때)를 보고 `Source`와 `Backup`을 각각 확인. MKV의 원본 자리는 AV1 변환본이고 백업이 유일한 원본일 수 있으므로 두 파일과 기록 모두 삭제 금지. 드라이브 연결과 읽기 권한부터 확인. 두 자리가 비었다면 직접 옮겼던 원본을 변경 없이 되돌리고 재실행 |
 | `skip: ffmpeg does not know the codec of audio track ...` | 쓰는 ffmpeg가 그 오디오의 코덱을 몰라 MKV에 담을 수 없습니다. 인코더를 바꿔도 같으므로 변환하지 않고 원본을 그대로 둡니다. 0.5.1까지는 재시도 뒤 `Could not write header`로 실패했습니다. 그 오디오를 읽는 다른 프로그램으로 소리를 WAV 등으로 꺼낼 수 있으면, 원본의 영상과 합친 사본을 만들어 변환하세요: `ffmpeg -fflags +genpts -i 원본.avi -i 소리.wav -map 0:v -map 1:a -c:v copy -c:a aac 사본.mkv`. 이 명령은 영상과 새 소리만 담으므로, 원본의 다른 오디오(정상인 것도), 자막, 첨부는 사본에 들어가지 않습니다. 그 소리가 필요 없으면 직접 뺀 사본을 만들 수 있습니다: `ffmpeg -fflags +genpts -i 원본.avi -map 0 -map -0:1 -c copy 사본.mkv`(`-0:1`의 1은 안내에 나온 `stream` 번호). 안내에 트랙이 여럿 나오면 번호마다 되풀이하세요(예: `-map -0:1 -map -0:2`). 하나라도 남으면 `Could not write header`로 실패합니다. 원본은 지우지 마세요. ffmpeg가 나중에 이 코덱을 읽게 되면 다시 실행할 때 변환합니다. 전에 실패로 기록된 파일은 `--retry-failed`를 붙여야 다시 확인합니다. |
 | `an audio track appears partway` | 처음 조사에 없던 오디오 트랙이 파일 중간에 나타났습니다. 그대로 변환하면 그 소리가 빠집니다. 변환본은 지우고 원본을 제자리에 그대로 둡니다. 인코더를 바꾸거나 `--retry-failed`로 다시 해도 원본이 같으면 결과도 같습니다. [소리를 담은 사본](#소리가-중간에-나타나는-파일)을 만들어 변환하세요. |
-| `could not check for audio that appears partway` | 소리가 있다는 뜻이 아니라, 중간에 새 오디오가 있는지 확인하지 못했다는 뜻입니다. 괄호 안에 이유가 있습니다. 변환본은 지우고 원본을 제자리에 그대로 둡니다. `scrambled`가 있으면 암호화된 소리라 다시 해도 같습니다. 그 밖에는 드라이브 연결과 읽기 권한을 확인하고 `--retry-failed`로 다시 해 보세요. 그래도 같으면 [트랙 구성을 먼저 확인](#트랙-구성-확인하기)하세요. |
+| `data that looks like audio appears partway` | 트랙 목록에 코덱이 적혀 있지 않은 트랙에서 오디오 프레임처럼 보이는 데이터를 찾았습니다. 소리인지는 확실하지 않습니다. 변환본은 지우고 원본을 제자리에 그대로 둡니다. 원본을 재생해 그 부분에 빠질 소리가 있는지 먼저 확인하세요. 소리가 있으면 [소리를 담은 사본](#소리가-중간에-나타나는-파일)을 만들어 변환하세요. 소리가 아니면 `ffmpeg -fflags +genpts -i 원본.ts -map 0:v -map "0:a?" -c copy 사본.mkv`로 데이터 트랙을 뺀 사본을 만들어 변환할 수 있습니다. 이 사본에는 자막도 들어가지 않으니 원본은 남겨 두세요. |
+| `could not check for audio that appears partway` | 소리가 있다는 뜻이 아니라, 중간에 새 오디오가 있는지 확인하지 못했다는 뜻입니다. 괄호 안에 이유가 있습니다. 변환본은 지우고 원본을 제자리에 그대로 둡니다. `scrambled`가 있으면 암호화된 소리이고, `cut off`나 `damaged`가 있으면 그 위치의 소리 패킷이 끊기거나 손상돼 소리가 있는지 알 수 없는 것이라, 다시 해도 같습니다. 그 밖에는 드라이브 연결과 읽기 권한을 확인하고 `--retry-failed`로 다시 해 보세요. 그래도 같으면 [트랙 구성을 먼저 확인](#트랙-구성-확인하기)하세요. |
 | 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |
 | `... is too old: av1batch needs ffmpeg 6.1 or newer` | 쓰는 ffmpeg 가 6.1 미만이라 모든 변환이 쓰는 `-enc_time_base:v demux` 를 받지 않음(전에는 인코더 확인은 통과하고 파일마다 `Invalid time base: demux` 로 실패). Windows 는 `winget install -e --id Gyan.FFmpeg`, Linux·WSL 은 BtbN 빌드를 받고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정. HDR 원본은 7.1 이상 |
 | `No usable AV1 encoder` | NVENC·SVT 모두 시험 인코딩 실패. 출력의 이유를 보고 `Fix:` 를 따름: libsvtav1 이 든 ffmpeg(Gyan full, BtbN)를 설치하고 PATH 에 없으면 `AV1BATCH_FFDIR` 지정 |
@@ -45,6 +46,8 @@ ffmpeg -probesize 50M -analyzeduration 36000M -fflags +genpts -i 원본.ts -map 
 - 사본을 재생해 소리가 나는지 확인한 뒤 `--try`나 폴더 변환으로 변환하세요. 자막과 데이터 트랙은 사본에 들어가지 않으니 원본은 남겨 두세요.
 
 ### `PID 0x101, AAC, from byte ...`처럼 나올 때
+
+`data that looks like audio`로 시작하는 안내와 `looks like AAC`는 추정이므로, 원본을 재생해 소리가 있는지 먼저 확인하세요.
 
 데이터 트랙이 쓰던 PID를 이어 쓴 소리 등은 앞부분을 더 읽어도 나오지 않을 수 있습니다. 안내에 나온 바이트 위치부터 소리를 따로 읽어 영상과 합칩니다. `from byte 9,190,944`이면 쉼표를 빼고 두 번째 입력 앞에 적습니다.
 
@@ -90,7 +93,7 @@ ffprobe -v error -probesize 200M -analyzeduration 36000M -count_packets -select_
 
 0.5.2까지 변환한 파일 중에는 중간에 나타난 소리가 빠졌는데도 성공(`done`)으로 기록된 것이 있을 수 있습니다. 새 버전도 이미 `done`인 파일은 다시 보지 않습니다. 원본은 `<폴더>_orig`에 남아 있으니(직접 지우거나 옮기지 않았다면) `_orig`를 비우기 전에 확인하세요.
 
-**0.5.2로 변환한 파일**은 데이터나 자막 트랙이 있는 TS·M2TS만 보면 됩니다. 아래 두 번째 명령부터 하세요.
+**0.5.2로 변환한 파일**은 데이터나 자막 트랙이 있는 TS·M2TS를 먼저 보세요. 아래 두 번째 명령부터 하세요.
 
 **0.5.1까지 변환한 파일**은 두 명령을 모두 씁니다.
 
@@ -112,6 +115,6 @@ Get-ChildItem 'D:\Videos_orig' -Recurse -Include *.ts,*.m2ts | Where-Object {
 } | ForEach-Object { $_.FullName }
 ```
 
-나온 파일이 모두 문제인 것은 아닙니다. 원본을 새 버전으로 `--try` 해 보세요(`--preset 12 --encoder svt`를 붙이면 빠릅니다). `an audio track appears partway`로 실패하면 소리가 빠졌던 파일입니다.
+나온 파일이 모두 문제인 것은 아닙니다. 원본을 새 버전으로 `--try` 해 보세요(`--preset 12 --encoder svt`를 붙이면 빠릅니다). `an audio track appears partway`로 실패하면 이전 변환본에 그 소리가 없을 수 있습니다. 이전 변환본의 오디오 트랙을 원본과 비교하세요. `data that looks like audio appears partway`는 소리로 보이는 데이터를 추정한 것이니 원본을 재생해 실제 소리인지 확인하세요.
 
-**목록에 없다고 소리가 모두 남았다는 뜻은 아닙니다.** 원본을 지우기 전에 변환본을 재생해 소리를 원본과 비교하세요.
+**목록에 없거나 `--try`에 성공했다고 소리가 모두 남았다는 뜻은 아닙니다.** 트랙 목록이 오디오라고 알리지 않는 소리는 새 버전도 놓칠 수 있습니다([#108](https://github.com/djtutol/av1batch/issues/108)). 원본을 지우기 전에 변환본을 재생해 소리를 원본과 비교하세요.

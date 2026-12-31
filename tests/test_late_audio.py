@@ -11,6 +11,7 @@ from test_public_review import CONV, FFMPEG, NEEDS_REAL, NEW_91, ONE_SIZE, REAL,
 from test_release_usability import Run
 
 APPEARS = "an audio track appears partway"
+LOOKS = "data that looks like audio appears partway"
 UNCHECKED = "could not check for audio that appears partway"
 # the lines ffmpeg 6.1.1 and n9.1 write to the report for the same file
 AUDIO_61 = "[in#0/mpegts @ 0000018009b8ad40] New audio stream with index 1 at pos:9242456 and DTS:13.3768s\n"
@@ -54,22 +55,48 @@ def pes(data, stream_id=0xBD, length=None):
         + b"\x21\0\1\0\1" + data
 
 
+def adts(n, fill=b"a"):
+    """An AAC frame of n bytes, as the other makers of frames below."""
+    return (struct.pack(">I", 0xFFF15080 | n >> 11) + bytes([n >> 3 & 255, (n & 7) << 5 | 0x1F, 0xFC])).ljust(n, fill)
+
+
+# the first frames of a PES packet of each codec, all with a length their header says
+FRAMES = {"AAC": (adts(371), adts(300)), "AAC, LATM": (b"\x56\xe1\x20" + bytes(0x120), b"\x56\xe0\x40" + bytes(0x40)),
+          "AC-3": (b"\x0b\x77\1\2\x14\x40".ljust(768, b"c"),) * 2, "AC-3, 44.1": (b"\x0b\x77\1\2\x55\x40".ljust(836, b"c"),) * 2,
+          "AC-3, E": (b"\x0b\x77\0\xff\x3f\x80".ljust(512, b"e"), b"\x0b\x77\0\x7f\xff\x80".ljust(256, b"e")),
+          "MPEG audio": (b"\xff\xfd\x84\0".ljust(384, b"m"),) * 2,
+          "MPEG audio, III": (b"\xff\xfb\x90\0".ljust(417, b"m"), b"\xff\xfb\x92\0".ljust(418, b"m")),
+          "MPEG audio, 24": (b"\xff\xf3\x84\0".ljust(192, b"m"),) * 2,
+          "DTS": (b"\x7f\xfe\x80\1\xfc\x3c\x3f\xf0".ljust(1024, b"d"),) * 2,
+          "DTS, HD": (b"\x7f\xfe\x80\1\xfc\x3c\x3f\xf0".ljust(1024, b"d"), b"\x64\x58\x20\x25".ljust(700, b"h"))}
+
+
 class Ts:
     """A TS packet by packet. A section or PES packet that does not fit goes on in further packets of its PID."""
 
     def __init__(self, size=188):
         self.size, self.packets, self.counts = size, [], {}
 
-    def add(self, pid, data, start=True, scrambled=0):
+    def add(self, pid, data, start=True, scrambled=0, first=184, hurt=0):
+        """first: how much of data is in the first packet. hurt: the error bit of the packets."""
         while data:
-            room = 184 - len(data)
+            room = 184 - min(len(data), first)
+            first = 184
             field = b"" if room <= 0 else b"\0" if room == 1 else bytes([room - 1, 0]) + b"\xff" * (room - 2)
             part, data = data[:184 - len(field)], data[184 - len(field):]
             n = self.counts[pid] = (self.counts.get(pid, -1) + 1) % 16
-            head = struct.pack(">BHB", 0x47, start << 14 | pid, scrambled << 6 | (0x30 if field else 0x10) | n)
-            before, after = {188: (b"", b""), 192: (b"\x47\0\0\0", b""), 204: (b"", bytes(16))}[self.size]
-            self.packets.append(before + head + field + part + after)
+            head = struct.pack(">BHB", 0x47, hurt << 15 | start << 14 | pid, scrambled << 6 | (0x30 if field else 0x10) | n)
+            self.packet(head + field + part)
             start = False
+        return self
+
+    def packet(self, data):
+        before, after = {188: (b"", b""), 192: (b"\x47\0\0\0", b""), 204: (b"", bytes(16))}[self.size]
+        self.packets.append(before + data + after)
+
+    def pause(self, pid):
+        """A packet with an adaptation field only: no data, and the counter does not go on."""
+        self.packet(struct.pack(">BHBBB", 0x47, pid, 0x20 | self.counts.get(pid, 0), 183, 0) + b"\xff" * 182)
         return self
 
     def table(self, pid, *sections):
@@ -104,17 +131,18 @@ class WholeTs(Tmp):
     """ts_lost_audio: the audio a TS has on PIDs that are not known, by its track lists and packets."""
 
     def lost(self, ts, known=(), name="src.ts"):
-        """{PID: codec}; with position checked to be that of a packet of that PID."""
+        """{PID: codec}; with position checked to be that of a packet of that PID where something starts."""
         path = self.tmp / name
         path.write_bytes(ts if isinstance(ts, (bytes, bytearray)) else ts.bytes())
         audio = av1batch.ts_lost_audio(path, set(known))
-        for pid, (_, pos) in {**audio.found, **audio.scrambled}.items():
+        for pid, (_, pos, _) in [*audio.found.items(), *audio.unclear.items()]:
             with open(path, "rb") as f:
                 f.seek(pos)
                 head = f.read(3)
-            self.assertEqual((head[0], struct.unpack(">H", head[1:])[0] & 0x1FFF), (0x47, pid))
-        self.scrambled = {pid: kind for pid, (kind, _) in audio.scrambled.items()}
-        return {pid: kind for pid, (kind, _) in audio.found.items()}
+            self.assertEqual((head[0], struct.unpack(">H", head[1:])[0] & 0x5FFF), (0x47, 0x4000 | pid))
+        self.unclear = {pid: (kind, why) for pid, (kind, _, why) in audio.unclear.items()}
+        self.guessed = {pid for pid, (_, _, guess) in audio.found.items() if guess}
+        return {pid: kind for pid, (kind, _, _) in audio.found.items()}
 
     def test_a_pid_that_changes_from_data_to_audio(self):
         ts = Ts().lists((6, 0x101, KLV)).video().data(0x101).lists((0x0F, 0x101)).video().sound(0x101)
@@ -157,25 +185,134 @@ class WholeTs(Tmp):
             self.assertEqual(self.lost(ts), {0x101: codec}, kind)
         self.assertEqual(self.lost(Ts().lists((0x90, 0x101), registered=b"HDMV").sound(0x101, 5, b"x")), {})
 
+    def test_a_pes_packet_whose_start_is_spread_over_packets(self):
+        """PR #104 review, 1: only the start code in the first packet, and the sound was passed over."""
+        for size in av1batch.TS_SIZES:
+            for first in (1, 2, 3, 4, 6, 8, 9, 13, 14, 15):
+                for more in ({}, {"length": 0}):
+                    ts = Ts(size).lists((6, 0x101, KLV)).video().data(0x101).lists((0x0F, 0x101)).video(1)
+                    n = len(ts.packets)
+                    ts.add(0x101, pes(adts(300), 0xC0, **more), first=first).video()
+                    ts.packets[n + 1:n + 1] = Ts(size).video(1).pause(0x101).pause(0x101).packets
+                    for step in (av1batch.TS_READ, 1000):
+                        with mock.patch.object(av1batch, "TS_READ", step):
+                            self.assertEqual((self.lost(ts), self.unclear), ({0x101: "AAC"}, {}), (size, first, more))
+                    self.assertEqual(av1batch.ts_lost_audio(self.tmp / "src.ts", set()).found[0x101][1],
+                                     n * size + (4 if size == 192 else 0))
+        # each piece in a packet of its own, and one of them twice
+        ts = Ts().lists((0x0F, 0x101))
+        for n, part in enumerate(re.findall(b"(?s).{1,3}", pes(adts(30), 0xC0))):
+            ts.add(0x101, part, start=not n)
+        self.assertEqual((self.lost(ts), self.unclear), ({0x101: "AAC"}, {}))
+        ts.packets.insert(3, ts.packets[2])
+        ts.packets.insert(5, ts.packets[5])
+        self.assertEqual((self.lost(ts), self.unclear), ({0x101: "AAC"}, {}))
+
+    def test_a_spread_start_without_sound(self):
+        empty = pes(b"", 0xC0), pes(b"", 0xC0, 0), pes(b"a" * 60, 0xBE)
+        for data in empty:
+            for first in (1, 2, 3, 4, 8, 9, 13):
+                ts = Ts().lists((0x0F, 0x101)).video().add(0x101, data, first=first).add(0x101, data, first=first)
+                self.assertEqual((self.lost(ts), self.unclear), ({}, {}), (data[:9], first))
+        for first in (1, 2, 3):
+            ts = Ts().lists((0x0F, 0x101)).add(0x101, b"\0\0\2" + b"a" * 50, first=first)  # not a PES packet
+            self.assertEqual((self.lost(ts), self.unclear), ({}, {}), first)
+
+    def test_a_start_that_does_not_show_whether_it_has_sound(self):
+        """The track list says audio: then what is in a PES packet that is cut off is not known, and that is no pass."""
+        whole = pes(adts(300), 0xC0)
+        for first in (1, 2, 3, 4, 8, 9, 13, 14):
+            for label, spoil in {"a packet is missing": lambda ts, n: ts.packets.pop(n + 1),
+                                 "the end of the file": lambda ts, n: ts.packets.__delitem__(slice(n + 1, None)),
+                                 "scrambled": lambda ts, n: ts.packets.__setitem__(
+                                     n + 1, ts.packets[n + 1][:3] + bytes([ts.packets[n + 1][3] | 0x80]) + ts.packets[n + 1][4:]),
+                                 "an error bit": lambda ts, n: ts.packets.__setitem__(
+                                     n + 1, b"G" + bytes([ts.packets[n + 1][1] | 0x80]) + ts.packets[n + 1][2:])}.items():
+                ts = Ts().lists((0x0F, 0x101)).video(1)
+                n = len(ts.packets)
+                ts.add(0x101, whole, first=first).video(1)
+                spoil(ts, n)
+                self.assertEqual((self.lost(ts), list(self.unclear)), ({}, [0x101]), (label, first))
+                self.lost(ts, {0x101})
+                self.assertEqual(self.unclear, {})
+                self.assertEqual(self.lost(ts.video().sound(0x101)), {0x101: "AAC"})  # it is heard later
+        # a new PES packet instead of the rest, and a data track's, which says nothing
+        ts = Ts().lists((0x0F, 0x101), (6, 0x102)).add(0x101, whole[:3]).add(0x101, pes(b"", 0xC0))
+        self.assertEqual((self.lost(ts), list(self.unclear)), ({}, [0x101]))
+        self.assertEqual((self.lost(Ts().lists((6, 0x102)).add(0x102, whole[:3])), self.unclear), ({}, {}))
+
+    def test_a_list_that_changes_while_a_start_is_read(self):
+        """What the PID was when the PES packet started counts."""
+        for before, after, found in (((0x0F, 0x101), (6, 0x101, KLV), {0x101: "AAC"}), ((6, 0x101, KLV), (0x0F, 0x101), {})):
+            ts = Ts().lists(before)
+            n = len(ts.packets)
+            a, b, *_ = ts.add(0x101, pes(adts(200), 0xC0), first=3).packets[n:]
+            lists = ts.lists(after).packets[-2:]
+            ts.packets[n:] = [a, *lists, b]
+            self.assertEqual((self.lost(ts), self.unclear), (found, {}))
+
     def test_a_track_whose_entry_does_not_say(self):
-        """Told by its data, as ffmpeg does, and only when three packets in a row begin with a frame."""
-        frames = {"AC-3": b"\x0b\x77\1\2\x50\x40", "AAC": b"\xff\xf1\x50\x80", "MPEG audio": b"\xff\xfd\x84\0",
-                  "DTS": b"\x7f\xfe\x80\1"}
-        for codec, head in frames.items():
-            self.assertEqual(self.lost(Ts().lists((6, 0x101)).data(0x101).sound(0x101, 3, head * 20)), {0x101: codec})
-            self.assertEqual(self.lost(Ts().lists().video().sound(0x101, 3, head * 20)), {0x101: codec})  # in no list
+        """Told by its data, as ffmpeg does, and only when three packets in a row begin with a whole frame that another
+        one or the end of the packet follows."""
+        for codec, frames in FRAMES.items():
+            name, both = codec.split(",")[0], b"".join(frames)
+            for data in (both, frames[0], both + frames[0][:100] if "HD" not in codec else both):
+                for more in ({}, {"first": 4}, {"first": 16}):
+                    ts = Ts().lists((6, 0x101)).data(0x101).sound(0x101, 3, data, 0xBD, **more)
+                    self.assertEqual((self.lost(ts), self.guessed), ({0x101: name}, {0x101}), (codec, len(data), more))
+                ts = Ts().lists().video()  # in no list, and no length given
+                for _ in range(4):
+                    ts.add(0x101, pes(data, 0xBD, 0))
+                self.assertEqual(self.lost(ts), {0x101: name}, codec)
             ts = Ts().lists((6, 0x101))
             for _ in range(4):
-                ts.sound(0x101, 2, head * 20).data(0x101, 1)
+                ts.sound(0x101, 2, both).data(0x101, 1)
             self.assertEqual(self.lost(ts), {})
+            ts = Ts().lists((6, 0x101)).sound(0x101, 9, frames[0][:-1])  # a frame that is not whole
+            self.assertEqual(self.lost(ts), {}, codec)
         for other in (b"\xff\xfe<\0?\0", b"\xff" * 9, bytes(9), b"ID3\4\0\0", b"\x20\0\x0f\x10", b"\xff\xd8\xff\xe0"):
             self.assertEqual(self.lost(Ts().lists((6, 0x101)).sound(0x101, 9, other * 9)), {}, other)
 
+    def test_other_data_that_begins_like_a_frame(self):
+        """PR #104 review, 2: the same few bytes at the start of each record were taken for sound."""
+        text = "V\ud55c\uae00 \ub370\uc774\ud130 example text only".encode()
+        self.assertEqual(text[:2], b"\x56\xed")
+        for head in (text, b"\x56\xe0\0", b"\xff\xf1\x50\x80", b"\xff\xfb\0\0", b"\xff\xfb\x90\0", b"\x0b\x77\1\2\x14\x40",
+                     b"\x7f\xfe\x80\1", b"\xff\xf1\x50\x80\0\x1f\xfc"):
+            for rest in (b"", bytes(40), b"example text only", b"\xff" * 300, b"a" * 5000, head * 30):
+                for kind in (6, 0x92):
+                    for length in (None, 0):
+                        ts = Ts().lists((kind, 0x102))
+                        for _ in range(6):
+                            ts.add(0x102, pes(head + rest, 0xBD, length))
+                        self.assertEqual((self.lost(ts), self.unclear), ({}, {}), (head, rest[:9], kind, length))
+
+    def test_a_run_of_frames_ends_when_the_list_changes(self):
+        """PR #104 review: a PID that left the track list and is back is counted from the start."""
+        sound = {"n": 2, "data": adts(300)}
+        gone = Ts().lists((6, 0x101)).sound(0x101, **sound).lists().lists((6, 0x101))
+        self.assertEqual(self.lost(gone.sound(0x101, **sound)), {})
+        self.assertEqual(self.lost(gone.sound(0x101, 1, adts(300))), {0x101: "AAC"})
+        ts = Ts().lists((6, 0x101)).sound(0x101, **sound).lists((6, 0x101), (6, 0x102))  # another entry's change
+        self.assertEqual(self.lost(ts.sound(0x101, 1, adts(300))), {0x101: "AAC"})
+
+    def test_packets_with_an_error_bit(self):
+        """PR #104 review, 5: they say nothing, neither as a list nor as sound; but sound that comes only so is not
+        known to be nothing."""
+        ts = Ts().lists((6, 0x102, KLV))
+        ts.add(0x1000, b"\0" + pmt((0x1B, 0x100), (0x0F, 0x102)), hurt=1).data(0x102)
+        self.assertEqual((self.lost(ts), self.unclear), ({}, {}))
+        ts = Ts().lists((6, 0x102), (0x0F, 0x101)).sound(0x102, 5, adts(300), hurt=1)
+        self.assertEqual((self.lost(ts), self.unclear), ({}, {}))
+        ts.sound(0x101, hurt=1)
+        self.assertEqual((self.lost(ts), list(self.unclear)), ({}, [0x101]))
+        self.assertEqual(self.lost(ts.sound(0x101)), {0x101: "AAC"})
+
     def test_scrambled_sound_is_told_apart(self):
         ts = Ts().lists((0x0F, 0x101), (6, 0x102)).sound(0x101, 3, scrambled=2).sound(0x102, 3, scrambled=2)
-        self.assertEqual((self.lost(ts), self.scrambled), ({}, {0x101: "AAC"}))
+        self.assertEqual((self.lost(ts), self.unclear), ({}, {0x101: ("AAC", "is scrambled")}))
         self.lost(ts, {0x101})
-        self.assertEqual(self.scrambled, {})
+        self.assertEqual(self.unclear, {})
 
     def test_packet_sizes_and_what_comes_before_them(self):
         for size in av1batch.TS_SIZES:
@@ -232,6 +369,24 @@ class WholeTs(Tmp):
         self.assertEqual(self.lost(ts), {})
         ts.table(0, both).table(0x1010, pmt((0x0F, 0x201), program=2)).sound(0x201)
         self.assertEqual(self.lost(ts), {0x201: "AAC"})
+        # its list may come late, on a PID that is still another program's (PR #104 review, 3)
+        first, second = pmt((0x1B, 0x100), (0x0F, 0x101), (6, 0x102, KLV)), pmt((0x0F, 0x102), program=2)
+        for start, known in ((pat({1: 0x1000}), {0x101}), (pat({1: 0x1000, 2: 0x1000}), {0x101}), (pat({2: 0x1000}), {0x101})):
+            ts = Ts().table(0, start).table(0x1000, second if b"\0\1\xf0" not in start else first)
+            ts.table(0, pat({1: 0x1000}, version=1)).table(0x1000, second).data(0x102).table(0x1000, first)
+            ts.data(0x102).table(0x1000, second).data(0x102)
+            self.assertEqual((self.lost(ts, known), self.unclear), ({}, {}), start)
+        ts = Ts().table(0, pat({1: 0x1000, 2: 0x1000})).table(0x1000, first).table(0x1000, second)  # both in force
+        self.assertEqual(self.lost(ts.sound(0x102), {0x101}), {0x102: "AAC"})
+        # the number of the only list there is may not be the PAT's: ffmpeg takes it all the same, and so its sound counts,
+        # until a list comes that is the PAT's
+        ts = Ts().table(0, pat({1: 0x1000})).table(0x1000, second).video().sound(0x102)
+        self.assertEqual(self.lost(ts), {0x102: "AAC"})
+        self.assertEqual(self.lost(ts.table(0x1000, first).data(0x102), {0x101}), {})
+        ts.table(0x1000, pmt((0x1B, 0x100), (0x0F, 0x102))).sound(0x102)
+        self.assertEqual(self.lost(ts), {0x102: "AAC"})
+        ts = Ts().table(0, pat({1: 0x1000})).table(0x1000, second).add(0x102, b"\0\0\1").table(0x1000, first).video()
+        self.assertEqual((self.lost(ts, {0x101}), self.unclear), ({}, {}))
         # a PAT in two sections
         half = [pat({n: 0x1000 + n}, part=n - 1, last=1) for n in (1, 2)]
         ts = Ts().table(0, half[0]).table(0, half[1]).table(0x1002, pmt((0x0F, 0x201), program=2)).sound(0x201)
@@ -328,6 +483,15 @@ class Reason(Tmp):
         at = len(ts.bytes())
         ts.sound(0x101)
         self.assertIn(f"{APPEARS} (PID 0x101, AAC, from byte {at:,}):", self.problem(new("data", 2), src=ts))
+        # what only looks like sound is not called an audio track
+        guess = Ts().lists((6, 0x102)).video()
+        n = len(guess.bytes())
+        guess.sound(0x102, 3, adts(300), 0xBD)
+        problem = self.problem(new("data", 2), src=guess)
+        self.assertTrue(problem.startswith(f"{LOOKS} (PID 0x102, AAC, from byte {n:,}):"), problem)
+        self.assertNotIn(APPEARS, problem)
+        problem = self.problem(new("data", 2), src=guess.lists((6, 0x102), (0x0F, 0x101)).sound(0x101))
+        self.assertRegex(problem, re.escape(APPEARS) + r" \(PID 0x101, AAC, from byte [\d,]+; PID 0x102, looks like AAC, from")
         self.assertIsNone(self.problem(new("data", 2), ts_info(("audio", "aac")), ts))  # listed from the start
         ts = Ts().lists((6, 0x101, KLV)).data(0x101).lists((0x0F, 0x101), (3, 0x103)).sound(0x101).sound(0x103)
         for lines, info in (("", ts_info(("data", "klv"))), (new("data", 1), ts_info())):
@@ -336,7 +500,8 @@ class Reason(Tmp):
 
     def test_a_source_that_cannot_be_checked_is_no_pass(self):
         scrambled = Ts().lists((6, 0x102), (0x0F, 0x101)).data(0x102).sound(0x101, scrambled=2)
-        for label, fault in {**FAULTS, "scrambled": scrambled}.items():
+        cut = Ts().lists((6, 0x102), (0x0F, 0x101)).data(0x102).add(0x101, b"\0\0\1")
+        for label, fault in {**FAULTS, "scrambled": scrambled, "cut off": cut}.items():
             with self.subTest(label):
                 problem = self.problem(new("data", 2), src=fault)
                 self.assertTrue(problem and problem.startswith(UNCHECKED), problem)
@@ -391,6 +556,23 @@ class FolderRun(Run):
         rows = {r[0]: r for r in state_rows(self.root)}
         self.assertEqual((rows["b.mp4"][1], rows["tv.ts"][1]), ("done", "fail"))
         self.assertIn(APPEARS, rows["tv.ts"][-1])
+
+    def test_data_that_looks_like_audio_is_counted_apart(self):
+        found = mock.Mock(found={0x102: ("AAC", 5, True)}, unclear={})
+
+        def probe(path):
+            info = fake_probe(path)
+            info["format"]["format_name"] = "matroska,webm" if str(path).endswith(av1batch.TMP_SUFFIX) else "mpegts"
+            return info
+        with mock.patch.object(av1batch, "ts_lost_audio", return_value=found):
+            code = self.main(self.root, *CONV, probe=probe, ffmpeg=lambda cmd, log: self.late(cmd, log, new("data", 2)))
+        self.assertEqual(code, av1batch.FAILED_EXIT, self.out)
+        self.left_alone()
+        for text in (self.out, self.log()):
+            self.assertIn("FAIL verify: " + LOOKS, text)
+            self.assertIn("tv.ts: not converted: " + LOOKS, text)
+            self.assertIn("1 failed (1 with data that looks like audio left as it is); exit code 3", text)
+            self.assertNotIn(APPEARS, text)
 
     def test_run_again_and_retry_failed(self):
         self.main(self.root, *CONV, ffmpeg=self.late)
@@ -501,6 +683,17 @@ class RealFiles(Tmp):
                 data[i + 4:i + 188] = (b"\0" + pmt((0x1B, 0x100), *tracks)).ljust(184, b"\xff")
         return bytes(data)
 
+    def spread(self, data, first=3):
+        """data with only the first bytes of each PES packet of PID 0x101 in the packet it starts in (PR #104 review, 1)."""
+        ts = Ts()
+        for i in range(0, len(data), 188):
+            p = data[i:i + 188]
+            if (p[1] & 31, p[2]) != (1, 1):
+                ts.packet(p)
+            elif p[3] & 0x10:
+                ts.add(0x101, p[5 + p[4] if p[3] & 0x20 else 4:], start=bool(p[1] & 0x40), first=first if p[1] & 0x40 else 184)
+        return ts.bytes()
+
     def join(self, name, *parts):
         path = self.root / name
         path.write_bytes(b"".join(parts))
@@ -588,6 +781,7 @@ class RealFiles(Tmp):
             "back.ts": (first, self.part(9, 1, tracks=[aac]), quiet, self.part(15, 2, "d", pids=(0x102,)),
                         self.part(17, 2), self.part(19, 2, "a"), self.part(21, 2)),
         }
+        late["spread.ts"] = (first, self.spread(self.part(9, 2, "a", "d")), last)
         fine = {
             "listed-only.ts": ((first, self.part(9, 2, "d", pids=(0x102,), tracks=[(0x0F, 0x105), (6, 0x102)]), last), 0),
             "listed-only-sound.ts": ((with_audio, self.part(9, 2, "a", "d", tracks=[aac, (0x0F, 0x105), (6, 0x102)]),
@@ -618,6 +812,21 @@ class RealFiles(Tmp):
             self.assertEqual(self.audio(made), n, name)
             if n:
                 self.assertEqual(self.sounds(made), self.sounds(self.tmp / "Videos_orig" / name), name)
+
+    def test_sound_of_each_codec_that_the_list_does_not_name(self):
+        """The frames ffmpeg writes, in a track that its list calls private data."""
+        for codec, args in {"AAC": ("aac",), "AAC, LATM": ("aac", "-mpegts_flags", "latm"), "AC-3": ("ac3",),
+                            "AC-3, E": ("eac3",), "MPEG audio": ("mp2",), "DTS": ("dca", "-strict", "-2")}.items():
+            path = self.tmp / "sound.ts"
+            make("-f", "lavfi", "-i", "sine=d=2:r=48000", "-ac", "2", "-c:a", *args, "-f", "mpegts", path)
+            data = bytearray(path.read_bytes())
+            for i in range(0, len(data), 188):
+                if (data[i + 1] & 31, data[i + 2]) == (0x10, 0):
+                    data[i + 4:i + 188] = (b"\0" + pmt((6, 0x100))).ljust(184, b"\xff")
+            for src in (data, self.spread(data.replace(b"\x47\x41\0", b"\x47\x41\1").replace(b"\x47\1\0", b"\x47\1\1"), 11)):
+                path.write_bytes(src)
+                found = av1batch.ts_lost_audio(path, set()).found
+                self.assertEqual([(name, guess) for name, _, guess in found.values()], [(codec.split(",")[0], True)], codec)
 
     def test_what_the_docs_offer(self):
         """docs/TROUBLESHOOTING.md: a copy made with a longer first look has the sound, and converts with it."""

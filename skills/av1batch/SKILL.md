@@ -16,8 +16,9 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   It also fails an output whose video track ends early (`output video ends early`), whose source changed its picture size partway (`picture size changes partway`),
   or whose source had a video stream appear partway, as a TS whose video moves to another PID for a while (`a video stream appears partway`), or an audio track
   that the first look at the file did not list (`an audio track appears partway`): the original stays where it is.
+  Data that only looks like audio, in a track whose list entry names no codec, fails as `data that looks like audio appears partway`.
   When it cannot tell whether there is such audio, the file fails too (`could not check for audio that appears partway`). A TS with data or subtitle tracks is read once more to its end
-  after the encode (`reading the source once more`): that takes about as long as reading the file from its disk, and is no hang. Files converted by 0.5.2 or earlier may lack such audio and still be recorded as done:
+  after the encode (`reading the source once more`): that takes about as long as reading the file from its disk, or somewhat longer on a fast one, and is no hang. Files converted by 0.5.2 or earlier may lack such audio and still be recorded as done:
   before the user deletes the originals of TS or M2TS files with data or subtitle tracks, offer `--try` on them with this version (docs/TROUBLESHOOTING.md).
   A check it cannot make fails the file too: ffmpeg's report unreadable, cut short or without a size (`picture size could not be checked`).
   The video end is held to the source's own video end when the source gives it (an MKV or WebM with a `DURATION` tag on its video track, an MP4 or MOV), else to the file's length,
@@ -212,12 +213,15 @@ Report back in the user's language.
    - each drive's free-space change: `expected` is computed from file sizes, `observed` is measured and includes any other writes. Say "not available" where the log does, and do not add numbers from earlier runs.
 3. With the default backup on the same drive, the drive has less free space after converting; say so plainly.
 4. Then list anything the user should check. Files with a `skip: N video tracks` line were not converted (their originals are untouched).
-   `output video ends early`, `picture size changes partway`, `a video stream appears partway` and `an audio track appears partway` failures keep the original as it was.
+   `output video ends early`, `picture size changes partway`, `a video stream appears partway`, `an audio track appears partway` and `data that looks like audio appears partway` failures keep the original as it was.
    `an audio track appears partway`: a track with packets was found that the first look did not list, so the output would lack its sound.
    `--retry-failed` gives the same result; offer the copy with sound described in docs/TROUBLESHOOTING.md. Which command depends on the line: `ffmpeg: New audio stream` or `PID ..., from byte ...`.
    When both copy commands for the first (`-c copy`, then `-c:v copy -c:a aac`) fail, keep the original and look at the tracks with the ffprobe command there: a track without `nb_read_packets` had no sound packets.
    Once the user has listened to the original, offer a copy of only the tracks that have packets. If that fails too, or every track has packets, say that av1batch cannot convert this file for now.
-   `could not check for audio that appears partway`: not known, so do not say that sound was found. Give the reason in the line (`scrambled`: encrypted audio, the same every time), check the drive, try `--retry-failed` once,
+   `data that looks like audio appears partway` (or `looks like AAC` in the line above): a guess from the data, so do not call it sound. Have the user play the original first; the copy with sound is only for real sound.
+   If it is none, offer the copy without data tracks from docs/TROUBLESHOOTING.md.
+   No such line does not prove that all sound is there: audio that the track list does not call audio can still be missed (https://github.com/djtutol/av1batch/issues/108).
+   `could not check for audio that appears partway`: not known, so do not say that sound was found. Give the reason in the line (`scrambled`: encrypted audio; `cut off` or `damaged`: a broken packet; the same every time), check the drive, try `--retry-failed` once,
    then look at the file's tracks (the ffprobe command in docs/TROUBLESHOOTING.md) before offering a copy.
    A `WARNING: cannot write <folder>'s names to the disk` line (exit code 3) means the file was converted and moved, but the drive gave an I/O error: tell the user to check that drive before deleting the original from the backup folder.
    VR originals are kept in `<root>_orig`, or on the archive drive given with `--archive-dir`; the user may want to check playback before deleting them.
