@@ -361,6 +361,23 @@ class RealNotices(Tmp):
                 self.trial(path)
                 self.assertEqual(flags(self.output(path)), before)
 
+    def test_copy_keeps_defaults_unset_with_one_kind_of_track(self):
+        """One -disposition option stops ffmpeg from marking any track, so with audio and subtitles together either hides
+        that the other is missing. Here each kind is alone."""
+        def flags(path):
+            return [(s["codec_type"], s["disposition"]["default"]) for s in av1batch.probe(path)["streams"]
+                    if s["codec_type"] in ("audio", "subtitle")]
+
+        sub = self.write(self.tmp / "line.srt", b"1\n00:00:00,000 --> 00:00:00,800\nLine\n\n")
+        for kind, source in (("audio", ("-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=1")), ("subtitle", ("-i", sub))):
+            with self.subTest(kind=kind):
+                path = self.clip(f"only-{kind}.mkv", "testsrc2=s=160x96:r=12:d=1", *source,
+                                 "-map", "0:v", "-map", "1", "-map", "1", "-c:v", "libx264", "-c:a", "aac", "-c:s", "srt",
+                                 f"-disposition:{kind[0]}", "0")
+                self.assertEqual(flags(path), [(kind, 0)] * 2)
+                self.trial(path)
+                self.assertEqual(flags(self.output(path)), [(kind, 0)] * 2)
+
     def test_captions_in_video_frames(self):
         src = self.clip("video.h264", "testsrc2=s=320x240:d=0.5", "-c:v", "libx264")
         path = self.tmp / "cc.h264"
