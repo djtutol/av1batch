@@ -41,6 +41,7 @@ NVENC 공통 설정:
 - `-tune hq -rc vbr -cq <cq> -b:v 0 -multipass disabled -rc-lookahead 32 -spatial-aq 1 -temporal-aq 1`
 - 키프레임은 약 5초 간격입니다.
 - 오디오·자막은 그대로 복사합니다. 단 mov_text 자막은 srt 로 변환합니다.
+- 오디오나 자막이 여러 개인데 원본에 기본(default) 표시가 하나도 없으면(TS·AVI 등) 변환본에도 붙이지 않습니다. 이때 어떤 트랙을 자동으로 고르는지는 재생기마다 다릅니다.
 
 ## 실측 예 (RTX 40 시리즈 GPU, cq 38)
 
