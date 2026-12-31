@@ -1498,55 +1498,304 @@ LATE_AUDIO = "an audio track appears partway"
 LATE_UNCHECKED = "could not check for audio that appears partway"
 LATE_AUDIO_WHY = ("the first look at the file did not list it, and the output would leave its sound out (see "
                   "docs/TROUBLESHOOTING.md)")
-# ts_streams_at's -probesize. ffprobe counts what the packets hold, not the bytes of the file: it reads somewhat more,
-# and far more of a TS filled up with empty packets (52 MB seen)
-TS_LOOK = 7_000_000
-TS_LOOK_BEFORE = 2_000_000  # bytes before the place looked at: the stream list (PMT) comes before the packets
+
+# What the track list of a TS (PMT) says is audio: stream types; those of a program registered as HDMV (Blu-ray, M2TS),
+# where they mean something else than elsewhere; and, for types that name no codec, the format a registration descriptor
+# names or, for 0x06 (private data), a DVB descriptor. The list is ffmpeg's, with AC-4 and MPEG-H, which some versions
+# do not know and list as data: audio by their standards, and left out of the output like the rest
+TS_AUDIO = {0x03: "MPEG audio", 0x04: "MPEG audio", 0x0F: "AAC", 0x11: "AAC", 0x1C: "AAC", 0x2D: "MPEG-H",
+            0x2E: "MPEG-H", 0x81: "AC-3", 0x87: "E-AC-3", 0x8A: "DTS", 0xC1: "AC-3", 0xC2: "E-AC-3", 0xCF: "AAC"}
+TS_AUDIO_HDMV = {0x80: "PCM", 0x81: "AC-3", 0x82: "DTS", 0x83: "TrueHD", 0x84: "E-AC-3", 0x85: "DTS", 0x86: "DTS",
+                 0xA1: "E-AC-3", 0xA2: "DTS"}
+TS_AUDIO_DESC = {0x6A: "AC-3", 0x7A: "E-AC-3", 0x7B: "DTS", 0x7C: "AAC"}
+TS_AUDIO_FORMAT = {b"AC-3": "AC-3", b"EAC3": "E-AC-3", b"AC-4": "AC-4", b"BSSD": "PCM", b"DTS1": "DTS", b"DTS2": "DTS",
+                   b"DTS3": "DTS", b"Opus": "Opus"}
+# The first bytes of a PES packet's data that are the start of a frame of each codec: for a track whose list entry does
+# not say what it is, or that is in no list, which ffmpeg too tells by its data. Three packets in a row, so that other
+# data that begins like one by chance is not taken for sound
+TS_FRAME = [("AC-3", re.compile(rb"\x0b\x77..[\x00-\xbf][\x00-\x87]", re.S)),  # E-AC-3 as well
+            ("AAC", re.compile(rb"\xff[\xf0\xf1\xf8\xf9][\x00-\x33\x40-\x73\x80-\xb3\xc0-\xf3]|\x56[\xe0-\xff]", re.S)),
+            # not layer I: UTF-16 text starts as it does (FF FE)
+            ("MPEG audio", re.compile(rb"\xff[\xe2-\xe5\xf2-\xf5\xfa-\xfd][\x00-\xef]", re.S)),
+            ("DTS", re.compile(rb"\x7f\xfe\x80\x01"))]
+TS_FRAMES = 3
+# PES packets that hold no sound whatever the list says: the stream map, padding, private stream 2, video, ECM, EMM,
+# DSM-CC, metadata, the directory
+TS_NOT_SOUND = {0xBC, 0xBE, 0xBF, *range(0xE0, 0xF3), 0xF8, 0xFC, 0xFF}
+TS_SIZES = (188, 192, 204)  # bytes from one packet to the next: TS, M2TS, TS with error correction bytes
+TS_SYNCS = 5  # this many packets in a row show where packets begin
+TS_READ = 188 * 192 * 64  # bytes read at a time: 2.3 MB
+TS_START = bytes(n >> 6 & 1 for n in range(256))  # a packet's second byte -> 1 when a PES packet or section starts in it
+MPEG_CRC = []
 
 
-def ts_streams_at(path, start):
-    """The streams ffprobe lists in the TS at path from byte start on (seeking, not reading what comes before). Raises
-    OSError, subprocess.SubprocessError or ValueError when they cannot be read, or there are none. A stream's index
-    there is not its index in the file: its PID (id) is."""
-    r = subprocess.run([FFPROBE, "-v", "quiet", "-threads", "4", "-f", "mpegts", "-skip_initial_bytes", str(start),
-                        "-probesize", str(TS_LOOK), "-analyzeduration", "600000000", "-show_entries",
-                        "stream=id,codec_type", "-of", "json", str(path)],
-                       capture_output=True, timeout=PROBE_TIMEOUT, **TEXT)
-    if r.returncode:
-        raise ValueError(f"ffprobe rc={r.returncode}")
-    found = json.loads(r.stdout)
-    streams = found.get("streams") if isinstance(found, dict) else None
-    if not streams:
-        raise ValueError("ffprobe lists no streams there")
-    return streams
+def mpeg_crc(data):
+    """CRC-32/MPEG-2 of data: 0 for a whole section of a TS table, which ends with its own."""
+    if not MPEG_CRC:
+        for n in range(256):
+            n <<= 24
+            for _ in range(8):
+                n = (n << 1) ^ (0x104C11DB7 if n & 0x80000000 else 0)
+            MPEG_CRC.append(n)
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc = (crc << 8 & 0xFFFFFFFF) ^ MPEG_CRC[crc >> 24 ^ b]
+    return crc
+
+
+def ts_descriptors(data):
+    """(tag, content) of each descriptor in data; ends at one that does not fit."""
+    at = 0
+    while at + 2 <= len(data) and at + 2 + data[at + 1] <= len(data):
+        yield data[at], data[at + 2:at + 2 + data[at + 1]]
+        at += 2 + data[at + 1]
+
+
+def ts_track_kind(stream_type, descriptors, hdmv):
+    """What a track list entry says the track is: the codec's name for audio, "" for anything else, None when the
+    entry does not say or names something that is not known here."""
+    name = hdmv and TS_AUDIO_HDMV.get(stream_type) or TS_AUDIO.get(stream_type)
+    if name or stream_type != 0x06 and stream_type < 0x80:
+        return name or ""
+    for tag, data in descriptors:
+        name = TS_AUDIO_FORMAT.get(data[:4]) if tag == 0x05 else None if stream_type != 0x06 \
+            else "AC-4" if tag == 0x7F and data[:1] == b"\x15" else TS_AUDIO_DESC.get(tag)
+        if name:
+            return name
+    return None
+
+
+class TsAudio:
+    """Finds, in the packets of a whole TS given in order, the audio that is on none of the PIDs in known. A PID is
+    audio while the track list (PMT) in force says so and only when a PES packet with data starts on it then: a track
+    that is only in the list has no sound to lose. found and scrambled: {PID: (codec, byte position of the first)}."""
+
+    def __init__(self, known):
+        self.known = known
+        self.found, self.scrambled = {}, {}
+        self.pmt_pid = {}  # program number -> the PID of its track list, by the PAT in force
+        self.tracks = {}  # program number -> {PID: ts_track_kind} by its track list in force
+        self.pat = {}  # section number -> {program number: PID} of the PAT version being read
+        self.pat_version = None
+        self.kinds = {}  # PID -> kind, over all programs
+        self.last = {}  # what a section is of -> the last one read: most of them only repeat it
+        self.open, self.count = {}, {}  # PID -> the start of a section to be continued, and its last packet's counter
+        self.runs = {}  # PID of an unknown kind -> (codec, packets in a row that begin with its frame, first position)
+        self.update()
+
+    def update(self):
+        self.kinds = {}
+        for tracks in self.tracks.values():
+            for pid, kind in tracks.items():
+                # in several programs: audio if one says so, else what one says, else not known
+                self.kinds[pid] = max(kind, self.kinds.get(pid), key=lambda k: (bool(k), k is not None))
+        self.tables = {0, *self.pmt_pid.values()}
+        self.skip = ({0x1FFF} | self.known | set(self.found) | {pid for pid, kind in self.kinds.items() if kind == ""}) \
+            - self.tables
+
+    def packets(self, buf, at, size, n, base):
+        """n packets of buf from at on, size bytes from one to the next. base: the position of buf in the file."""
+        heads, low = buf[at + 1:at + n * size:size], buf[at + 2:at + n * size:size]
+        starts = heads.translate(TS_START)
+
+        def next_of(pid, i):
+            i = low.find(pid & 255, i)
+            while i >= 0 and heads[i] & 31 != pid >> 8:
+                i = low.find(pid & 255, i + 1)
+            return n if i < 0 else i
+
+        i, start, more = -1, -1, {}
+        while True:
+            # the next packet where something starts, or that continues a section
+            if start <= i:
+                start = starts.find(1, i + 1)
+                start = n if start < 0 else start
+            more = {pid: more[pid] if more.get(pid, -1) > i else next_of(pid, i + 1) for pid in self.open} \
+                if self.open else more
+            i = min(start, *more.values()) if self.open else start
+            if i >= n:
+                return
+            pid = (heads[i] & 31) << 8 | low[i]
+            if pid in self.skip:
+                continue
+            p = at + i * size
+            flags, end = buf[p + 3], p + 188
+            data = p + 4 + (buf[p + 4] + 1 if flags & 0x20 else 0)
+            if not flags & 0x10 or data >= end:  # no payload
+                continue
+            if pid in self.tables:
+                self.table_packet(pid, flags & 15, buf[data:end], starts[i])
+            else:
+                self.pes(pid, flags, buf[data:end], base + p)
+
+    def table_packet(self, pid, counter, data, start):
+        """A packet of a PID with tables: sections may go on over packets, and several may be in one."""
+        held = self.open.pop(pid, None)
+        if held is not None and counter != (self.count[pid] + 1) & 15:  # a packet is missing or repeated
+            if not start and counter == self.count[pid]:
+                self.open[pid] = held
+            held = None
+        self.count[pid] = counter
+        if start:  # the first byte says how much of data still belongs to the section before
+            rest, data = data[1:1 + data[0]], data[1 + data[0]:]
+            if held is not None and rest:
+                self.sections(pid, held + rest)
+                self.open.pop(pid, None)
+        elif held is None:
+            return
+        else:
+            data = held + data
+        self.sections(pid, data)
+
+    def sections(self, pid, data):
+        while data and data[0] != 0xFF:
+            size = 3 + ((data[1] & 15) << 8 | data[2]) if len(data) > 2 else 3
+            if len(data) < size or len(data) < 3:
+                self.open[pid] = data
+                return
+            self.section(pid, data[:size])
+            data = data[size:]
+
+    def section(self, pid, data):
+        # a table's ID, its program (or the TS) and section number; and only one in force (current_next)
+        if data[0] != (2 if pid else 0) or len(data) < 12 or not data[5] & 1:
+            return
+        key = (pid, data[3:5], data[6])
+        if self.last.get(key) == data or mpeg_crc(data):
+            return
+        self.last[key] = data
+        number, body = data[3] << 8 | data[4], data[8:-4]
+        if pid == 0:
+            version = (number, data[5])
+            if version != self.pat_version:
+                self.pat, self.pat_version = {}, version
+                self.last = {k: v for k, v in self.last.items() if k[0] or k == key}  # its other sections count again
+            self.pat[data[6]] = {body[k] << 8 | body[k + 1]: (body[k + 2] & 31) << 8 | body[k + 3]
+                                 for k in range(0, len(body) - 3, 4) if body[k] or body[k + 1]}
+            if len(self.pat) <= data[7]:  # not all of its sections yet
+                return
+            pmt_pid = {n: p for part in self.pat.values() for n, p in part.items()}
+            if pmt_pid == self.pmt_pid:
+                return
+            # a program that is gone, or whose list moved, has no list until its next one
+            self.tracks = {n: t for n, t in self.tracks.items() if pmt_pid.get(n) == self.pmt_pid.get(n)}
+            self.pmt_pid = pmt_pid
+            self.last = {k: v for k, v in self.last.items() if k[0] == 0}
+        elif self.pmt_pid.get(number, pid) == pid and len(body) >= 4:
+            at = 4 + ((body[2] & 15) << 8 | body[3])
+            hdmv = any(tag == 0x05 and d[:4] in (b"HDMV", b"HDPR") for tag, d in ts_descriptors(body[4:at]))
+            tracks = self.tracks[number] = {}
+            while at + 5 <= len(body):
+                size = (body[at + 3] & 15) << 8 | body[at + 4]
+                tracks[(body[at + 1] & 31) << 8 | body[at + 2]] = ts_track_kind(
+                    body[at], ts_descriptors(body[at + 5:at + 5 + size]), hdmv)
+                at += 5 + size
+        self.update()
+
+    def pes(self, pid, flags, data, pos):
+        """A packet where a PES packet starts, on a PID that is audio or of an unknown kind."""
+        kind = self.kinds.get(pid)
+        if flags & 0xC0:  # scrambled: what is in it cannot be told
+            if kind:
+                self.scrambled.setdefault(pid, (kind, pos))
+            return
+        if data[:3] != b"\0\0\1" or len(data) < 4 or data[3] in TS_NOT_SOUND:
+            return
+        # the PES packet's own length (0: not given), its header's, and so whether it has any data
+        if len(data) >= 9 and 0 < (data[4] << 8 | data[5]) <= 3 + data[8]:
+            return
+        if not kind:
+            sound = data[9 + data[8]:] if len(data) >= 9 else b""
+            kind = next((name for name, frame in TS_FRAME if frame.match(sound)), None)
+            name, n, first = self.runs.get(pid, (None, 0, pos))
+            self.runs[pid] = (kind, n + 1, first) if kind and kind == name else (kind, 1, pos)
+            if not kind or self.runs[pid][1] < TS_FRAMES:
+                return
+            pos = self.runs[pid][2]
+        self.found[pid] = (kind, pos)
+        self.skip.add(pid)
+
+
+def ts_packet_start(buf, at, last):
+    """(position, bytes from one packet to the next) of the first packets in a row in buf from at on, or None. last:
+    the file ends with buf, so fewer are enough at its end."""
+    at = buf.find(b"G", at)
+    while at >= 0:
+        for size in TS_SIZES:
+            there = buf[at:at + (TS_SYNCS - 1) * size + 1:size]
+            if there.count(b"G") == len(there) and (len(there) == TS_SYNCS or last):
+                if size == 192:  # M2TS: the 4 bytes of time before each packet can hold the same byte again and again
+                    at = max(q for q in range(at, at + 5)
+                             if (more := buf[q:q + (TS_SYNCS - 1) * size + 1:size]) and more.count(b"G") == len(more))
+                return at, size
+        at = buf.find(b"G", at + 1)
+    return None
+
+
+def ts_lost_audio(path, known):
+    """TsAudio of the whole TS at path, read once from its start to its end. Damaged stretches are passed over, as
+    ffmpeg does. Raises OSError, or ValueError when the file ends before its size or has no TS packets."""
+    audio, seen = TsAudio(known), False
+    with open(path, "rb", buffering=0) as f:
+        total = os.fstat(f.fileno()).st_size
+        buf, base, at, size, last = b"", 0, 0, 0, False
+        while not last:
+            new = f.read(TS_READ)
+            last = not new
+            buf, base, at = buf[at:] + new, base + at, 0
+            while True:
+                n = (len(buf) - at) // size if size else 0
+                if size and last and (len(buf) - at) % size >= 188:  # the last packet, without its extra bytes
+                    n += 1
+                sync = buf[at:at + n * size:size] if n else b""
+                good = n if sync.count(b"G") == n else n - len(sync.lstrip(b"G"))
+                if good:
+                    audio.packets(buf, at, size, good, base)
+                    seen, at = True, at + good * size
+                if size and good == n:
+                    break  # the rest of a packet comes with the next read
+                found = ts_packet_start(buf, at, last)
+                if not found:
+                    size, at = 0, max(at, len(buf) - TS_SYNCS * TS_SIZES[-1])
+                    break
+                at, size = found
+        if base + len(buf) < total:
+            raise ValueError(f"the file ended at byte {base + len(buf):,} of {total:,}")
+    if not seen:
+        raise ValueError("no TS packets found")
+    return audio
 
 
 def late_audio_problem(log, info, src):
     """Why the last encode written to log is not taken, or None: the source src has audio that its probe info does not
     list, as it starts after what ffprobe reads to list the streams (#97), so the output has no sound from it; or that
     cannot be told. ffmpeg's report of the encode, which read the whole source, tells of each new stream (FRAME_SIZES,
-    "new"), but in a TS, which lists streams before their packets, not of one with a lower index than a stream that
-    spoke before it: the streams of the source there are then looked at (ts_streams_at). Not found: audio that takes
-    over the PID of a data stream (#100), which is no new stream."""
+    "new"). A TS lists streams before their packets, by PID, and there ffmpeg does not tell of one with a lower index
+    than a stream that spoke before it, nor of audio on a PID it has as a stream of another kind (#100). Both need a
+    stream that is neither the video nor audio, listed at first or new: such a TS is read once more to its end, and
+    only audio that is in its track list and has packets, or whose packets show it, counts (TsAudio, #101)."""
     rec = FRAME_SIZES.get(str(log))
     new = rec.get("new") or [] if isinstance(rec, dict) else []
     for kind, index, pos in new:
         if kind == "audio":
             at = f", at byte {pos:,}" if pos is not None else ""
             return f"{LATE_AUDIO} (ffmpeg: New audio stream, index {index}{at}): {LATE_AUDIO_WHY}"
-    if (info.get("format") or {}).get("format_name") != "mpegts":
+    if (info.get("format") or {}).get("format_name") != "mpegts" \
+            or not new and all(s.get("codec_type") in ("video", "audio") for s in info["streams"]):
         return None
-    listed = {s.get("id") for s in info["streams"]}
-    expected = len(info["streams"])
-    for kind, index, pos in new:
-        if index > expected:  # the streams from expected to index - 1 are not told of, nor will be
-            if pos is None:
-                raise ValueError("ffmpeg gives no place for a new stream")
-            audio = [str(s.get("id")) for s in ts_streams_at(src, max(0, pos - TS_LOOK_BEFORE))
-                     if s.get("codec_type") == "audio" and s.get("id") not in listed]
-            if audio:
-                return f"{LATE_AUDIO} (PID {', '.join(audio)}, somewhere near byte {pos:,}): {LATE_AUDIO_WHY}"
-        expected = max(expected, index + 1)
+    listed = [s.get("id") for s in info["streams"] if s.get("codec_type") == "audio"]
+    if None in listed:
+        raise ValueError("ffprobe gives no PID for an audio track")
+    known = {int(pid, 0) for pid in listed}
+    say(f"    reading the source once more ({os.path.getsize(src) / 1e9:.2f} GB) for audio that its data or subtitle "
+        "tracks can hide from ffmpeg")
+    audio = ts_lost_audio(src, known)
+    if audio.found:
+        tracks = "; ".join(f"PID {pid:#x}, {name}, from byte {pos:,}" for pid, (name, pos) in audio.found.items())
+        return f"{LATE_AUDIO} ({tracks}): {LATE_AUDIO_WHY}"
+    if audio.scrambled:
+        pid, (name, pos) = next(iter(audio.scrambled.items()))
+        raise ValueError(f"PID {pid:#x}, {name}, is scrambled from byte {pos:,}")
     return None
 
 
