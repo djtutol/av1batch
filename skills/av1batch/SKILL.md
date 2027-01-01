@@ -85,6 +85,7 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   (`delete-dups: skipped this run (N file(s) left out for safety; ...)`, also in the `Result:` line and shown by `--dry-run`; `--find-dups` says a run would delete none):
   tell the user to resolve them and run again.
   Any error reading, deleting or recording during `--delete-dups` ends the run (`Stopping: --delete-dups met an error`, exit code 3): no more copies are deleted and nothing is converted. Tell the user the cause.
+  A copy that vanishes or changes just before its delete is kept, and the run can go on.
   A new video at a path an old record names, or a plain video in this run's backup or archive folder, is left out too:
   to process it again, the user puts it at a path both outside this run's backup and archive folders and named by no record
   (renaming it inside those folders is not enough). Never suggest editing `originals.tsv`.

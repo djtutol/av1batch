@@ -729,11 +729,126 @@ class NothingCut(Safe):
         self.assertEqual({k: v for k, v in av1batch.load_state(self.state).items() if v}, {"x.mp4": "fail", "b.mp4": "done"})
         self.assertIsNone(self.main(self.root, *CONV, "--find-dups"), self.out)
 
+    PARTS = [c.encode()[:n] for c in ("é", "€", "\U0001f600") for n in range(1, len(c.encode()))]  # of 2, 3 and 4 bytes
+
+    def test_a_line_that_ends_in_a_part_of_a_character_is_no_result(self):
+        """Not what is left of it without that part either: whatever it says, it was not written whole."""
+        b = self.put("b.mp4", SRC_BYTES)
+        for part in self.PARTS:
+            for status in ("done", "skip_av1", "skip_ratio", "fail", "dup_deleted"):
+                line = f"b.mp4\t{status}".encode() + part
+                for end in (b"", b"\n", b"\r\n", b"\r"):
+                    with self.subTest(part=part, status=status, end=end):
+                        self.state_text(self.OLD.encode() + line + end)
+                        self.assertEqual(av1batch.load_state(self.state).get("b.mp4"), None)
+            self.encoded.clear()
+            shutil.rmtree(self.backup, True)
+            self.write(b, SRC_BYTES)
+            if b.with_suffix(".mkv").exists():  # of the part before
+                b.with_suffix(".mkv").unlink()
+            before = self.state_text(self.OLD.encode() + b"b.mp4\tskip_ratio" + part + b"\n").read_bytes()
+            self.assertIsNone(self.main(self.root, *CONV), self.out)
+            self.assertEqual(self.encoded, ["b.mp4"])
+            self.assertTrue(self.state.read_bytes().startswith(before))
+
+    def test_a_whole_row_before_after_or_beside_such_a_line_counts(self):
+        line = ROW.format("b.mp4").encode()[:-2] + b"\xe2\r\n"
+        whole = b"b.mp4\tskip_ratio\t5\t5\t1.000\t0\t\n"
+        for text, aside in ((whole + line, b""), (line + whole, b""), (line, whole), (whole + line, whole)):
+            with self.subTest(text=text, aside=aside):
+                self.state_text(text)
+                self.state_text(aside, self.aside.name)
+                self.assertEqual(av1batch.load_state(self.state), {"b.mp4": "skip_ratio"})
+                for _ in range(2):
+                    av1batch.save_rows(self.state)
+                    self.assertEqual(av1batch.load_state(self.state), {"b.mp4": "skip_ratio"})
+                self.assertTrue(self.state.read_bytes().startswith(text))
+
+    def test_such_a_line_deletes_nothing(self):
+        """A whole row of a conversion but for the last byte of its hash: without the hash, the video that has the name of
+        the output now would be taken for it, and the copy of the original deleted."""
+        self.put("video.mkv", SRC_BYTES + b"another video")
+        self.put("p/video.mp4", SRC_BYTES)
+        self.write(self.backup / "video.mp4", SRC_BYTES)
+        row = f"video.mp4\tdone\t{len(SRC_BYTES)}\t5\t0.000\t3\tout_md5=".encode() + b"0" * 31
+        for part in self.PARTS:
+            with self.subTest(part=part):
+                self.put("p/video.mp4", SRC_BYTES)
+                self.state_text(row + part + b"\r\n" + ROW.format("other.mp4").encode())
+                self.assertIsNone(self.main(self.root, *SKIP, "--delete-dups"), self.out)
+                self.assertEqual(sums(tree(self.root)), sums(self.data))
+                self.assertIsNone(self.main(self.root, "--find-dups"), self.out)
+                self.assertIn("duplicates: 0 file(s)", self.out)
+
     def test_text_that_is_not_utf_8_still_stops_it(self):
         self.put("한글.mp4", SRC_BYTES)
         before = self.state_text("한글.mp4\tdone\t5\t5\t1.000\t0\t\n".encode("cp949")).read_bytes()
         self.assertIsInstance(self.main(self.root, *CONV), str)
         self.assertEqual((self.encoded, self.state.read_bytes()), ([], before))
+
+    def no_sync(self, times=10 ** 9):
+        """The disk does not confirm what is written to state.tsv, this many times."""
+        real, left = av1batch.sync_fd, [times]
+
+        def sync(fd):
+            if left[0] and os.path.samestat(os.fstat(fd), os.stat(self.state)):
+                left[0] -= 1
+                raise OSError(errno.EIO, "I/O error")
+            return real(fd)
+        return mock.patch.object(av1batch, "sync_fd", sync)
+
+    def count(self, rel):
+        return sum(line.startswith(rel + "\t") for line in self.text().split("\n"))
+
+    def test_rows_beside_it_stay_until_the_disk_confirms_them_at_the_start(self):
+        """Also when state.tsv has them already, by an earlier try or an earlier run."""
+        self.put("b.mp4", SRC_BYTES)
+        row = ROW.format("a.mp4")
+        for there in ("", row):
+            with self.subTest(there=there):
+                self.state_text(self.OLD + there)
+                self.state_text(row, self.aside.name)
+                self.encoded.clear()
+                for _ in range(2):
+                    with self.no_sync(), mock.patch.object(av1batch, "STATE_TRIES", 3):
+                        code = self.main(self.root, *SKIP)
+                    self.assertIsInstance(code, str, self.out)  # exit code 1
+                    self.assertIn("I/O error", code)
+                    self.assertEqual(self.aside.read_text(encoding="utf-8"), row)
+                    self.assertEqual((self.text(), self.encoded), (self.OLD + row, []))
+                self.assertIsNone(self.main(self.root, *SKIP), self.out)
+                self.assertFalse(self.aside.exists())
+                self.assertEqual(self.text(), self.OLD + row)
+
+    def merge_at_the_end(self, times):
+        """A run whose first result goes beside state.tsv, as the file is held then, and whose sync fails so often."""
+        self.put("a.mp4", SRC_BYTES + b"1")
+        self.put("b.mp4", SRC_BYTES)
+        real, held = Path.open, [2]
+
+        def open_(p, mode="r", *a, **kw):
+            if held[0] and p == self.state and "a" in mode and self.encoded:
+                held[0] -= 1
+                in_use(p)
+            return real(p, mode, *a, **kw)
+        with self.no_sync(times), mock.patch.object(Path, "open", open_), mock.patch.object(av1batch, "STATE_TRIES", 2):
+            return self.main(self.root, *CONV)
+
+    def test_rows_beside_it_stay_until_the_disk_confirms_them_in_a_run(self):
+        self.assertEqual(self.merge_at_the_end(10 ** 9), 3, self.out)
+        self.assertIn("WARNING: cannot write", self.out)
+        self.assertIn("exit code 3", self.out)
+        self.assertEqual([r.split("\t")[0] for r in av1batch.unsaved_rows(self.state)[0]], ["a.mp4", "b.mp4"])
+        self.assertEqual((self.count("a.mp4"), self.count("b.mp4")), (1, 1), self.text())
+        self.assertIsNone(self.main(self.root, *CONV), self.out)
+        self.assertFalse(self.aside.exists())
+        self.assertEqual((self.count("a.mp4"), self.count("b.mp4")), (1, 1), self.text())
+
+    def test_confirmed_at_the_second_try(self):
+        self.assertIsNone(self.merge_at_the_end(1), self.out)
+        self.assertFalse(self.aside.exists())
+        self.assertEqual((self.count("a.mp4"), self.count("b.mp4")), (1, 1), self.text())
+        self.assertEqual(self.encoded, ["a.mp4", "b.mp4"])
 
     def test_rows_moved_in_once_when_the_disk_does_not_confirm_them(self):
         """The write went through, and only the sync failed: the next try adds none of them again."""

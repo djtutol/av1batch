@@ -332,8 +332,8 @@ def fps(vs):
 def state_lines(path):
     """The lines of state.tsv, split at LF, CRLF and a lone CR, as a text-mode read splits them: a file name may hold
     another line break, such as U+2028, and str.splitlines() would cut its row there (#47). [] when there is no file.
-    A write that failed may have left a part of a row (append_rows), cut in the middle of a character too: that
-    character is left out. Any other text that is not UTF-8 raises UnicodeDecodeError.
+    A write that failed may have left a part of a row (append_rows), cut in the middle of a character too: a line that
+    ends so is left out whole, as no result. Any other text that is not UTF-8 raises UnicodeDecodeError.
     The rows kept beside it (unsaved_rows) that it lacks follow, as they are newer; they are read first, so that rows a
     run moves into state.tsv meanwhile are not missed."""
     rows, _ = unsaved_rows(path)
@@ -345,7 +345,6 @@ def state_lines(path):
             except UnicodeDecodeError as e:
                 if e.reason != "unexpected end of data":
                     raise
-                lines.append(line[:e.start].decode("utf-8"))
     return lines + "\n".join(rows_lacking(lines, rows)).replace("\r", "\n").split("\n") if rows else lines
 
 
@@ -495,7 +494,8 @@ def retry_state(fn, tries=None):
 
 def save_rows(path, row=None, tries=None):
     """Move the rows kept beside state.tsv (append_state) that it lacks into it, then row. Without any, only see that
-    state.tsv can be written. Returns how many lines beside it were not whole rows: those are dropped. Raises OSError,
+    state.tsv can be written. The file beside it goes only once the disk has confirmed state.tsv with its rows, also
+    those an earlier try wrote. Returns how many lines beside it were not whole rows: those are dropped. Raises OSError,
     UnsavedLeft when all is in state.tsv and only the file beside it is left (not raised with a row: it is tried again
     with the next one)."""
     aside, bad = unsaved_path(path), 0
@@ -507,7 +507,7 @@ def save_rows(path, row=None, tries=None):
         if rows:  # row too: an earlier try may have written it all, and failed only to sync it
             lines = path.read_text(encoding="utf-8", errors="surrogateescape").split("\n") if path.exists() else []
             new = rows_lacking(lines, new)
-        if new:
+        if new or rows:
             append_rows(path, "".join(r + "\n" for r in new), sync=bool(rows))
         elif path.exists():
             path.open("a").close()
