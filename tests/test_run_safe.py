@@ -147,6 +147,8 @@ class TwoFilesOneKey(Safe):
         self.k, self.kelvin = self.put("K.mp4", SMALL), self.put(KELVIN, SRC_BYTES)
         if os.path.samefile(self.k, self.kelvin):
             self.skipTest("this file system gives both names to one file")
+        if len(list(self.root.rglob("*.mp4"))) < 2:
+            self.skipTest("Path.rglob of this Python (3.8 on Windows) lists one of the two: the other is never an input")
 
     def test_the_result_of_one_is_not_that_of_the_other(self):
         self.put("K.mp4", SRC_BYTES + b"1")
@@ -174,6 +176,13 @@ class TwoFilesOneKey(Safe):
         self.assertFalse(self.kelvin.exists())
         self.assertEqual(sorted(self.encoded), ["K.mp4", "K.mp4"])
 
+    def test_hard_links_are_files_of_their_own(self):
+        os.link(self.kelvin, self.root / "link.mp4")
+        self.assertIsNone(self.main(self.root, *CONV), self.out)
+        self.assertEqual(sorted(self.encoded), sorted([KELVIN, "link.mp4"]))
+
+
+class FileNumbers(Safe):
     def test_numbers_that_prove_nothing(self):
         """Two files m.mp4 in folders with one number: one file only with one number that is not 0, and one size."""
         one, other = self.put("A/m.mp4", SRC_BYTES), self.put("B/m.mp4", SRC_BYTES + b"more")
@@ -183,11 +192,6 @@ class TwoFilesOneKey(Safe):
                 with self.subTest(sizes=sizes, ino=ino):
                     found = av1batch.same_entries({str(one): st(sizes[0], ino), str(other): st(sizes[1], ino)})
                     self.assertEqual(found, {str(other): str(one)} if same else {})
-
-    def test_hard_links_are_files_of_their_own(self):
-        os.link(self.kelvin, self.root / "link.mp4")
-        self.assertIsNone(self.main(self.root, *CONV), self.out)
-        self.assertEqual(sorted(self.encoded), sorted([KELVIN, "link.mp4"]))
 
 
 class DeleteStops(Safe):
@@ -216,10 +220,11 @@ class DeleteStops(Safe):
         self.stopped_at_delete(code)
 
     def test_the_delete_itself_fails(self):
-        real = Path.unlink
+        real, left = Path.unlink, [1]  # once: elsewhere than on Windows the name goes back by a link and an unlink
 
         def unlink(p, *a, **kw):
-            if p.name.startswith("b.mp4" + av1batch.QUARANTINE[0]):
+            if p.name.startswith("b.mp4" + av1batch.QUARANTINE[0]) and left[0]:
+                left[0] = 0
                 raise OSError(errno.EIO, "I/O error", str(p))
             return real(p, *a, **kw)
         with mock.patch.object(Path, "unlink", unlink):
