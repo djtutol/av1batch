@@ -23,6 +23,13 @@ from stat import S_ISDIR, S_ISREG
 FFDIR = os.environ.get("AV1BATCH_FFDIR")
 FFMPEG, FFPROBE = (shutil.which(n, path=FFDIR) or n for n in ("ffmpeg", "ffprobe"))
 VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm"}
+# other video types: not converted, deleted or moved, but counted and said (#75). A type is not added to VIDEO_EXT alone:
+# --delete-dups and --collect-vr would then take its files and their outputs into account, and delete or move others. And
+# one film is often several files of some of these, so a file converted alone would take its part out of them: the .vob
+# of a DVD (VIDEO_TS), the .mxf of a camera card (whose sound can be in files of its own)
+OTHER_EXT = {".mts", ".m2t", ".trp", ".tp", ".3gp", ".3g2", ".asf", ".ogv", ".f4v", ".vob", ".mxf", ".rm", ".rmvb",
+             ".divx", ".ogm", ".m1v", ".m2v", ".mpe", ".m2p", ".mpv", ".mod", ".tod", ".dv", ".qt", ".wtv", ".dvr-ms",
+             ".mk3d", ".evo", ".amv", ".ivf"}
 HWDEC_CODECS = {"h264", "hevc", "vp9", "av1", "mpeg2video"}
 TMP_SUFFIX = ".av1tmp.mkv"
 TRIAL_DIR = "av1batch-trial"  # --try outputs; a folder run leaves these folders out
@@ -34,15 +41,24 @@ HDR_TAGS = {"smpte2084", "arib-std-b67", "bt2020"}
 # ffmpeg and ffprobe write UTF-8 (JSON, file names in messages) whatever the console code page, e.g. CP949
 TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 FINAL_STATES = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe"}
+# tried again with --retry-failed. skip_noprobe: a file with sound and no video, and up to 0.5.3 also one that could not
+# be read, such as a file locked or half downloaded then (now "fail": #75)
+RETRY_STATES = {"fail", "skip_noprobe"}
 # a folder run leaves out video files of this many bytes or less, and says how many (--try takes any size)
 MIN_BYTES = 1_000_000
 # exit codes: 0 finished with no failed file; 1 cannot start (setup: ffmpeg, encoder, another run, ...);
 # 2 wrong arguments (argparse, or --delete-original, turned off); FAILED_EXIT finished, but a file failed (or a converted
-# file's folder could not be written to the disk: an I/O error); SOURCE_ERRORS_EXIT finished with no failed
-# file, but a file was converted from a source that gave errors while it was read (source_errors): its original is
-# kept, even with --delete-original; 130 interrupted (Ctrl+C)
+# file's folder could not be written to the disk: an I/O error; or results could not be written to state.tsv);
+# SOURCE_ERRORS_EXIT finished with no failed file, but a file was converted from a source that gave errors while it was
+# read (source_errors): its original is kept, even with --delete-original; LOW_SPACE_EXIT stopped before the end, with no
+# failed file, for want of free space; 130 interrupted (Ctrl+C). The first of 3, 5, 4 that holds
 FAILED_EXIT = 3
 SOURCE_ERRORS_EXIT = 4
+LOW_SPACE_EXIT = 5
+# a state.tsv another program holds open is tried this many times, this many seconds apart, before its rows are kept
+# beside it (append_state)
+STATE_TRIES = 10
+STATE_WAIT = 0.5
 # set in the background copy of a run that --detach starts: a token, never a path. Once it holds the root's lock,
 # that run creates <root>/.av1batch/detach-<token>.ready (a new file only). A value of another form is ignored,
 # and a run without --detach ignores it whatever it is
@@ -315,10 +331,73 @@ def fps(vs):
 
 def state_lines(path):
     """The lines of state.tsv, split at LF, CRLF and a lone CR, as a text-mode read splits them: a file name may hold
-    another line break, such as U+2028, and str.splitlines() would cut its row there (#47). [] when there is no file."""
-    if not path.exists():
-        return []
-    return path.read_text(encoding="utf-8").split("\n")
+    another line break, such as U+2028, and str.splitlines() would cut its row there (#47). [] when there is no file.
+    A write that failed may have left a part of a row (append_rows), cut in the middle of a character too: a line that
+    ends so is left out whole, as no result. Any other text that is not UTF-8 raises UnicodeDecodeError.
+    The rows kept beside it (unsaved_rows) that it lacks follow, as they are newer; they are read first, so that rows a
+    run moves into state.tsv meanwhile are not missed."""
+    rows, _ = unsaved_rows(path)
+    lines = []
+    if path.exists():
+        for line in path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"):
+            try:
+                lines.append(line.decode("utf-8"))
+            except UnicodeDecodeError as e:
+                if e.reason != "unexpected end of data":
+                    raise
+    return lines + "\n".join(rows_lacking(lines, rows)).replace("\r", "\n").split("\n") if rows else lines
+
+
+def unsaved_path(state_path):
+    """Where rows are kept while another program holds state.tsv (append_state)."""
+    return state_path.with_name("state.unsaved.tsv")
+
+
+STATUSES = FINAL_STATES | RETRY_STATES | {"dup_deleted"}
+
+
+def whole_row(row):
+    """True for a row as append_state writes it: seven fields, each of its own form, a conversion with the MD5 of its
+    output. A row cut short anywhere is not one."""
+    f = row.split("\t")
+    return (len(f) == 7 and bool(f[0]) and f[1] in STATUSES and all(re.fullmatch(r"\d+", f[i], re.A) for i in (2, 3, 5))
+            and bool(re.fullmatch(r"(\d+\.\d{3})?", f[4], re.A)) and "\n" not in row
+            and (f[1] != "done" or f[6].startswith(MOVED) or bool(re.search(r"\bout_md5=[0-9a-f]{32}\b", f[6]))))
+
+
+def unsaved_rows(state_path):
+    """(the whole rows kept beside state.tsv, how many lines there are not whole rows). A line with no line break after
+    it, one cut short or one that is not UTF-8 is no result: it is ground for nothing, and stops nothing."""
+    try:
+        *lines, last = unsaved_path(state_path).read_bytes().split(b"\n")
+    except FileNotFoundError:
+        return [], 0
+    rows, bad = [], int(bool(last))
+    for line in lines:
+        try:
+            row = line.decode("utf-8")
+        except UnicodeDecodeError:
+            bad += 1
+            continue
+        row = row[:-1] if row.endswith("\r") else row
+        if whole_row(row):
+            rows.append(row)
+        else:
+            bad += bool(row)
+    return rows, bad
+
+
+def rows_lacking(lines, rows):
+    """Those of rows, kept beside state.tsv, that its lines lack. A row is there when the last row of its file is the
+    same, or when it is there at all and rows has a later one of its file. So rows moved in by a run that could not
+    remove the file beside it, or was cut short, do not go in again."""
+    there, last, final = set(lines), {}, {}
+    for line in lines:
+        last[line.partition("\t")[0]] = line
+    for n, row in enumerate(rows):
+        final[row.partition("\t")[0]] = n
+    return [row for n, row in enumerate(rows) for rel in [row.partition("\t")[0]]
+            if not (row in there and (last.get(rel) == row or final[rel] > n))]
 
 
 def load_state(path):
@@ -330,11 +409,115 @@ def load_state(path):
     return st
 
 
-def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
-    ratio = f"{out_size / src_size:.3f}" if src_size and out_size else ""
+class StateLost(OSError):
+    """A row could be written neither to state.tsv nor beside it: the run stops before its next file."""
+
+
+class UnsavedLeft(OSError):
+    """The rows kept beside state.tsv are in it, but the file they were in could not be removed."""
+
+
+def append_rows(path, text, sync=False):
+    """Add text, whole rows, to the end of state.tsv. What is in the file stays as it is, whatever fails: another program
+    may have written there too. So a failed write can leave a part of a row at the end: the next one starts on a new
+    line (state_unended), and the last row of a file counts. sync: on the disk itself when this returns."""
     lead = "\n" * state_unended(path)
     with path.open("a", encoding="utf-8") as f:
-        f.write(lead + f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}\n")
+        f.write(lead + text)
+        if sync:
+            f.flush()
+            sync_fd(f.fileno())
+
+
+def keep_beside(path, row):
+    """Write row to the file beside state.tsv: a new copy of it takes its place, so it holds whole rows only."""
+    aside = unsaved_path(path)
+    if not whole_row(row):  # a tab or line break in the file's name
+        raise OSError("the row would not be read back whole")
+    new = aside.with_name(aside.name + ".new")
+    try:
+        with new.open("wb") as f:
+            f.write("".join(r + "\n" for r in [*unsaved_rows(path)[0], row]).encode("utf-8"))
+            f.flush()
+            sync_fd(f.fileno())
+        os.replace(new, aside)
+    except BaseException:
+        try:
+            new.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def append_state(path, rel, status, src_size=0, out_size=0, secs=0.0, note=""):
+    """Append a row to state.tsv. While another program holds the file (Excel), the row is tried for a few seconds, then
+    kept in a file beside it, which every reader reads too (state_lines), and goes into state.tsv with the next row it
+    takes, at the end of the run or at the start of the next one (save_rows). So the run goes on, and no later run takes
+    a file handled now for a new one (#75). Raises StateLost when the row can be kept nowhere."""
+    ratio = f"{out_size / src_size:.3f}" if src_size and out_size else ""
+    note = re.sub(r"[\t\r\n]+", " ", note)
+    row = f"{rel}\t{status}\t{src_size}\t{out_size}\t{ratio}\t{secs:.0f}\t{note}"
+    aside = unsaved_path(path)
+    waiting = os.path.lexists(aside)
+
+    def keep(e):
+        try:
+            keep_beside(path, row)
+        except OSError as e2:
+            raise StateLost(f"cannot write {path} ({e}), nor {aside} ({e2}); the result of {rel} ({status}) is not "
+                            "recorded") from e2
+    try:
+        if waiting:  # one try for each row then: the run does not wait for it again and again
+            save_rows(path, row, tries=1)
+        else:
+            retry_state(lambda: append_rows(path, row + "\n"))
+    except OSError as e:
+        keep(e)
+        if not waiting:
+            say(f"    WARNING: cannot write {path} ({e}). Results are kept in {aside.name} beside it and the run goes "
+                "on; close the program that holds it")
+    except KeyboardInterrupt as e:  # while it waited
+        keep(e)
+        raise
+
+
+def retry_state(fn, tries=None):
+    """fn(), tried again while it raises OSError: another program may hold state.tsv for a moment."""
+    for left in range((tries or STATE_TRIES) - 1, -1, -1):
+        try:
+            return fn()
+        except OSError:
+            if not left:
+                raise
+        time.sleep(STATE_WAIT)
+
+
+def save_rows(path, row=None, tries=None):
+    """Move the rows kept beside state.tsv (append_state) that it lacks into it, then row. Without any, only see that
+    state.tsv can be written. The file beside it goes only once the disk has confirmed state.tsv with its rows, also
+    those an earlier try wrote. Returns how many lines beside it were not whole rows: those are dropped. Raises OSError,
+    UnsavedLeft when all is in state.tsv and only the file beside it is left (not raised with a row: it is tried again
+    with the next one)."""
+    aside, bad = unsaved_path(path), 0
+
+    def write():
+        nonlocal bad
+        rows, bad = unsaved_rows(path)
+        new = rows + ([row] if row else [])
+        if rows:  # row too: an earlier try may have written it all, and failed only to sync it
+            lines = path.read_text(encoding="utf-8", errors="surrogateescape").split("\n") if path.exists() else []
+            new = rows_lacking(lines, new)
+        if new or rows:
+            append_rows(path, "".join(r + "\n" for r in new), sync=bool(rows))
+        elif path.exists():
+            path.open("a").close()
+    retry_state(write, tries)
+    try:
+        aside.unlink(missing_ok=True)
+    except OSError as e:
+        if not row:
+            raise UnsavedLeft(f"cannot remove {aside} ({e.strerror or e})") from e
+    return bad
 
 
 def state_unended(path):
@@ -721,6 +904,14 @@ def file_folder(path):
     return d + "\\" if d.endswith(":") else d
 
 
+def folder_path(d):
+    """Folder d by a path that Windows opens as it is. Windows drops a space or dots at the end of a path, so
+    'C:\\x\\BK ' is read as C:\\x\\BK, another folder or none, while a file in it is found (#58): such a folder is given
+    as an extended path (file_folder). Any other folder, and elsewhere than Windows each one, as it is."""
+    s = os.fspath(d)
+    return file_folder(os.path.join(s, "x")) if os.name == "nt" and re.search(r"[ .](\\|/|$)", s) else s
+
+
 SHORT_SHAPE = re.compile(r"~\d")  # in a recorded name: it may be a file's 8.3 short name (#56)
 
 
@@ -785,23 +976,37 @@ def collect_group(root, key, dirs, state, state_path, kept_here=None, stays=lamb
     an original kept at its own path for errors reading the source, and its output, which state.tsv and
     originals.tsv know at that path only. A group with a file stays(p) gives a reason for (one the run leaves out
     as a kept original, or whose folder it cannot tell from one: #52) is not gathered at all: no file of it is moved,
-    so no target folder is chosen without that file (PR #55 review 2). Emptied folders are removed."""
+    so no target folder is chosen without that file (PR #55 review 2). Nor is one with a file or folder that cannot be
+    read, for the same reason. Emptied folders are removed.
+    Returns False when an error left the group, or the rest of it, where it was."""
     stay = {r: "original kept at its own path (errors reading the source)" for r in kept_here or {}}
     stay.update({o: f"output of {r}, whose original is kept at its own path" for r, o in (kept_here or {}).items()})
-    files = sorted((p for d in dirs if d.is_dir() for p in d.iterdir()
-                    if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.endswith(TMP_SUFFIX)
-                    and vr_group(p, root) == key), key=natural)
+    group, files = f"{key[1][0].upper()}-{key[1][1]:03d}", []
+    for d in dirs:
+        try:
+            for p in d.iterdir():
+                if p.suffix.lower() in VIDEO_EXT and not p.name.endswith(TMP_SUFFIX) and vr_group(p, root) == key:
+                    try:
+                        if S_ISREG(p.stat().st_mode):
+                            files.append(p)
+                    except FileNotFoundError:  # gone, or a link to nothing
+                        pass
+        except (FileNotFoundError, NotADirectoryError):  # the folder is gone
+            pass
+        except OSError as e:
+            say(f"    collect: {group} not gathered: cannot read a file or folder of it ({e})")
+            return False
+    files.sort(key=natural)
     folders = {p.parent for p in files}
     if len(folders) < 2:
-        return
+        return True
     why = next(((p, w) for p, w in ((p, stays(p)) for p in files) if w), None)
     if why:
-        say(f"    collect: {key[1][0].upper()}-{key[1][1]:03d} not gathered: {why[0].relative_to(root)} is left out "
-            f"of this run: {why[1]}")
-        return
+        say(f"    collect: {group} not gathered: {why[0].relative_to(root)} is left out of this run: {why[1]}")
+        return True
     target = max(folders, key=lambda d: (name_key(d.name) == key[1], sum(p.parent == d for p in files),
                                          d == files[0].parent))
-    moved = 0
+    moved, whole = 0, True
     for p in files:
         dst = target / p.name
         if p.parent == target:
@@ -812,12 +1017,17 @@ def collect_group(root, key, dirs, state, state_path, kept_here=None, stays=lamb
         if dst.exists():
             say(f"    collect: {p.relative_to(root)} left in place, {p.name} already in target folder")
             continue
-        p.rename(dst)  # same drive: a rename
+        try:
+            p.rename(dst)  # same drive: a rename
+        except OSError as e:  # held open by another program, or gone: the rest of the group stays too
+            say(f"    collect: {p.relative_to(root)} left in place, cannot move it ({e}); no more of its group is moved")
+            whole = False
+            break
         rel, new_rel = p.relative_to(root).as_posix(), dst.relative_to(root).as_posix()
         if rel in state:  # keep its result, so a moved skip/fail is not tried again. A move, not a conversion:
             # readers leave rows noted MOVED out of conversion totals (the row at rel keeps the sizes)
             state[new_rel] = state[rel]
-            append_state(state_path, new_rel, state[rel], dst.stat().st_size, 0, 0, f"{MOVED}{rel}")
+            append_state(state_path, new_rel, state[rel], (file_state(dst) or (0, 0, 0))[2], 0, 0, f"{MOVED}{rel}")
         moved += 1
     for d in folders - {target}:
         try:
@@ -825,7 +1035,8 @@ def collect_group(root, key, dirs, state, state_path, kept_here=None, stays=lamb
         except OSError:
             pass
     if moved:
-        say(f"    collect: {moved} file(s) of {key[1][0].upper()}-{key[1][1]:03d} -> {target.relative_to(root)}")
+        say(f"    collect: {moved} file(s) of {group} -> {target.relative_to(root)}")
+    return whole
 
 
 # MD5 of a file on a Windows drive that WSL may not have mounted (the archive drive)
@@ -848,15 +1059,20 @@ def file_digest(p, h):
 
 
 def win_md5(winpath):
+    """MD5 of the file at winpath, None when there is none. Raises OSError when it cannot be read."""
     enc = base64.b64encode(HASH_PS.encode("utf-16-le")).decode()
     env = {**os.environ, "AV1_SRC": winpath, "WSLENV": "AV1_SRC"}
     try:
         r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
                            env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=3 * 3600)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except subprocess.TimeoutExpired:
+        raise OSError(f"reading {winpath} took too long") from None
     out = r.stdout.decode(errors="replace").split()
-    return out[-1].lower() if out and len(out[-1]) == 32 else None
+    if out and re.fullmatch("[0-9a-fA-F]{32}", out[-1]):
+        return out[-1].lower()
+    if out[-1:] == ["MISSING"]:
+        return None
+    raise OSError(f"cannot read {winpath}")
 
 
 def same_file(a, b):
@@ -923,7 +1139,7 @@ def sync_folder(path):
 def make_folder(path):
     """Make folder path and the folders above it that are missing, each written into the folder above it on the disk
     (sync_folder), before a file in it takes the place of an original. Raises OSError."""
-    path, missing = os.fspath(path), []
+    path, missing = folder_path(path), []
     p = path
     while not os.path.isdir(p) and os.path.dirname(p) != p:
         missing.append(p)
@@ -1007,10 +1223,11 @@ def on_exfat(path):
         return ok and name.value.lower() == "exfat"
 
 
-def remove_verified(path, expect, also=None, copied=None):
+def remove_verified(path, expect, also=None, copied=None, errors=None):
     """Delete path only if it is still the file that was checked (file_id expect) and also() holds.
     The file is first renamed to a name nobody else uses, so what is checked is what gets deleted,
-    even if path is swapped meanwhile. Otherwise it goes back unchanged. Returns True when deleted."""
+    even if path is swapped meanwhile. Otherwise it goes back unchanged. Returns True when deleted. errors: a list that
+    gets the error, if one kept it from being checked or deleted."""
     if copied and file_state(path) != expect:
         return False
     q = path.with_name(f"{path.name}{QUARANTINE[0]}{os.getpid()}-{secrets.token_hex(4)}")
@@ -1035,8 +1252,9 @@ def remove_verified(path, expect, also=None, copied=None):
                 os.chmod(q, 0o666)  # Windows refuses to delete a read-only file
                 q.unlink()
             return True
-    except OSError:
-        pass
+    except OSError as e:
+        if errors is not None:
+            errors.append(e.with_traceback(None))
     if not move_to_backup(q, path):  # no-replace: a file put at path meanwhile is kept too
         say(f"    kept {q}: {path} was taken meanwhile")
     return False
@@ -1066,14 +1284,40 @@ def restore_quarantined(folder, on_restore=None, recorded=None, protected=None):
                     say(f"    kept {q}: {name} is taken")
 
 
-def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambda p: False, why="report only"):
+class DeleteStopped(Exception):
+    """--delete-dups met an error reading, deleting or writing a record: nothing more is deleted, and the run ends."""
+
+    def __init__(self, why, deleted):
+        super().__init__(why)
+        self.deleted = deleted
+
+
+def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambda p: False, why="report only",
+              unread=None, same=None):
     """Find video files with the same content and write them to <work>/duplicates.tsv.
     Two kinds: identical files under root (same size and MD5), and a file not yet converted that is
     identical to the original of one already converted (original in the backup dir or the archive).
     Kept copy: the converted one, else one under a top-level VR folder, else the shallower path.
     With delete, the other copies are deleted and logged. kept(p): p is a kept original's place (main), never
     in a group, even as an output found from state.tsv. why: the result of a copy a search without delete keeps
-    ('kept (<why>)'). Returns the deleted paths."""
+    ('kept (<why>)'). unread: a dict that gets each file that could not be read (its path as text), with the error, and
+    may have some already; those are in no group. same: path -> the other path of the same file (same_entries), as text.
+    Returns the deleted paths.
+    With delete, any error ends it, as in 0.5.3, whose run ended there (DeleteStopped, once the report is written): one
+    met while files are looked up, with nothing deleted, as another copy could be chosen to be kept without that file;
+    one met later, with no more deleted. So no run goes on as if it had deleted what it had not. Without delete it is
+    raised only for the hash cache, which a search can do without."""
+    unread = {} if unread is None else unread
+    same = same or {}
+    stop = None  # the first error, when it is not a file that could not be read
+
+    def size_of(p):
+        """p's size, or None when it cannot be read (gone, no access): told in unread."""
+        try:
+            return p.stat().st_size
+        except OSError as e:
+            unread.setdefault(str(p), e.with_traceback(None))
+            return None
     cache_path = work / "hash_cache.json"
     try:
         cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -1081,31 +1325,36 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
         cache = {}
 
     def cached(key, size, mtime, fn):
+        nonlocal stop
         c = cache.get(key)
         if not c or c[0] != size or c[1] != mtime:
             h = fn()
             if h is None:
                 return None
             c = cache[key] = [size, mtime, h]
-            cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+            try:
+                cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+            except OSError as e:  # the hash is right all the same: a report goes on without the cache
+                stop = stop or f"cannot write {cache_path} ({e})"
         return c[2]
 
     ids = {}  # path -> file_id when it was hashed or chosen: a delete must find that same file
 
     def md5(p):
-        st = p.stat()
-        ids[p] = file_id(st)
-        return cached(str(p), st.st_size, int(st.st_mtime), lambda: md5_file(p))
+        try:
+            st = p.stat()
+            ids[p] = file_id(st)
+            return cached(str(p), st.st_size, int(st.st_mtime), lambda: md5_file(p))
+        except OSError as e:
+            unread.setdefault(str(p), e.with_traceback(None))
+            return None
 
     def fresh_md5(p):
         """MD5 read from p's bytes now, never from the cache (whose entry a file of the same name, size
-        and mtime would reuse): the ground for a delete. None if unreadable or changed while read."""
-        try:
-            before = file_id(p.stat())
-            h = md5_file(p)
-            if file_id(p.stat()) != before:
-                return None
-        except OSError:
+        and mtime would reuse): the ground for a delete. None if changed while read; raises OSError if unreadable."""
+        before = file_id(p.stat())
+        h = md5_file(p)
+        if file_id(p.stat()) != before:
             return None
         ids[p] = before  # remove_verified then deletes only this file, as it was read
         return h
@@ -1124,7 +1373,10 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
             return md5(orig)
         if archive:
             win = archive + "\\" + d.replace("/", "\\")
-            return cached("win:" + win, size, 0, lambda: win_md5(win))
+            try:
+                return cached("win:" + win, size, 0, lambda: win_md5(win))
+            except OSError as e:
+                unread.setdefault(win, e.with_traceback(None))
         return None
 
     rel = lambda p: p.relative_to(root).as_posix()
@@ -1133,23 +1385,28 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
     # relies on and tells whether they still show p is a duplicate (the md5s above may be cached)
     rows, groups = [], []
     by_size = collections.defaultdict(list)
+    # by the path as text: on Windows pathlib takes some different names for one (K and the Kelvin sign)
+    sizes = {str(p): size_of(p) for p in files}
+    files = [p for p in files if sizes[str(p)] is not None]
     for p in files:
-        by_size[p.stat().st_size].append(p)
+        by_size[sizes[str(p)]].append(p)
     for ps in by_size.values():
         if len(ps) < 2:
             continue
         by_md5 = collections.defaultdict(list)
         for p in ps:
-            by_md5[md5(p)].append(p)
+            h = md5(p)
+            if h:
+                by_md5[h].append(p)
         for h, g in by_md5.items():
             if len(g) > 1:
                 groups.append(("same", h, sorted(g, key=keep_first),
                                lambda keep, p, h=h: fresh_md5(p) == h and fresh_md5(keep) == h))
         if len(by_md5) > 1:  # same name and size but other bytes: maybe a damaged copy, left to a person
             for name in {p.name for p in ps}:
-                g = sorted((p for p in ps if p.name == name), key=keep_first)
+                g = sorted((p for p in ps if p.name == name and str(p) not in unread), key=keep_first)
                 for p in g[1:]:
-                    rows.append(("unconfirmed", "", f"{p.stat().st_size / 1e9:.2f}", rel(g[0]), rel(p),
+                    rows.append(("unconfirmed", "", f"{sizes[str(p)] / 1e9:.2f}", rel(g[0]), rel(p),
                                  "same name and size, content differs"))
 
     # converted sources: state.tsv keeps their size; the output may have been moved by collect
@@ -1170,7 +1427,7 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
     for p in files:
         if status.get(rel(p)) == "done":
             continue
-        size = p.stat().st_size
+        size = sizes[str(p)]
         for d, dsize in done.items():
             if d == rel(p) or Path(d).name != p.name or dsize != size:
                 continue
@@ -1178,7 +1435,7 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
             # the output may have been moved (collect): a file elsewhere counts as it only with the bytes
             # state.tsv recorded for it (out_md5). Name, size or codec prove nothing: an unrelated video,
             # or p itself, could match them. A file in place must match out_md5 too, when there is one.
-            proven = lambda o: (not same_file(o, p) and out_md5[d] and o.stat().st_size == out_size[d]
+            proven = lambda o: (not same_file(o, p) and out_md5[d] and size_of(o) == out_size[d]
                                 and md5(o) == out_md5[d])
             outs = ([out] if not out_md5[d] or proven(out) else []) if out.is_file() \
                 else [o for o in by_name.get(out.name, []) if proven(o)]
@@ -1227,50 +1484,94 @@ def find_dups(root, files, state_path, backup, archive, work, delete, kept=lambd
         if where == "source":
             stay[r], stay[out] = "original kept for errors reading the source", f"output of {r}, original kept"
     deleted, dup_bytes, gone, kept = [], 0, set(), set()
+    removed = set()  # the files deleted, by the one path each has in same: not there by another path either
+    alias = lambda p: same.get(str(p), str(p))
+
+    def tell(msg):  # the run ends at an error, and not before it is told: also when its log cannot be written
+        nonlocal stop
+        try:
+            say(msg)
+        except OSError as e:
+            stop = stop or f"cannot write the log ({e})"
+    if unread and delete:
+        p, e = next(iter(unread.items()))
+        stop = f"cannot read {p} ({getattr(e, 'strerror', None) or e})" \
+            + (f" and {len(unread) - 1} more" if len(unread) > 1 else "")
     for kind, h, g, check in groups:
         keep = g[0]
-        if keep in gone:
+        if keep in gone or alias(keep) in removed:
             continue
         for p in g[1:]:
-            if same_file(keep, p) or p in gone or p in kept:  # one file is never its own duplicate
+            if same_file(keep, p) or p in gone or p in kept or alias(p) in removed:  # never its own duplicate
                 continue
             if rel(p) in stay:
-                rows.append((kind, h, f"{p.stat().st_size / 1e9:.2f}", rel(keep), rel(p), f"kept: {stay[rel(p)]}"))
-                say(f"    dup: kept {rel(p)} (same as {rel(keep)}): {stay[rel(p)]}")
+                rows.append((kind, h, f"{(sizes.get(str(p)) or 0) / 1e9:.2f}", rel(keep), rel(p), f"kept: {stay[rel(p)]}"))
+                tell(f"    dup: kept {rel(p)} (same as {rel(keep)}): {stay[rel(p)]}")
                 continue
-            gone.add(p)
-            kept.add(keep)
-            result = f"kept ({why})"
-            size = p.stat().st_size
-            dup_bytes += size
-            for f in (keep, p):
-                ids.setdefault(f, file_id(f.stat()))
-            # deleted only if p is still the file checked, and keep still the file it was compared with
-            keep_same = lambda: file_id(os.stat(keep)) == ids[keep]
-            if delete and not check(keep, p):  # read again now; a failed or differing read deletes nothing
-                result = "kept: not confirmed by reading the files again"
-                say(f"    dup: kept {rel(p)}, reading it and {rel(keep)} again did not confirm a duplicate")
-            elif delete and not remove_verified(p, ids[p], also=keep_same):
-                result = "kept: changed since it was checked"
-                say(f"    dup: kept {rel(p)}, it or {rel(keep)} changed since it was checked")
-            elif delete:
-                deleted.append(p)
-                append_state(state_path, rel(p), "dup_deleted", size, 0, 0, f"same as {rel(keep)}")
-                for d in p.parents:  # drop emptied folders, up to root
-                    if d == root or any(d.iterdir()):
-                        break
-                    d.rmdir()
-                result = "deleted"
-                say(f"    dup: deleted {rel(p)} (same as {rel(keep)})")
-            rows.append((kind, h, f"{size / 1e9:.2f}", rel(keep), rel(p), result))
-    with (work / "duplicates.tsv").open("w", encoding="utf-8") as f:
-        f.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} kind\tmd5\tsize_gb\tkeep\tduplicate\tresult\n")
-        for r in rows:
-            f.write("\t".join(r) + "\n")
+            deleting, size, result = delete and not stop, None, f"kept ({why})"
+            if delete and stop:
+                result = "kept (delete-dups stopped at an error)"
+            try:
+                size = p.stat().st_size
+                for f in (keep, p):
+                    ids.setdefault(f, file_id(f.stat()))
+                gone.add(p)
+                kept.add(keep)
+                dup_bytes += size
+                # deleted only if p is still the file checked, and keep still the file it was compared with
+                keep_same = lambda: file_id(os.stat(keep)) == ids[keep]
+                errors = []
+                if deleting and not check(keep, p):  # read again now; a differing read deletes nothing
+                    result = "kept: not confirmed by reading the files again"
+                    tell(f"    dup: kept {rel(p)}, reading it and {rel(keep)} again did not confirm a duplicate")
+                elif deleting and not remove_verified(p, ids[p], also=keep_same, errors=errors):
+                    if errors:
+                        raise errors[0]
+                    result = "kept: changed since it was checked"
+                    tell(f"    dup: kept {rel(p)}, it or {rel(keep)} changed since it was checked")
+                elif deleting:
+                    deleted.append(p)
+                    removed.add(alias(p))
+                    result = "deleted"
+            except OSError as e:
+                if deleting:
+                    stop = stop or f"cannot read or delete {rel(p)}, or read {rel(keep)} ({e})"
+                    result = "kept: an error stopped delete-dups"
+                    tell(f"    dup: kept {rel(p)}: {e}")
+                else:
+                    result = f"kept ({why}); it or the copy to keep could not be read again"
+            if result == "deleted":
+                try:
+                    append_state(state_path, rel(p), "dup_deleted", size, 0, 0, f"same as {rel(keep)}")
+                    if os.path.lexists(unsaved_path(state_path)):
+                        stop = f"cannot write {state_path}; the row of {rel(p)} is beside it, in " \
+                               f"{unsaved_path(state_path).name}, and the next run moves it in"
+                except OSError as e:  # the log and the report name it
+                    stop = str(e)
+                try:
+                    for d in () if stop else p.parents:  # drop emptied folders, up to root
+                        if d == root or any(d.iterdir()):
+                            break
+                        d.rmdir()
+                except OSError as e:
+                    stop = f"cannot remove the emptied folder of {rel(p)} ({e})"
+                tell(f"    dup: deleted {rel(p)} (same as {rel(keep)})")
+            rows.append((kind, h, "" if size is None else f"{size / 1e9:.2f}", rel(keep), rel(p), result))
+    try:
+        with (work / "duplicates.tsv").open("w", encoding="utf-8") as f:
+            f.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} kind\tmd5\tsize_gb\tkeep\tduplicate\tresult\n")
+            for r in rows:
+                f.write("\t".join(r) + "\n")
+    except OSError as e:
+        if not delete:
+            raise
+        stop = stop or f"cannot write {work / 'duplicates.tsv'} ({e})"
     n = len(gone)
-    say(f"duplicates: {n} file(s), {dup_bytes / 1e9:.1f} GB" + (f", {len(deleted)} deleted" if delete else "")
-        + (f", {sum(r[0] == 'unconfirmed' for r in rows)} unconfirmed" if any(r[0] == "unconfirmed" for r in rows) else "")
-        + f" -> {work / 'duplicates.tsv'}")
+    tell(f"duplicates: {n} file(s), {dup_bytes / 1e9:.1f} GB" + (f", {len(deleted)} deleted" if delete else "")
+         + (f", {sum(r[0] == 'unconfirmed' for r in rows)} unconfirmed" if any(r[0] == "unconfirmed" for r in rows) else "")
+         + f" -> {work / 'duplicates.tsv'}")
+    if stop:
+        raise DeleteStopped(stop, len(deleted))
     return deleted
 
 
@@ -3565,7 +3866,11 @@ def detach(root):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     work = root / ".av1batch"
-    work.mkdir(parents=True, exist_ok=True)
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        sys.exit(f"Cannot make {work} ({e.strerror or e}), where a run keeps its records; no video was changed. Make the "
+                 "folder writable, then run again.")
     out_path, log = work / "run.out", work / "av1batch.log"
     while True:  # this run's header in run.out, and its ready file: never an earlier run's
         token = secrets.token_hex(6)
@@ -3940,9 +4245,21 @@ def original_filter(root, held, originals, changing):
     return kept, unsure
 
 
+def check_listed(root):
+    """End the run when root cannot be listed: a walk takes it for an empty folder, without a word (#75)."""
+    try:
+        with os.scandir(root) as d:
+            next(d, None)
+    except OSError as e:
+        sys.exit(f"Cannot list {root} ({e.strerror or e}); no video was changed. Make the folder readable, check its "
+                 "drive, then run again.")
+
+
 def scan_inputs(root, work, report_only):
-    """Find subfolder records even in empty trees and regardless of directory order, in the input walk."""
-    videos, temps, children = [], [], []
+    """Find subfolder records even in empty trees and regardless of directory order, in the input walk. others: how many
+    files there are of each video type that is not converted (OTHER_EXT)."""
+    videos, temps, children, others = [], [], [], collections.Counter()
+    check_listed(root)
     for p in root.rglob("*"):
         if p.name.casefold() == ".av1batch" and p.parent != root:
             try:  # is_dir() can turn an access error into False
@@ -3953,9 +4270,97 @@ def scan_inputs(root, work, report_only):
         elif p.suffix.lower() in VIDEO_EXT and work not in p.parents and TRIAL_DIR not in p.relative_to(root).parts[:-1]:
             if not report_only and os.path.normcase(p.name).endswith(TMP_SUFFIX):
                 temps.append(p)
-            elif not p.name.endswith(TMP_SUFFIX) and not p.name.startswith("._") and p.is_file():
+            elif not p.name.endswith(TMP_SUFFIX) and not p.name.startswith("._") and listed_file(p):
                 videos.append(p)
-    return videos, temps, children
+        elif p.suffix.lower() in OTHER_EXT and not p.name.startswith("._") and not in_work_folder(p.relative_to(root)) \
+                and TRIAL_DIR not in p.relative_to(root).parts[:-1] and listed_file(p):
+            others[p.suffix.lower()] += 1
+    check_listed(root)  # gone meanwhile (a drive taken off): the list may lack files
+    return videos, temps, children, others
+
+
+def listed_file(p):
+    """True when p is a file, or there is something at p that cannot be read: it is then told as such, not left out
+    without a word (#75). Path.is_file() says False to some errors and raises others, differently by version."""
+    try:
+        return S_ISREG(os.stat(p).st_mode)
+    except (FileNotFoundError, NotADirectoryError):  # gone, or a link to nothing
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def types_note(others):
+    return " and ".join(f"{n} {ext}" for ext, n in sorted(others.items(), key=lambda t: (-t[1], t[0])))
+
+
+def same_entries(stats):
+    """path -> the path before it in stats (path, as text -> os.stat result or None) that names the same file in the same
+    folder, as a junction in the root to another folder in it makes two paths of one (#58). Told by the folder's number,
+    the name, and the file's number and size; where a number is 0 or a size differs, the two are files of their own. So
+    are a hard link in another folder and another name, as before. Paths are text: pathlib takes K and the Kelvin sign
+    for one name on Windows, which has them as two."""
+    folders, first, same = {}, {}, {}
+    for p, st in stats.items():
+        if st is None or not st.st_ino:
+            continue
+        folder = Path(p).parent
+        if str(folder) not in folders:
+            folders[str(folder)] = folder_id(file_folder(Path(p)))
+        if folders[str(folder)]:
+            entry = first.setdefault((folders[str(folder)], os.path.basename(p), st.st_dev, st.st_ino, st.st_size), p)
+            if entry != p:
+                same[p] = entry
+    return same
+
+
+NO_VIDEO = "no video in it, only sound"
+
+
+def sound_only(info):
+    """True for a file that ffprobe reads and that has sound, or a cover picture, but no video: nothing to convert, and
+    no failure. One with neither was not understood."""
+    return bool(info) and not main_video(info) and any(s.get("codec_type") in ("audio", "video")
+                                                       for s in info.get("streams", []))
+
+
+def unread_reason(path):
+    """Why ffprobe gave no video stream for path: the system's error opening it, else what ffprobe says of it."""
+    try:
+        with open(path, "rb") as f:
+            f.read(1)
+    except FileNotFoundError:
+        return GONE
+    except OSError as e:
+        return f"cannot read it ({e.strerror or e})"
+    r = subprocess.run([FFPROBE, "-v", "error", str(path)], capture_output=True, **TEXT)
+    said = [" ".join(line.split()) for line in (r.stderr or "").splitlines() if line.strip()]
+    return "cannot read video stream" + (f" (ffprobe: {said[-1][-200:]})" if said else "")
+
+
+GONE = "the file is no longer there (moved, renamed or deleted after the run listed it)"
+
+
+def no_space(args, src, dst, size, wait=None):
+    """Why there is not enough free space to convert src (size bytes) and keep its original at dst (None: it is deleted),
+    or None. On the drive of src, --min-free-gb must stay free after a file of its size. A backup folder on another drive
+    must have room for the original, which is copied there only after the encode (#75); --min-free-gb is not asked of it.
+    wait: called before that drive is found too full, for files on their way from it to the archive. Raises OSError when
+    the drive of src cannot be read."""
+    here = folder_path(src.parent)
+    free = shutil.disk_usage(here).free
+    if free - size < args.min_free_gb * 1e9:
+        return (f"only {free / 1e9:.0f} GB free on target disk (need {size / 1e9:.1f} GB + {args.min_free_gb:.0f} GB "
+                "margin)")
+    there, mine = volume_of(dst), volume_of(here)
+    if there and mine and there[0] != mine[0] and there[1] < size:
+        if wait:
+            wait()
+            there = volume_of(dst) or there
+        if there[1] < size:
+            return (f"only {there[1] / 1e9:.1f} GB free on the drive of the backup folder, and the original of the next "
+                    f"file needs {size / 1e9:.1f} GB there")
+    return None
 
 
 def subfolder_records(children):
@@ -4097,9 +4502,12 @@ def main():
     ap.add_argument("--archive-dir", metavar="WINPATH",
                     help="move backed-up originals on to this Windows folder (e.g. 'E:\\Videos_orig'), "
                          "in the background while the next file encodes")
-    ap.add_argument("--min-free-gb", type=float, default=30, help="stop when free space would drop below this")
+    ap.add_argument("--min-free-gb", type=float, default=30,
+                    help="stop when free space on the folder's drive would drop below this (exit code 5). A backup "
+                         "folder on another drive needs room for the next original")
     ap.add_argument("--limit", type=int, default=0, help="stop after converting N files (skips don't count)")
-    ap.add_argument("--retry-failed", action="store_true")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="try again the files that failed in earlier runs, and those with no readable video then")
     ap.add_argument("--no-hwdec", action="store_true", help="decode on CPU even with nvenc")
     ap.add_argument("--skip-codec", action="append", metavar="CODEC",
                     help="leave sources in this codec untouched (default: hevc; 'none' clears codec exclusions; "
@@ -4160,9 +4568,16 @@ def main():
     detached = bool(args.detach and DETACH_TOKEN.fullmatch(token))
     if detached:  # its lines in run.out, which other runs on this root append to as well, carry its token (#22)
         sys.stdout, sys.stderr = Tagged(sys.stdout, token), Tagged(sys.stderr, token)
+    # before anything is made or read, in every mode (#75): a mistyped name was made into a new, empty folder
+    if not os.path.isdir(args.root):
+        ap.error(f"not a folder{' (it is a file; --try FILE converts one file)' if os.path.isfile(args.root) else ''}"
+                 f", or it cannot be read: {args.root}. Check its name and the drive; nothing was made or changed")
+    if not args.backup_dir and not args.root.resolve().name:
+        ap.error(f"{args.root.resolve()} is the top of a drive, so there is no place beside it for the originals "
+                 "(<folder>_orig): add --backup-dir with a folder for them, or give a folder on that drive. Nothing was "
+                 "made or changed")
+    check_listed(args.root.resolve())
     if args.detach and not detached:
-        if not args.root.is_dir():
-            ap.error(f"--detach: not a folder: {args.root}")
         show_delete_warning(args)  # here, where the user sees it: the background run's output goes to a file
         sys.exit(detach(args.root.resolve()))
     report_only = args.dry_run or args.find_dups
@@ -4190,9 +4605,21 @@ def main():
                  "delete the only copy of each original. Give --archive-dir another folder, or leave it out.")
     work = root / ".av1batch"
     if not args.dry_run or args.find_dups or args.delete_dups:  # a plain dry run creates no state folder
-        (work / "logs").mkdir(parents=True, exist_ok=True)
+        try:
+            (work / "logs").mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            sys.exit(f"Cannot make {work / 'logs'} ({e.strerror or e}), where a run keeps its records; no video was "
+                     "changed. Make the folder writable, then run again.")
     state_path = work / "state.tsv"
-    state = load_state(state_path)
+
+    def no_state(e):
+        sys.exit(f"Cannot {'read' if isinstance(e, ValueError) else 'open'} {state_path} ({e}); no video or record was "
+                 "changed. Close the program that holds it (such as Excel), fix its permissions, or make it UTF-8 text, "
+                 "then run again.")
+    try:
+        state = retry_state(lambda: load_state(state_path))
+    except (OSError, UnicodeDecodeError) as e:
+        no_state(e)
     global RUN_LOG
     if not report_only:
         # one real run per folder, whatever path names it (#57): two would convert the same files at once
@@ -4208,6 +4635,13 @@ def main():
             take_lock(lock)
         except OSError:
             sys.exit(f"Another av1batch run is already working on {root}.")
+        try:  # before any file is converted: its result could not be written down
+            cut_rows = save_rows(state_path)
+        except UnsavedLeft as e:  # read again by later runs, it would stand over newer results
+            sys.exit(f"{str(e)[0].upper()}{str(e)[1:]}; its results are in {state_path.name} now, and no video was "
+                     "changed. Close the program that holds it, or delete it, then run again.")
+        except OSError as e:
+            no_state(e)
         run_tag = secrets.token_hex(2)  # this run's temp outputs: <stem>.<key>-<run_tag>.av1tmp.mkv (tmp_path)
         RUN_LOG = work / "av1batch.log"
         say(f"=== run start (pid {os.getpid()}): {' '.join(sys.argv[1:])}")
@@ -4215,6 +4649,9 @@ def main():
             + f" max_ratio={args.max_ratio} skip_codec={','.join(sorted(skip_codecs)) or '-'}")
         say(f"    encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
         say(f"    backup_dir={backup}")
+        if cut_rows:
+            say(f"    note: {cut_rows} line{'s' if cut_rows != 1 else ''} of {unsaved_path(state_path).name} (results "
+                f"an earlier run could not write to {state_path.name}) cut short: not used")
         if detached:  # tell --detach this run holds the lock and has its log
             ready = ready_path(work, token)
             try:  # a new file only: an existing file of that name is neither written over nor removed
@@ -4235,7 +4672,7 @@ def main():
     if originals.loose:
         say(f"    note: {originals.path} has {len(originals.loose)} line(s) that are not whole rows (cut short, or two "
             "rows run together); every path in them is left out of the input")
-    videos, temps, children = scan_inputs(root, work, report_only)
+    videos, temps, children, not_taken = scan_inputs(root, work, report_only)
     protected = None
     if children:
         nested, paired, missing = subfolder_records(children)
@@ -4297,7 +4734,7 @@ def main():
         restore_quarantined(root, restored, originals.holds, protected)
         restore_quarantined(backup, restored, originals.holds, protected)
     if rescan:  # recovery can return a file to the input, including through a junction
-        videos, _, _ = scan_inputs(root, work, report_only)
+        videos, _, _, not_taken = scan_inputs(root, work, report_only)
     # this run's backup folder, and this run's --archive-dir (#47): the same tests for each
     held = [backup]
     arch_win = win_path(args.archive_dir) if args.archive_dir else None
@@ -4378,41 +4815,104 @@ def main():
     elif args.find_dups and held_n:
         say(f"  delete-dups: a run with --delete-dups would delete no copy ({held_says}; run again after they are "
             "resolved)")
-    files = [p for p in videos if p.stat().st_size > MIN_BYTES]
+    # each file's size as it is now. One that cannot be read (gone since it was listed, no access) stays in the queue,
+    # where it fails: it does not end the run (#58, #75), and is not converted in it, as it may be one a run leaves out
+    # Kept by the path as text, which on Windows tells apart names that pathlib takes for one (same_entries)
+    stats, unread = {}, {}
+    for p in videos:
+        try:
+            stats[str(p)] = p.stat()
+        except OSError as e:
+            stats[str(p)], unread[str(p)] = None, e.with_traceback(None)
+    size_of = lambda p: stats[str(p)].st_size if stats[str(p)] else 0
+    videos.sort(key=size_of, reverse=True)  # biggest savings first
+    files = [p for p in videos if not stats[str(p)] or size_of(p) > MIN_BYTES]
+    # a file with more than one path (same_entries) is one file: converted once, and a result under any path is its result
+    same = same_entries({str(p): stats[str(p)] for p in videos})
+    one = lambda p: same.get(str(p), str(p))
+    paths = collections.defaultdict(list)
+    for p in videos:
+        paths[one(p)].append(p)
+    results = lambda p: {state.get(q.relative_to(root).as_posix()) for q in paths[one(p)]}
+
+    def no_size(p):
+        """Why p, whose size could not be read when the folder was listed, is not converted in this run, or None."""
+        e = unread.get(str(p))
+        return e and (GONE if isinstance(e, FileNotFoundError) else
+                      f"cannot read it (its size could not be read when the folder was listed: {e.strerror or e})")
     # the small ones left out, said in the summary and the result line; not counted: a file state.tsv records as
     # handled, and the output of a conversion it records as done (a small source makes a small output)
     outputs = {Path(rel).with_suffix(".mkv").as_posix() for rel, s in state.items() if s == "done"}
     earlier_errors = source_error_rows(state_path)  # their output may have another name (kept_output_path)
     outputs |= {out for _, _, out in earlier_errors.values()}
-    small = sum(1 for p in videos if p.stat().st_size <= MIN_BYTES
-                and state.get(p.relative_to(root).as_posix()) not in FINAL_STATES
-                and p.relative_to(root).as_posix() not in outputs)
-    files.sort(key=lambda p: p.stat().st_size, reverse=True)  # biggest savings first
+    small = sum(1 for p, ps in paths.items() if stats[p] and stats[p].st_size <= MIN_BYTES
+                and not results(p) & FINAL_STATES and not outputs.intersection(q.relative_to(root).as_posix() for q in ps))
     if args.find_dups or args.delete_dups:
         archive = win_path(args.archive_dir) if args.archive_dir else None
         # a report-only search (--find-dups, or --dry-run with --delete-dups) rewrites the report
         why = deleted_dups_in_use(root, work) if report_only else None
         if why:
             sys.exit(f"{why} Deleted copies stay recorded in {state_path} (dup_deleted) and {work / 'av1batch.log'}.")
-        # a run that skips deleting still writes the report, its copies marked as kept for the skip
-        gone = find_dups(root, files, state_path, backup, archive, work,
-                         args.delete_dups and not report_only and not dups_skip, lambda p: kept(p) or bool(unsure(p)),
-                         f"delete-dups skipped: {held_says}" if dups_skip and not report_only else "report only")
+        deleting = args.delete_dups and not report_only
+        dups_unread = dict(unread)  # the files the search could not read: it adds its own
+        try:
+            if deleting and dups_unread:  # before anything is read for it: nothing is deleted, whatever the rest is
+                p, e = next(iter(dups_unread.items()))
+                raise DeleteStopped(f"cannot read {p} ({e.strerror or e})"
+                                    + (f" and {len(dups_unread) - 1} more" if len(dups_unread) > 1 else ""), 0)
+            # a run that skips deleting still writes the report, its copies marked as kept for the skip
+            gone = find_dups(root, [p for p in files if str(p) not in dups_unread], state_path, backup,
+                             archive, work, deleting and not dups_skip, lambda p: kept(p) or bool(unsure(p)),
+                             f"delete-dups skipped: {held_says}" if dups_skip and not report_only else "report only",
+                             dups_unread, same)
+            if deleting and dups_unread:  # (with dups_skip)
+                raise DeleteStopped(f"cannot read {next(iter(dups_unread))}", 0)
+        except (DeleteStopped, OSError, UnicodeDecodeError) as e:
+            if report_only and not isinstance(e, DeleteStopped):
+                raise
+            if report_only:
+                say(f"  note: {e}")
+            gone = []
+            if deleting:
+                n = getattr(e, "deleted", 0)
+                for line in (f"\nStopping: --delete-dups met an error: {e}. {n or 'No'} "
+                             f"cop{'y was' if n == 1 else 'ies were'} deleted before it, no more are deleted, and nothing "
+                             "is converted or gathered. Once the cause is gone, run again.",
+                             f"Result: 0 converted, 0 skipped, 0 failed (delete-dups stopped at an error, {n} deleted); "
+                             f"exit code {FAILED_EXIT} (see the Stopping line above)"):
+                    try:
+                        say(line)
+                    except OSError:  # shown, but the log cannot be written either
+                        pass
+                sys.exit(FAILED_EXIT)
+        if dups_unread:
+            n = len(dups_unread)
+            say(f"  duplicates: {n} file{'s' if n != 1 else ''} left out, could not be read; a run with --delete-dups "
+                "would stop there and delete no copy: "
+                + ", ".join(f"{p} ({getattr(e, 'strerror', None) or e})" for p, e in list(dups_unread.items())[:3])
+                + (", ..." if n > 3 else ""))
         if args.find_dups:
+            if dups_unread:
+                sys.exit(FAILED_EXIT)
             return
-        files = [p for p in files if p not in gone]
+        gone = {one(p) for p in gone}  # a deleted file is gone by each path to it
+        files = [p for p in files if one(p) not in gone]
 
     todo = []
     earlier_fail = 0  # left out below; counted in the result line, not in the exit code
+    earlier_unread = 0  # those of skip_noprobe (RETRY_STATES)
     for p in files:
-        rel = p.relative_to(root).as_posix()
-        s = state.get(rel)
-        if s in FINAL_STATES or (s == "fail" and not args.retry_failed):
-            earlier_fail += s == "fail"
+        if str(p) in same:
             continue
-        todo.append(p)
+        final = results(p) & (FINAL_STATES - RETRY_STATES) or not args.retry_failed and results(p) & RETRY_STATES
+        if final:
+            earlier_fail += final == {"fail"}
+            earlier_unread += final == {"skip_noprobe"}
+        else:
+            todo.append(p)
     todo = vr_groups_first(todo, root, state)
-    total_gb = sum(p.stat().st_size for p in todo) / 1e9
+    total_gb = sum(map(size_of, todo)) / 1e9
+    twice = [(q, p) for p in todo for q in paths[str(p)][1:]]
     if args.dry_run and args.limit:
         todo = todo[:args.limit]
     archive = win_path(args.archive_dir) if args.archive_dir else None
@@ -4422,6 +4922,19 @@ def main():
     if small:
         say(f"  {small} video file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out: "
             "not converted or listed (--try FILE converts one)")
+    if not_taken:
+        n = sum(not_taken.values())
+        say(f"  {n} video file{'s' if n != 1 else ''} of types that are not converted: {types_note(not_taken)} "
+            "(--try FILE converts one)")
+    if earlier_unread:
+        say(f"  {earlier_unread} file{'s' if earlier_unread != 1 else ''} whose video could not be read in an earlier "
+            "run (skip_noprobe) left out: add --retry-failed to try again")
+    if twice:
+        n = len(twice)
+        say(f"  {n} more path{'s' if n != 1 else ''} to the same file{'s' if n != 1 else ''} (a junction or mount in the "
+            "folder); each file is converted once: "
+            + ", ".join(f"{q.relative_to(root).as_posix()} is {p.relative_to(root).as_posix()}" for q, p in twice[:3])
+            + (", ..." if n > 3 else ""))
     if todo:
         say(f"  {METADATA_SCOPE}")
     if earlier_errors:  # said again on every run, so the note is not lost with an earlier run's output
@@ -4435,6 +4948,9 @@ def main():
                 + ((f"kept at {rel}" if found(rel) else f"not found at its recorded path {rel}") if where == "source"
                    else f"{rel} kept as a backup (see {ORIGINALS})"))
     if args.dry_run:
+        if todo:
+            say("  The number and size above include files that a run skips once it has read them: AV1"
+                + (f", and codec {', '.join(sorted(skip_codecs))} (--skip-codec)" if skip_codecs else ""))
         say(f"  encoder choice: {encoder_why}" + "".join(f"; {n}" for n in encoder_notes))
         if not args.delete_original or not args.delete_vr_original:
             rv, bv = volume_of(root), volume_of(backup)
@@ -4451,13 +4967,19 @@ def main():
                 + (" (--collect-vr: not gathered in this run, see 'collect: skipped' above)" if collect_skip
                    else " (--collect-vr: gathered into one folder)" if args.collect_vr
                    else " (add --collect-vr to gather them)"))
+        skipped = collections.defaultdict(list)  # codec -> the sizes of the files a run skips for it
         for p in todo:
-            say(f"  {p.stat().st_size / 1e9:7.2f} GB  {p.relative_to(root)}")
+            say(f"  {size_of(p) / 1e9:7.2f} GB  {p.relative_to(root)}")
+            if no_size(p):
+                say(f"    not converted: {no_size(p)}; a run records it as failed")
+                continue
             info = probe(p)
             vs = main_video(info) if info else None
             if not vs:
-                say("    cannot check information changes: cannot read video stream")
+                say("    cannot check information changes: " + (NO_VIDEO if sound_only(info) else unread_reason(p)))
                 continue
+            if vs.get("codec_name") == "av1" or vs.get("codec_name") in skip_codecs:
+                skipped[vs["codec_name"]].append(size_of(p))
             if vs.get("codec_name") == "av1":
                 continue
             hdr = source_hdr(p, info, vs, skip_codecs)
@@ -4468,6 +4990,9 @@ def main():
                     say(f"    {unknown_audio_skip(info)}")
                     continue
                 show_changes(p.relative_to(root), source_changes(info, vs, hdr) + expected_changes(info, vs))
+        for codec, sizes in sorted(skipped.items()):
+            say(f"  {len(sizes)} of the {len(todo)} files above ({sum(sizes) / 1e9:.2f} GB) would be skipped: "
+                + ("already AV1" if codec == "av1" else f"codec {codec} (--skip-codec)"))
         return
 
     # free space before anything moves, the archive step included: every folder a source sits in (one may be
@@ -4505,11 +5030,29 @@ def main():
         w = unsure(p)
         return w and f"cannot tell whether its folder is {w}, where originals are kept"
 
+    stopped = None  # why the run stops before its next file (#57 review 2), or None
+    ungathered = 0  # VR groups left where they were, in whole or in part, for an error
+
+    def collect(k):
+        nonlocal stopped, ungathered
+        p = next((p for p in files if str(p) in unread and vr_group(p, root) == k), None)
+        if p and len(name_dirs[k]) > 1:  # which folder the group goes to depends on it
+            say(f"    collect: {k[1][0].upper()}-{k[1][1]:03d} not gathered: the size of {p.relative_to(root)} could not be "
+                "read when the folder was listed")
+            ungathered += 1
+            return
+        try:
+            if not stopped and not collect_group(root, k, name_dirs[k], state, state_path, kept_here, stays):
+                ungathered += 1
+        except StateLost as e:
+            say(f"    WARNING: {e}")
+            stopped = str(e)
+
     def settle(p):
         k = vr_group(p, root)
         left[k] -= 1
         if left[k] == 0 and k in name_dirs:
-            collect_group(root, k, name_dirs[k], state, state_path, kept_here, stays)
+            collect(k)
 
     # originals kept at their own path for errors reading the source (earlier runs and this one): not collected
     kept_here = {r: out for r, (_, where, out) in earlier_errors.items() if where == "source"}
@@ -4517,12 +5060,17 @@ def main():
         name_dirs.clear()
     for k, dirs in name_dirs.items():  # groups finished in earlier runs
         if left[k] == 0 and len(dirs) > 1:
-            collect_group(root, k, dirs, state, state_path, kept_here, stays)
+            collect(k)
 
     counts = collections.Counter()  # this run's files: done, skip, fail
 
     def outcome(rel, status, *a):
-        append_state(state_path, rel, status, *a)
+        nonlocal stopped
+        try:
+            append_state(state_path, rel, status, *a)
+        except StateLost as e:  # the files are as they are; the run does not go on with results it cannot keep
+            say(f"    WARNING: {e}")
+            stopped = stopped or str(e)
         counts["done" if status == "done" else "fail" if status == "fail" else "skip"] += 1
 
     def to_backup(src, rel, tmp, final, size):
@@ -4613,7 +5161,7 @@ def main():
     unchecked_done = 0  # this run's files converted whose encode could not be checked for such errors
     not_on_disk = 0  # this run's files converted whose folder's names could not be written to the disk (I/O error)
     prev = None
-    stopped = None  # why the run stops before its next file (#57 review 2), or None
+    short = None  # why the run stopped for want of free space, or None
     cut_stop = lambda: (f"{originals.cut}. The line is left as it is: it is not read as a row, and every path in it "
                         "is left out of the input of later runs")
     for i, src in enumerate(todo, 1):
@@ -4633,13 +5181,28 @@ def main():
             break
         prev = src
         rel = src.relative_to(root).as_posix()  # "/" on every OS: state.tsv keys
-        size = src.stat().st_size
+        size, why = 0, no_size(src)
+        if not why:
+            try:
+                size = src.stat().st_size
+            except OSError as e:  # only this file fails, the run goes on (#58, #75)
+                size = size_of(src)
+                why = GONE if isinstance(e, FileNotFoundError) else f"cannot read it ({e.strerror or e})"
         say(f"[{i}/{len(todo)}] {rel} ({size / 1e9:.2f} GB)")
-        info = probe(src)
+        if not why and size <= MIN_BYTES:  # no row, as for the small files left out when the folder was listed
+            say(f"    skip: {MIN_BYTES:,} bytes or less now")
+            counts["skip"] += 1
+            continue
+        info = None if why else probe(src)
         vs = main_video(info) if info else None
-        if not vs:
-            say("    skip: cannot read video stream")
-            outcome(rel, "skip_noprobe", size)
+        if not vs and sound_only(info):
+            say(f"    skip: {NO_VIDEO}")
+            outcome(rel, "skip_noprobe", size, 0, 0, NO_VIDEO)
+            continue
+        if not vs:  # it may be locked or half downloaded now: a failure, which --retry-failed tries again (#75)
+            why = why or unread_reason(src)
+            say(f"    FAIL: {why}; to try it again, add --retry-failed")
+            outcome(rel, "fail", size, 0, 0, why)
             continue
         if vs.get("codec_name") == "av1":
             say("    skip: already AV1")
@@ -4687,12 +5250,18 @@ def main():
             say(f"    FAIL: {BACKUP_TAKEN} ({backup / rel}); move or rename it, then re-run with --retry-failed")
             outcome(rel, "fail", size, 0, 0, BACKUP_TAKEN)
             continue
-        free = shutil.disk_usage(src.parent).free
-        if free - size < args.min_free_gb * 1e9:
-            say(f"\nStopping: only {free / 1e9:.0f} GB free on target disk "
-                  f"(need {size / 1e9:.1f} GB + {args.min_free_gb:.0f} GB margin). "
-                  f"Free some space (once you have checked their outputs, delete originals you no longer need from {backup}), "
-                  "then re-run.")
+        try:
+            short = no_space(args, src, None if delete else backup / rel, size, archiver.wait)
+        except OSError as e:
+            why = f"cannot read the free space of its drive ({e.strerror or e})" if file_state(src) else GONE
+            say(f"    FAIL: {why}")
+            outcome(rel, "fail", size, 0, 0, why)
+            continue
+        if short:
+            say(f"\nStopping: {short}. "
+                "Free some space (once you have checked their outputs, delete originals you no longer need from "
+                f"{backup}), or keep the originals on another drive (--backup-dir; on Windows or WSL also "
+                "--archive-dir), then re-run.")
             break
 
         if not args.no_estimate:
@@ -4830,6 +5399,11 @@ def main():
                 say(f"    FAIL verify: {problem}")
                 outcome(rel, "fail", size, out_size, secs, problem)
                 continue
+        if not file_state(src):
+            discard(tmp)
+            say(f"    FAIL: {GONE}")
+            outcome(rel, "fail", size, out_size, secs, GONE)
+            continue
         # the output's bytes, so --delete-dups can later tell it from another file of its name and size; read while
         # the output is still the file written and checked (#57: another run could empty it during the strict check).
         # Read last here: from now on only the commit below (a rename) comes before it takes the original's place.
@@ -4972,6 +5546,18 @@ def main():
     if originals.cut and not stopped:  # the last file's row
         stopped = cut_stop()
         say(f"\nStopping: {stopped}.")
+    unsaved = None  # why the rows kept beside state.tsv could not be moved into it, or None
+    if os.path.lexists(unsaved_path(state_path)):
+        try:
+            save_rows(state_path)
+            say(f"    The results kept beside {state_path.name} are in it now")
+        except UnsavedLeft as e:
+            say(f"    note: {e}; its results are in {state_path.name} now. The next run removes it")
+        except OSError as e:
+            unsaved = str(e)
+            say(f"    WARNING: cannot write {state_path} ({e}). The results of this run it lacks are in "
+                f"{unsaved_path(state_path)}: leave that file there, and close the program that holds {state_path.name}. "
+                "The next run reads both, and moves them into it")
     if archiver.thread:
         say(f"Waiting for the move to {archive} to finish...")
         archiver.wait()
@@ -4984,16 +5570,21 @@ def main():
             say(f"    {rel}: " + "; ".join(changes))
     say(f"Finished. Video size -{(space.src - space.out) / 1e9:.1f} GB this run (not the same as free space: "
         f"see above). State: {state_path}")
-    code = FAILED_EXIT if counts["fail"] or stopped or not_on_disk \
+    code = FAILED_EXIT if counts["fail"] or stopped or not_on_disk or unsaved or ungathered else LOW_SPACE_EXIT if short \
         else SOURCE_ERRORS_EXIT if source_errors_done or unchecked_done else 0
     left = len(todo) - sum(counts.values())
     n, k, m = source_errors_done, unchecked_done, len(earlier_errors)
-    notes = ([f"{earlier_fail} failed in earlier runs, not retried: add --retry-failed"] if earlier_fail else []) \
+    notes = (["stopped for want of free space"] if short else []) \
+        + ([f"some results only in {unsaved_path(state_path).name}, not in {state_path.name}"] if unsaved else []) \
+        + ([f"{earlier_fail} failed in earlier runs, not retried: add --retry-failed"] if earlier_fail else []) \
+        + ([f"{earlier_unread} with no readable video in earlier runs, not retried: add --retry-failed"]
+           if earlier_unread else []) \
         + ([f"{n} converted from a source with errors reading it, original{'s' if n != 1 else ''} kept"] if n else []) \
         + ([f"{k} converted without a check for errors reading the source, original{'s' if k != 1 else ''} kept"]
            if k else []) \
         + ([f"{m} converted in earlier runs from a source with errors reading it, listed at the start"] if m else []) \
         + ([f"{small} file{'s' if small != 1 else ''} of {MIN_BYTES:,} bytes or less left out"] if small else []) \
+        + ([f"{types_note(not_taken)} not converted: types left out"] if not_taken else []) \
         + ([f"{multi_video} with more than one video track left as {'they are' if multi_video != 1 else 'it is'}"]
            if multi_video else []) \
         + ([f"{unknown_audio} with an audio codec unknown to ffmpeg left as {'they are' if unknown_audio != 1 else 'it is'}"]
@@ -5007,13 +5598,16 @@ def main():
         + ([f"{not_on_disk} converted whose folder could not be written to the disk"]
            if not_on_disk else []) \
         + ([held_says] if children and held_n and not (collect_skip or dups_skip) else []) \
+        + ([f"{ungathered} VR group{'s' if ungathered != 1 else ''} not gathered for an error"] if ungathered else []) \
         + ([f"VR collect skipped: {held_says}"] if collect_skip else []) \
         + ([f"delete-dups skipped: {held_says}"] if dups_skip else [])
     say(f"Result: {counts['done']} converted, {counts['skip']} skipped, {counts['fail']} failed"
         + (f", {left} not started" if left else "")
         + (f" ({'; '.join(notes)})" if notes else "")
         + f"; exit code {code}" + (" (see the FAIL lines above)" if code == FAILED_EXIT and (counts["fail"] or stopped)
+                                   else " (see the collect lines above)" if code == FAILED_EXIT and ungathered
                                    else " (see the WARNING lines above)" if code == FAILED_EXIT
+                                   else " (see the Stopping line above)" if code == LOW_SPACE_EXIT
                                    else " (see the 'errors reading the source' notes above)" if code else ""))
     if code:
         sys.exit(code)

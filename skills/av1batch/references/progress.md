@@ -11,6 +11,8 @@ Read this when the user asks how a run is going, what it saved, or what failed. 
 
 ## Per-file results: `state.tsv`
 
+If `state.unsaved.tsv` is beside it, another program held `state.tsv`: its rows are newer results in the same form. Read them after those of `state.tsv`, and leave the file to the next run, which merges it. The progress pane does not count them until then.
+
 Tab separated: path, status, source bytes, output bytes, ratio, encode seconds, note. Each recorded result appends a row, so one path can have several rows: for example a `fail` row, then a `done` row after `--retry-failed`. A skip by `--skip-codec` adds no row, and files left out by size (1,000,000 bytes or less) get none; the run's summary and `Result:` line give their count.
 
 Status values:
@@ -18,7 +20,7 @@ Status values:
 - `done`: converted. A note with `source_errors=<lines> original=<source|backup> output=<path>` after `out_md5=` means the source gave errors while read (`source_errors=unchecked`: they could not be checked): the output may be missing parts of it, and the original was kept (`source`: at its own path despite `--delete-original`; `backup`: in the backup folder as usual).
 - `skip_av1`: already AV1.
 - `skip_ratio`: not worth it.
-- `skip_noprobe`: unreadable.
+- `skip_noprobe`: no video in it, only sound (with that note). Without a note, from 0.5.3 or earlier: unreadable then; `--retry-failed` tries it again. Since then an unreadable file is `fail`.
 - `skip_conflict`: the output name is taken.
 - `fail`: failed. A later run retries it only with `--retry-failed`.
 - `dup_deleted`: removed as a duplicate by `--delete-dups`; the note `same as <path>` names the copy kept. This row stays when a later search rewrites `duplicates.tsv`.

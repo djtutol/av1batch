@@ -9,7 +9,9 @@
 - **재생 기기를 확인하세요.** 오래된 TV·휴대전화·셋톱박스·재생기는 AV1 이나 MKV 를 재생하지 못할 수 있습니다. `--try` 로 만든 변환본을 쓰려는 기기에서 먼저 재생해 보세요.
 - **ffmpeg 6.1 이상**이 필요합니다. HDR 원본은 7.1 이상을 권합니다(7.1 미만은 HDR10 마스터링 정보를 남기지 못함). 배포판 ffmpeg 은 오래된 경우가 많으니(Ubuntu 22.04 는 4.4, Debian 12 는 5.1) [환경별 설정](INSTALL.md#환경별-설정)의 빌드를 쓰세요. 6.1 미만이면 av1batch 가 시작할 때 필요한 버전을 알리고 멈춥니다.
 - **오래 걸립니다.** 큰 영상 모음 전체는 몇 시간에서 며칠 걸릴 수 있습니다. 중간에 멈춰도 다시 실행하면 이어서 합니다.
-- **처리하는 확장자**: `.mp4` `.m4v` `.mov` `.mkv` `.avi` `.wmv` `.flv` `.ts` `.m2ts` `.mpg` `.mpeg` `.webm`. 그 밖의 확장자(`.mts`, `.vob`, `.3gp` 등)는 따로 알리지 않고 건너뜁니다.
+- **처리하는 확장자**: `.mp4` `.m4v` `.mov` `.mkv` `.avi` `.wmv` `.flv` `.ts` `.m2ts` `.mpg` `.mpeg` `.webm`. `--delete-dups`·`--find-dups`·`--collect-vr`도 이 확장자만 봅니다.
+  - 그 밖의 동영상 확장자(`.mts`, `.m2t`, `.trp`, `.tp`, `.3gp`, `.3g2`, `.asf`, `.ogv`, `.f4v`, `.vob`, `.mxf`, `.rm`, `.rmvb`, `.divx`, `.ogm`, `.m2v`, `.mod`, `.tod`, `.dv`, `.wtv` 등)는 변환하지 않고 그대로 둡니다. `--dry-run`·변환 시작·`Result:` 줄에 확장자별 개수를 알립니다(`N video files of types that are not converted: 2 .vob and 1 .mxf`). 이 목록에 없는 확장자는 알리지 못합니다.
+  - DVD의 `.vob`와 카메라 카드의 `.mxf`는 한 영상이 여러 파일로 나뉘거나 소리가 다른 파일에 있는 일이 많습니다. `--try`로 하나씩 변환하면 영상이 조각나거나 소리 없는 결과가 나옵니다. DVD는 다른 프로그램으로 한 파일로 합친 뒤 변환하세요.
 - **남지 않거나 바뀌는 정보**가 필요하면 이런 원본은 지우지 마세요. `--dry-run`과 변환 시작 전에 파일별로 알립니다. 폴더 실행 끝의 `Information changes`와 `.av1batch/av1batch.log`에서 다시 볼 수 있습니다. 시험 변환은 결과 옆의 `.log`에 남깁니다.
   - Dolby Vision, HDR10+ 동적 메타데이터를 발견하면 코덱에 관계없이 건너뜁니다. `--try`도 같습니다. 이 정보를 잃어도 변환하려면 `--allow-hdr-loss`를 붙이세요. 폴더에서 HEVC도 변환하려면 `--skip-codec none`도 필요합니다. AV1은 계속 건너뜁니다.
   - HDR10 마스터링 정보와 최대·평균 밝기 정보(MaxCLL/MaxFALL)는 원본과 변환본의 항목을 비교합니다. 밝기 값이 0이면 값이 없는 것으로 봅니다. 출력에 있으면 `present in output`, 빠졌으면 `missing in output`, 확인할 수 없으면 `could not check`로 알립니다. 값이 정확히 같은지는 검사하지 않습니다.
@@ -37,7 +39,6 @@
 
 드물게 생기는 상황이고, 고칠 때까지 아래처럼 피할 수 있습니다.
 
-- 영상이 이름이 공백으로 끝나는 폴더에 있거나, 변환 폴더 안의 정션 때문에 같은 파일이 두 경로로 보이면 실행이 `FileNotFoundError` 로 중간에 끝날 수 있습니다. 원본은 지워지지 않습니다. 폴더 이름 끝에 공백을 두지 말고, 변환 폴더 안에 그 안의 다른 폴더를 가리키는 정션을 두지 마세요. ([#58](https://github.com/djtutol/av1batch/issues/58))
 - (`--delete-original` 을 다시 켤 때의 항목. 이 버전에서는 꺼져 있음) 원본 기록(`originals.tsv`)에 공유 폴더 경로로 적힌 백업 폴더가 실행 중에 잠깐 없다고 나오면(공유 자체는 응답하는 경우), `--delete-original` 실행에서 원본을 잃을 수 있습니다. 실행 중에는 공유 폴더 연결을 끊거나 공유 폴더를 옮기지 말고, 백업 폴더를 공유 경로로 둔 변환 폴더에는 `--delete-original` 을 쓰지 마세요. ([#59](https://github.com/djtutol/av1batch/issues/59))
 - 실행 중에 변환 폴더의 파일 이름을 바꾸면, Windows 의 8.3 짧은 이름(`LONGVI~1.MP4`)이 다른 파일로 넘어가 `--delete-dups` 가 보존해야 할 파일을 지울 수 있습니다. 실행 중에는 변환 폴더의 파일 이름을 바꾸지 마세요. ([#61](https://github.com/djtutol/av1batch/issues/61))
 - 원본 기록이 공유 경로로 적혀 있고 그 폴더를 읽지 못하는 경우, `--find-dups`·`--dry-run --delete-dups` 가 보여 주는 삭제 대상과 실제 `--delete-dups` 가 지우는 파일이 다를 수 있습니다. 경로를 드라이브 경로나 공유 경로 한 가지로만 쓰세요. ([#62](https://github.com/djtutol/av1batch/issues/62))

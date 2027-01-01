@@ -751,9 +751,9 @@ class DupSelfMatch(Tmp):
             if Path(p) == b:
                 raise OSError(5, "read error")
             return real(p)
-        with mock.patch.object(av1batch, "md5_file", unreadable_b):
-            deleted, rows = self.dups([a, b], True)
-        self.assertEqual(deleted, [])
+        with mock.patch.object(av1batch, "md5_file", unreadable_b), self.assertRaises(av1batch.DeleteStopped) as stop:
+            self.dups([a, b], True)  # a read error ends the deleting, and the run (#75)
+        self.assertEqual(stop.exception.deleted, 0)
         self.assertTrue(a.is_file() and b.is_file())
 
     def test_byte_duplicates_still_removed_beside_unproven_twins(self):
@@ -770,9 +770,10 @@ class DupSelfMatch(Tmp):
         keep = self.write(self.root / "a" / "x.mp4", SRC_BYTES)
         dup = self.write(self.root / "b" / "deeper" / "x.mp4", SRC_BYTES)
         self.stale_cache(keep, dup, h=hashlib.md5(SRC_BYTES).hexdigest())
-        with mock.patch.object(av1batch, "md5_file", side_effect=OSError(5, "read error")):
-            deleted, rows = self.dups([keep, dup], True)
-        self.assertEqual(deleted, [])
+        with mock.patch.object(av1batch, "md5_file", side_effect=OSError(5, "read error")), \
+                self.assertRaises(av1batch.DeleteStopped) as stop:
+            self.dups([keep, dup], True)
+        self.assertEqual(stop.exception.deleted, 0)
         self.assertTrue(keep.is_file() and dup.is_file())
         deleted, rows = self.dups([keep, dup], True)  # once it reads, the duplicate goes as before
         self.assertEqual(deleted, [dup])
@@ -864,9 +865,9 @@ class DupSelfMatch(Tmp):
         dup = self.write(self.root / "b" / "deeper" / "x.mp4", SRC_BYTES)
         real = av1batch.remove_verified
 
-        def swap_keep_first(path, expect, also=None):
+        def swap_keep_first(path, expect, also=None, **kw):
             os.replace(self.write(self.tmp / "other.bin", os.urandom(5000)), keep)
-            return real(path, expect, also)
+            return real(path, expect, also, **kw)
         with mock.patch.object(av1batch, "remove_verified", swap_keep_first):
             deleted, _ = self.dups([keep, dup], True)
         self.assertEqual(deleted, [])
@@ -2000,7 +2001,8 @@ class MixedPathsLeftOver(DriveAndSharePath):
                 code, out = self.convert(local, "--backup-dir", backup, "--delete-original", "--dry-run")
                 self.assertEqual(code, None, out)
                 self.assertNotIn("left out", out)
-                self.assertIn("3 files to process", out)
+                self.assertIn("2 files to process", out)  # a.mp4 by both paths is one file: converted once (#58)
+                self.assertRegex(out, r"1 more path to the same file .*: (sub/a\.mp4 is J/a\.mp4|J/a\.mp4 is sub/a\.mp4)")
 
     def unreadable(self, folder, how, *more):
         """os.stat made to fail (how 'denied') or give no file number ('no number') for folder (and the folders more)

@@ -150,7 +150,7 @@ class SafetyNotes(unittest.TestCase):
         for option in ("--delete-original", "--delete-vr-original"):
             self.assertIn(f"| `{option}` | 이 버전에서 사용 불가 |", options)
         limits = section(guide("LIMITS.md"), "알려진 제한")
-        for issue in (58, 59, 61, 62, 65, 72, 74):
+        for issue in (59, 61, 62, 65, 72, 74):
             self.assertIn(f"issues/{issue})", limits)
 
     def test_english_first_screen(self):
