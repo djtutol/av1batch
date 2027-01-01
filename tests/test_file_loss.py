@@ -2000,7 +2000,8 @@ class MixedPathsLeftOver(DriveAndSharePath):
                 code, out = self.convert(local, "--backup-dir", backup, "--delete-original", "--dry-run")
                 self.assertEqual(code, None, out)
                 self.assertNotIn("left out", out)
-                self.assertIn("3 files to process", out)
+                self.assertIn("2 files to process", out)  # a.mp4 by both paths is one file: converted once (#58)
+                self.assertRegex(out, r"1 more path to the same file .*: (sub/a\.mp4 is J/a\.mp4|J/a\.mp4 is sub/a\.mp4)")
 
     def unreadable(self, folder, how, *more):
         """os.stat made to fail (how 'denied') or give no file number ('no number') for folder (and the folders more)
