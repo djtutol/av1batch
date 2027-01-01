@@ -203,12 +203,21 @@ class TwoPaths(Robust):
         self.assertEqual(encoded, ["a.mp4", "m.mp4", "z.mp4"])
         self.assertConverted("a.mp4", "z.mp4")
         self.assertEqual(self.outcome(), "done")
-        self.assertIn("1 more path to the same file", self.out)
+        if os.name == "nt":  # Path.rglob goes into a junction, not into a symlink: elsewhere only one path is found
+            self.assertIn("1 more path to the same file", self.out)
         self.assertEqual([(self.tmp / "Videos_orig" / p).read_bytes() for p in self.backed_up() if p.endswith("m.mp4")],
                          [self.data["real/m.mp4"]])
         self.assertIsNone(self.main(self.root, *CONV), self.out)
         self.assertIn("0 files to process", self.out)
         self.assertNotIn("bytes or less left out", self.out)  # its small output by the other path
+
+    def test_two_paths_are_told_for_one_file(self):  # on any system, as by a mount in the folder
+        one, other, copy = self.root / "real" / "m.mp4", self.link / "m.mp4", self.add("sub/m.mp4", 1)
+        hard = self.root / "sub" / "hard.mp4"  # another name of the same file is a file of its own, as in 0.5.3
+        os.link(one, hard)
+        paths = (one, other, copy, hard, self.root / "a.mp4")
+        self.assertEqual(av1batch.same_entries({p: os.stat(p) for p in paths}), {other: one})
+        self.assertEqual(av1batch.same_entries({one: os.stat(one), other: None}), {})  # unreadable: not guessed
 
     def test_a_failure_by_one_path_is_not_tried_by_the_other(self):
         fails = self.at("m.mp4", lambda: None, then=lambda cmd, log: 1 if source_of(cmd).name == "m.mp4"
