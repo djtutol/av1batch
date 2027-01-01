@@ -1515,7 +1515,7 @@ TS_AUDIO_DESC = {0x6A: "AC-3", 0x7A: "E-AC-3", 0x7B: "DTS", 0x7C: "AAC"}
 TS_AUDIO_FORMAT = {b"AC-3": "AC-3", b"EAC3": "E-AC-3", b"AC-4": "AC-4", b"BSSD": "PCM", b"DTS1": "DTS", b"DTS2": "DTS",
                    b"DTS3": "DTS", b"Opus": "Opus"}
 # A track whose list entry does not say what it is, or that is in no list, is told by its data, as ffmpeg does: this many
-# PES packets in a row that begin with a whole frame (ts_frame), so that other data is not taken for sound
+# PES packets in a row that begin with a frame header whose length fits (ts_sound), as other data seldom does
 TS_FRAMES = 3
 TS_FRAME_HEAD = 8  # bytes of a frame that show its codec and length
 AC3_KBPS = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640)
@@ -1759,15 +1759,12 @@ class TsAudio:
             self.last = {k: v for k, v in self.last.items() if k[0] == 0}
         elif len(body) >= 4:
             # A list of a program that the PAT does not have is a late one of a program that is gone. But ffmpeg takes
-            # it, and some files have another number in the list than in the PAT: it counts until a list comes that is
-            # the PAT's, and then what it led to does not
+            # it, and some files have another number in the list than in the PAT: it is in force until a list comes that
+            # is the PAT's. What was found by then stays, whatever list told of it: a PID may be in several
             if self.pmt_pid.get(number) == pid:
                 self.listed.add(pid)
                 for n in [n for n, p in self.stray.items() if p == pid]:
-                    del self.stray[n]
-                    for track in self.tracks.pop(n):
-                        for seen in (self.found, self.unclear, self.held):
-                            seen.pop(track, None)
+                    del self.stray[n], self.tracks[n]
             elif number in self.pmt_pid or pid in self.listed:
                 return
             else:

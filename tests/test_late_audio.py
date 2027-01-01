@@ -1,7 +1,7 @@
 """#97, #100, #101: a source whose audio track appears only partway through (after what ffprobe reads to list the
 streams) is not converted without that sound and called done, also when ffmpeg does not tell of it, and audio that is
 only in the track list of a TS, with no sound, fails nothing. Only generated clips in new temporary folders."""
-import gc, re, struct, subprocess, sys, unittest
+import gc, random, re, struct, subprocess, sys, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -379,18 +379,83 @@ class WholeTs(Tmp):
         ts = Ts().table(0, pat({1: 0x1000, 2: 0x1000})).table(0x1000, first).table(0x1000, second)  # both in force
         self.assertEqual(self.lost(ts.sound(0x102), {0x101}), {0x102: "AAC"})
         # the number of the only list there is may not be the PAT's: ffmpeg takes it all the same, and so its sound counts,
-        # until a list comes that is the PAT's
-        ts = Ts().table(0, pat({1: 0x1000})).table(0x1000, second).video().sound(0x102)
+        # until a list comes that is the PAT's. What was found by then stays
+        ts = Ts().table(0, pat({1: 0x1000})).table(0x1000, second).video()
+        self.assertEqual(self.lost(ts), {})
+        quiet = Ts().table(0, pat({1: 0x1000})).table(0x1000, second).video().table(0x1000, first).data(0x102)
+        self.assertEqual((self.lost(quiet, {0x101}), self.unclear), ({}, {}))  # not in force any more
+        ts.sound(0x102)
         self.assertEqual(self.lost(ts), {0x102: "AAC"})
-        self.assertEqual(self.lost(ts.table(0x1000, first).data(0x102), {0x101}), {})
-        ts.table(0x1000, pmt((0x1B, 0x100), (0x0F, 0x102))).sound(0x102)
-        self.assertEqual(self.lost(ts), {0x102: "AAC"})
+        self.assertEqual(self.lost(ts.table(0x1000, first).data(0x102), {0x101}), {0x102: "AAC"})
         ts = Ts().table(0, pat({1: 0x1000})).table(0x1000, second).add(0x102, b"\0\0\1").table(0x1000, first).video()
-        self.assertEqual((self.lost(ts, {0x101}), self.unclear), ({}, {}))
+        self.assertEqual((self.lost(ts, {0x101}), list(self.unclear)), ({}, [0x102]))
         # a PAT in two sections
         half = [pat({n: 0x1000 + n}, part=n - 1, last=1) for n in (1, 2)]
         ts = Ts().table(0, half[0]).table(0, half[1]).table(0x1002, pmt((0x0F, 0x201), program=2)).sound(0x201)
         self.assertEqual(self.lost(ts), {0x201: "AAC"})
+
+    def test_a_list_takes_nothing_back(self):
+        """PR #104 review 2, 1: a list that came later took back the sound that was found by another one, when its
+        program is not in the PAT and its PIDs are the same."""
+        def late(ts, entry, program=3):
+            """Two lists on a new PID: of a program that the PAT does not have, then of the one it has."""
+            ts.table(0, pat({1: 0x1000, 2: 0x1001}, version=1))
+            return ts.table(0x1001, pmt(entry, program=program)).table(0x1001, pmt((6, 0x104, KLV), program=2)).video()
+
+        def start():
+            return Ts().lists((0x0F, 0x101), (6, 0x102)).video().data(0x102)
+        for entry in ((0x0F, 0x101), (6, 0x101, KLV), (6, 0x101), (0x0F, 0x103)):
+            self.assertEqual(self.lost(late(start().sound(0x101), entry)), {0x101: "AAC"}, entry)
+            # a PES packet whose start is not whole yet, goes on after the lists, or never does; and one that is damaged
+            whole = pes(adts(300), 0xC0)
+            ts = late(start().add(0x101, whole[:3]), entry)
+            self.assertEqual((self.lost(ts), list(self.unclear)), ({}, [0x101]), entry)
+            self.assertEqual((self.lost(ts.add(0x101, whole[3:], start=False)), self.unclear), ({0x101: "AAC"}, {}), entry)
+            self.lost(late(start().sound(0x101, hurt=1), entry))
+            self.assertEqual(self.unclear, {0x101: ("AAC", "is damaged")}, entry)
+            self.lost(late(start().sound(0x101, scrambled=2), entry))
+            self.assertEqual(self.unclear, {0x101: ("AAC", "is scrambled")}, entry)
+        # what only looks like sound, and sound that only a list with another number than the PAT's tells of
+        ts = Ts().lists((6, 0x102)).sound(0x102, 3, adts(300), 0xBD)
+        self.assertEqual((self.lost(late(ts, (0x0F, 0x102))), self.guessed), ({0x102: "AAC"}, {0x102}))
+        ts = Ts().table(0, pat({1: 0x1001})).table(0x1001, pmt((0x1B, 0x100), (0x0F, 0x101), program=3)).sound(0x101)
+        self.assertEqual(self.lost(ts.table(0x1001, pmt((0x1B, 0x100))).video()), {0x101: "AAC"})
+
+    def test_nothing_that_was_found_goes_away_in_any_order(self):
+        """Whatever lists and packets come in whatever order, a PID that was found, or is not clear, stays so, and a list
+        leaves a PES packet that is not whole yet as it is."""
+        pats = [pat(programs, version=n) for n, programs in enumerate(
+            ({1: 0x1000}, {1: 0x1000, 2: 0x1001}, {2: 0x1001}, {1: 0x1001}, {2: 0x1000}, {1: 0x1000, 2: 0x1000}, {3: 0x1001}))]
+        entries = [(0x0F, 0x101)], [(6, 0x101, KLV)], [(6, 0x101)], [(0x0F, 0x102), (6, 0x101)], [(3, 0x101), (0x0F, 0x102)], []
+        lists = [(pid, pmt((0x1B, 0x100), *tracks, program=program))
+                 for pid in (0x1000, 0x1001) for program in (1, 2, 3) for tracks in entries]
+        whole = pes(adts(300), 0xC0)
+        steps = [lambda ts, rnd: ts.table(0, rnd.choice(pats))] * 3 + [lambda ts, rnd: ts.table(*rnd.choice(lists))] * 6 + [
+            lambda ts, rnd: ts.sound(rnd.choice((0x101, 0x102)), rnd.choice((1, 3)), adts(300)),
+            lambda ts, rnd: ts.data(rnd.choice((0x101, 0x102)), 1),
+            lambda ts, rnd: ts.add(rnd.choice((0x101, 0x102)), whole[:3]),
+            lambda ts, rnd: ts.add(rnd.choice((0x101, 0x102)), whole[3:], start=False),
+            lambda ts, rnd: ts.sound(rnd.choice((0x101, 0x102)), hurt=1),
+            lambda ts, rnd: ts.sound(rnd.choice((0x101, 0x102)), scrambled=2)]
+        seen = {"found": 0, "unclear": 0, "held": 0}
+        for seed in range(400):
+            rnd, ts, audio, at = random.Random(seed), Ts(), av1batch.TsAudio(set()), 0
+            ts.table(0, pats[seed % len(pats)]).table(*lists[seed % len(lists)])
+            for n in range(40):
+                before = {name: dict(getattr(audio, name)) for name in seen}
+                step = rnd.choice(steps)
+                new = b"".join(step(ts, rnd).packets[at:])
+                audio.packets(new, 0, 188, len(new) // 188, at * 188)
+                at = len(ts.packets)
+                for name in ("found", "unclear") + (("held",) if step in steps[:9] else ()):
+                    after = getattr(audio, name)
+                    self.assertEqual({pid: after.get(pid) for pid in before[name]}, before[name], (seed, n, name))
+                    seen[name] += len(before[name])
+            before = dict(audio.found), dict(audio.unclear)
+            audio.end()
+            for old, now in zip(before, (audio.found, audio.unclear)):
+                self.assertEqual({pid: now.get(pid) for pid in old}, old, seed)
+        self.assertGreater(min(seen.values()), 500)  # the steps do lead to each
 
     def test_a_file_that_cannot_be_read_to_its_end(self):
         data = Ts().lists((6, 0x101)).video(50).bytes()
@@ -827,6 +892,59 @@ class RealFiles(Tmp):
                 path.write_bytes(src)
                 found = av1batch.ts_lost_audio(path, set()).found
                 self.assertEqual([(name, guess) for name, _, guess in found.values()], [(codec.split(",")[0], True)], codec)
+
+    def relist(self, data, programs, pid, tracks):
+        """data with this PAT and this track list, on PID pid, in place of ffmpeg's."""
+        ts = Ts()
+        for i in range(0, len(data), 188):
+            p = data[i:i + 188]
+            if (p[1] & 31, p[2]) == (0, 0):
+                ts.table(0, programs)
+            elif (p[1] & 31, p[2]) == (0x10, 0):
+                ts.table(pid, tracks)
+            else:
+                ts.packet(p)
+        return ts.bytes()
+
+    def test_sound_that_was_found_before_a_later_list(self):
+        """PR #104 review 2, 1: real sound, then lists that name its PID again or not. All are kept from being converted
+        without it."""
+        first, mid, last = self.part(0, 9), self.part(9, 3, "A", "d"), self.part(12, 2)
+
+        def lists(entry):
+            ts = Ts().table(0, pat({1: 0x1000, 2: 0x1001}, version=1)).table(0x1001, pmt(entry, program=3))
+            return ts.table(0x1001, pmt((6, 0x104, KLV), program=2)).bytes()
+        one, video = pat({1: 0x1001}, version=1), (0x1B, 0x100)
+        # the PID's first PES packet only, with the lists after its first 3 bytes
+        cut, starts = Ts(), 0
+        for i in range(0, len(mid), 188):
+            p = mid[i:i + 188]
+            if (p[1] & 31, p[2]) != (1, 1):
+                cut.packet(p)
+                continue
+            starts += p[1] >> 6 & 1
+            data = p[5 + p[4] if p[3] & 0x20 else 4:]
+            if p[1] & 0x40 and starts == 1:
+                cut.add(0x101, data[:3]).packets.append(lists((0x0F, 0x101)))
+                cut.add(0x101, data[3:], start=False)
+            elif starts == 1:
+                cut.add(0x101, data, start=False)
+        files = {"alias.ts": mid + lists((0x0F, 0x101)) + last, "control.ts": mid + lists((0x0F, 0x103)) + last,
+                 "as-data.ts": mid + lists((6, 0x101, KLV)) + last, "goes-on.ts": cut.bytes() + last,
+                 "returns.ts": self.relist(mid, one, 0x1001, pmt(video, (0x0F, 0x101), (6, 0x102), program=3))
+                 + self.relist(last, one, 0x1001, pmt(video))}
+        for name, rest in files.items():
+            self.join(name, first, rest)
+            self.assertEqual(self.audio(self.root / name), 0, name)
+        code, out = run_script("--try", self.root / "alias.ts", *CONV, "--preset", "12")
+        self.assertEqual(code, av1batch.FAILED_EXIT, out)
+        code, out = run_script(self.root, *CONV, "--preset", "12", "--max-ratio", "9")
+        self.assertEqual(av1batch.load_state(self.root / ".av1batch" / "state.tsv"), dict.fromkeys(files, "fail"), out)
+        self.assertEqual(code, av1batch.FAILED_EXIT, out)
+        for name, rest in files.items():
+            self.assertRegex(out, re.escape(f"{name}: not converted: {APPEARS} (PID 0x101, AAC, from byte "))
+            self.assertEqual((self.root / name).read_bytes(), first + rest)
+            self.assertFalse((self.root / name).with_suffix(".mkv").exists())
 
     def test_what_the_docs_offer(self):
         """docs/TROUBLESHOOTING.md: a copy made with a longer first look has the sound, and converts with it."""
