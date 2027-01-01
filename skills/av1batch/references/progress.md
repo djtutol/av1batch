@@ -11,7 +11,7 @@ Read this when the user asks how a run is going, what it saved, or what failed. 
 
 ## Per-file results: `state.tsv`
 
-If `state.unsaved.tsv` is beside it, another program held `state.tsv`: its rows are newer results in the same form. Read them after those of `state.tsv`, and leave the file to the next run, which merges it.
+If `state.unsaved.tsv` is beside it, another program held `state.tsv`: its rows are newer results in the same form. Read them after those of `state.tsv`, and leave the file to the next run, which merges it. The progress pane does not count them until then.
 
 Tab separated: path, status, source bytes, output bytes, ratio, encode seconds, note. Each recorded result appends a row, so one path can have several rows: for example a `fail` row, then a `done` row after `--retry-failed`. A skip by `--skip-codec` adds no row, and files left out by size (1,000,000 bytes or less) get none; the run's summary and `Result:` line give their count.
 

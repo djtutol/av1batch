@@ -24,9 +24,11 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   The video end is held to the source's own video end when the source gives it (an MKV or WebM with a `DURATION` tag on its video track, an MP4 or MOV), else to the file's length,
   within the larger of 1 s and 0.5% of the source's length: a TS whose audio goes on after its video by more than that fails (its original stays). Frame counts allow the larger of 1% and two frames.
 - Only `.mp4 .m4v .mov .mkv .avi .wmv .flv .ts .m2ts .mts .m2t .trp .tp .mpg .mpeg .webm .3gp .3g2 .asf .ogv .f4v` are converted. Other video types are counted by type at the start and in the `Result:` line (`2 .vob and 1 .mxf not converted: types left out`): tell the user.
-  The `.vob` of a DVD and the `.mxf` of a camera card are often one video over several files: do not convert them one by one. `--delete-dups` and `--collect-vr` look only at the types handled up to 0.5.3.
-- A file that is gone or cannot be read when its turn comes fails alone and the run goes on; `--retry-failed` tries it again, also one recorded as `skip_noprobe` by an earlier version.
+  The `.vob` of a DVD and the `.mxf` of a camera card are often one video over several files: do not convert them one by one. `--delete-dups` and `--collect-vr` look only at the types handled up to 0.5.3, and not at outputs made from the others.
+  Of files with one output name (`a.mts`, `a.mp4`) those types go first; the other is left as a name conflict, and `skip_conflict` is not retried.
+- A file that is gone or cannot be read when its turn comes fails alone and the run goes on; `--retry-failed` tries it again, also one recorded as `skip_noprobe` by an earlier version. When it cannot be settled where an original being moved to the backup is, the whole run stops.
 - While another program (Excel) holds `.av1batch/state.tsv`, a run does not start (exit code 1). Held during a run, results go to `state.unsaved.tsv` beside it, which the next run merges: never delete or edit that file. Ask the user to close the program.
+  Not merged by the end: exit code 3. When neither file can be written, that result may be missing and the run stops.
 - A source with more than one video track (covers not counted) is not converted, since only one track would be kept: every run says `skip: N video tracks: ...` and counts it in the `Result:` line.
 - A source with an audio track whose codec ffmpeg does not know is skipped, with `--try` too: `skip: ffmpeg does not know the codec of audio track ...`.
   No encoder or option changes that, and the audio is not dropped. Tell the user the track and tag. They can convert a copy whose audio another program made readable.
@@ -80,7 +82,8 @@ description: Convert videos to AV1 with av1batch.py to save disk space - try one
   where 8.3 names are off and the lookup succeeds, or elsewhere than Windows, nothing changes.
   A run that leaves any video out for safety deletes no copy with `--delete-dups` either
   (`delete-dups: skipped this run (N file(s) left out for safety; ...)`, also in the `Result:` line and shown by `--dry-run`; `--find-dups` says a run would delete none):
-  tell the user to resolve them and run again.
+  tell the user to resolve them and run again. Only the types handled up to 0.5.3 count.
+  Any error reading, deleting or recording during `--delete-dups` ends the run (`Stopping: --delete-dups met an error`, exit code 3): no more copies are deleted and nothing is converted. Tell the user the cause.
   A new video at a path an old record names, or a plain video in this run's backup or archive folder, is left out too:
   to process it again, the user puts it at a path both outside this run's backup and archive folders and named by no record
   (renaming it inside those folders is not enough). Never suggest editing `originals.tsv`.
@@ -205,10 +208,10 @@ Report back in the user's language.
    After a stop it adds `, N not started`; in brackets it counts earlier failures not retried, files converted from a source with errors reading it, files converted without that check, and files of 1,000,000 bytes or less left out.
    A run that could not start or was interrupted may have no `Result:` line. Exit codes:
    - 0: no file failed in this run, and none was converted from a source with read errors.
-   - 3: at least one file failed (read its `FAIL` line), or results could not be written to `state.tsv` (`WARNING` line). `--try` gives 3 when the file could not be converted.
+   - 3: at least one file failed (read its `FAIL` line), or results could not be written to `state.tsv` (`WARNING` line), or `--delete-dups` met an error (`Stopping:` line), or a VR group was not gathered for an error (`collect:` line). `--try` gives 3 when the file could not be converted.
    - 4: no file failed, but a file was converted from a source that gave errors while read, or that could not be checked for them (its `note: errors reading the source` line). `--try` gives 4 when it made the output and the check came out that way.
-   - 5: no file failed, but the run stopped for want of free space (its `Stopping:` line): files are left. Make room, or put the originals on another drive (`--backup-dir`, `--archive-dir`), then run the same command again.
-   - 1: the run could not start (no encoder, another run on the root, `state.tsv` held by another program).
+   - 5: no file failed, but the run stopped for want of free space (its `Stopping:` line): files are left. Make room, or put the originals on another drive (`--backup-dir`, `--archive-dir`), then run the same command again. `--delete-dups` may have deleted copies before the stop.
+   - 1: the run could not start (a folder that cannot be listed or written, no encoder, another run on the root, `state.tsv` held by another program).
    - 2: wrong arguments, a root that is no folder, or the top of a drive without `--backup-dir`.
    - 130: interrupted.
 2. Then space, keeping these apart, from the run's `Space this run` block in the log:

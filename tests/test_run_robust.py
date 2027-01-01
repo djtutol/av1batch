@@ -471,10 +471,11 @@ class SameTargets(Robust):
                 raise PermissionError(13, "Permission denied", str(p))
             return real(p, *a, **kw)
         with mock.patch.object(Path, "stat", refused):
-            self.main(self.root, *CONV, "--delete-dups", "--skip-codec", "h264")
+            code = self.main(self.root, *CONV, "--delete-dups")
         self.assertEqual(copy.read_bytes(), self.data["a.mp4"])
-        self.assertIn("--delete-dups deleted no copy", self.out)
-        self.assertIn("delete-dups skipped: 1 not readable", self.out)
+        self.assertEqual(code, 3, self.out)  # as in 0.5.3, the run ends there: nothing is converted
+        self.assertIn("Stopping: --delete-dups met an error: cannot read", self.out)
+        self.assertFalse((self.tmp / "Videos_orig").exists())
 
 
 class WrongFolder(Robust):
