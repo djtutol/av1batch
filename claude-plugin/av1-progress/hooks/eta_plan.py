@@ -17,8 +17,7 @@ WORK = os.path.join(ROOT, ".av1batch")
 CACHE, PLAN = os.path.join(WORK, "probe_cache.json"), os.path.join(WORK, "eta_plan.json")
 LOG, STATE = os.path.join(WORK, "av1batch.log"), os.path.join(WORK, "state.tsv")
 # same file selection and skips as av1batch.py with default options
-VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm",
-             ".mts", ".m2t", ".trp", ".tp", ".3gp", ".3g2", ".asf", ".ogv", ".f4v"}
+VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm"}
 FINAL = {"done", "skip_av1", "skip_ratio", "skip_conflict", "skip_noprobe", "fail"}
 SKIP_CODECS = {"hevc", "av1"}
 

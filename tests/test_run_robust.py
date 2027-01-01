@@ -1,10 +1,10 @@
 """#58, #75: a long folder run is not ended by one file, and tells of what it did not handle.
 
 One file that is gone or cannot be read fails alone (M13, #58), a state.tsv that another program holds loses no result
-(M13), video types that were passed over without a word are converted or counted (M14), a folder that is not there or is
-the top of a drive is refused before anything is made (L1, L2), a file whose video could not be read can be tried again
+(M13), video types that are passed over are counted (M14), a folder that is not there or is the top of a drive is
+refused before anything is made (L1, L2), a file whose video could not be read can be tried again
 (L3), a run that stops for want of space says so in its exit code (L5, L6), and a dry run says what a run will skip (L8).
-What --delete-dups and --collect-vr look at stays as in 0.5.3.
+What is converted, and what --delete-dups and --collect-vr look at, stays as in 0.5.3.
 
 Most tests use the stand-ins of test_file_loss and test_release_usability: no drive is filled, and no real drive's top is
 read. The class with real ffmpeg makes short synthetic clips in a temp folder and is skipped without it.
@@ -16,13 +16,14 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_file_loss import SCRIPTS, SRC_BYTES, fake_ffmpeg, fake_probe, junction, remove_junction, state_rows  # noqa
-from test_public_review import CONV, FFPROBE, NEEDS_REAL, REAL, X264, has_encoders, make, run_script  # noqa: E402
+from test_public_review import CONV  # noqa: E402
 from test_release_usability import FakeFFmpeg, Run  # noqa: E402
 import av1batch  # noqa: E402
 
-# what a folder run converted in 0.5.3, and so all that --delete-dups and --collect-vr may ever touch
+# what a folder run converts, and all that --delete-dups and --collect-vr may ever touch
 TYPES_053 = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm"}
-NEW_TYPES = (".mts", ".m2t", ".trp", ".tp", ".3gp", ".3g2", ".asf", ".ogv", ".f4v")
+# of the types left as they are, those nearest to these: the same kinds of files by other names
+LEFT_TYPES = (".mts", ".m2t", ".trp", ".tp", ".3gp", ".3g2", ".asf", ".ogv", ".f4v")
 Usage = collections.namedtuple("Usage", "total used free")
 
 
@@ -391,13 +392,24 @@ class StateHeld(Robust):
 class Types(Robust):
     """M14: the video types a folder run passed over."""
 
-    def test_new_types_are_converted(self):
-        for ext in NEW_TYPES:
-            self.add(f"clip{ext[1:]}{ext.upper() if ext == '.mts' else ext}")  # cameras write .MTS
-        self.assertIsNone(self.main(self.root, *CONV), self.out)
+    def test_a_folder_mixed_with_types_left_as_they_are(self):
+        """Each of them stays, byte for byte, beside what a run converts, and is counted (cameras write .MTS)."""
+        left = {}
+        for ext in LEFT_TYPES:
+            for rel in (f"a{ext}", f"sub/clip{ext[1:]}{ext.upper()}"):  # a.mkv is the output of a.mp4
+                left[rel] = SRC_BYTES + rel.encode() + b"x" * 9000  # bigger: first in the queue if it were in it
+                self.write(self.root / rel, left[rel])
+        said = "18 video files of types that are not converted: "
+        for opts in (("--dry-run",), (), ("--retry-failed", "--collect-vr", "--delete-dups")):
+            with self.subTest(opts=opts):
+                self.assertIsNone(self.main(self.root, *CONV, *opts), self.out)
+                self.assertIn(said, self.out)
+                for ext in LEFT_TYPES:
+                    self.assertRegex(self.out, rf"2 \{ext}\b")
+                self.assertEqual([rel for rel in left if (self.root / rel).read_bytes() != left[rel]], [])
         self.assertConverted(*self.data)
         self.assertEqual(self.backed_up(), set(self.data))
-        self.assertNotIn("not converted", self.out)
+        self.assertEqual(self.status(), dict.fromkeys(self.data, "done"))
 
     def test_others_are_counted_and_left(self):
         left = ["DVD/VIDEO_TS/VTS_01_1.VOB", "DVD/VIDEO_TS/VTS_01_2.VOB", "card/clip.mxf", "card/._clip.mxf", "note.txt"]
@@ -420,20 +432,18 @@ class Types(Robust):
         self.assertEqual(eval(listed[:listed.index("}") + 1]), av1batch.VIDEO_EXT)
 
     def test_lists_do_not_overlap(self):
-        self.assertEqual(av1batch.VIDEO_EXT, TYPES_053 | set(NEW_TYPES))
+        self.assertEqual(av1batch.VIDEO_EXT, TYPES_053)
         self.assertFalse(av1batch.VIDEO_EXT & av1batch.OTHER_EXT)
+        self.assertLessEqual(set(LEFT_TYPES), av1batch.OTHER_EXT)
 
 
 class SameTargets(Robust):
-    """No file of a new type is deleted or moved by --delete-dups or --collect-vr: their files are those of 0.5.3."""
-
-    def test_the_list(self):
-        self.assertEqual(av1batch.MANAGED_EXT, TYPES_053)
+    """No file of another type is deleted or moved by --delete-dups or --collect-vr: their files are those of 0.5.3."""
 
     def copies(self):
         """Two files of the same bytes for each type."""
         pairs = {}
-        for n, ext in enumerate(sorted(TYPES_053 | set(NEW_TYPES)) + [".vob", ".mxf"]):
+        for n, ext in enumerate(sorted(TYPES_053 | set(LEFT_TYPES)) + [".vob", ".mxf"]):
             data = SRC_BYTES + ext.encode() + b"y" * 10 * (n + 1)
             pairs[ext] = [self.write(self.root / d / f"copy{ext[1:]}{ext}", data) for d in ("one", "one/two")]
         return pairs
@@ -671,65 +681,6 @@ class DryRun(Robust):
         self.assertIsNone(self.main(self.root, *CONV, "--dry-run", "--skip-codec", "none", probe=self.probe), self.out)
         self.assertNotIn("hevc (--skip-codec)", self.out)
         self.assertNotIn("would be skipped", self.out)
-
-
-@unittest.skipUnless(REAL, NEEDS_REAL)
-class RealTypes(Robust):
-    """Each type added, made and converted by real ffmpeg, with the checks of the output as for any other."""
-
-    def setUp(self):
-        super().setUp()
-        for rel in self.data:
-            (self.root / rel).unlink()
-
-    def count(self, path, kind):
-        r = subprocess.run([FFPROBE, "-v", "error", "-count_packets", "-select_streams", kind, "-show_entries",
-                            "stream=nb_read_packets", "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=60)
-        return [int(n) for n in r.stdout.replace(",", " ").split()[:1]]
-
-    def test_each_type(self):
-        h264 = (*X264, "-g", "30", "-b:v", "5M", "-minrate", "5M", "-c:a", "aac")
-        ts = (*h264, "-f", "mpegts")
-        kinds = {".mts": (*ts, "-mpegts_m2ts_mode", "1"), ".m2t": ts, ".trp": ts, ".tp": ts, ".3gp": h264, ".3g2": h264,
-                 ".f4v": h264, ".asf": ("-c:v", "wmv2", "-b:v", "5M", "-c:a", "wmav2")}
-        if has_encoders("libtheora", "libvorbis"):
-            kinds[".ogv"] = ("-c:v", "libtheora", "-b:v", "5M", "-c:a", "libvorbis")
-        frames = {}
-        for ext, how in kinds.items():
-            p = self.root / f"clip{ext[1:]}{ext}"
-            self.root.mkdir(exist_ok=True)
-            make("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3,noise=alls=60:allf=t", "-f", "lavfi", "-i",
-                 "sine=duration=3", *how, p)
-            self.assertGreater(p.stat().st_size, av1batch.MIN_BYTES, ext)
-            frames[p.name] = self.count(p, "v:0")
-        code, out = run_script(self.root, *CONV, "--preset", "12", "--max-ratio", "9")
-        self.assertEqual(code, 0, out)
-        self.assertEqual({r[0]: r[1] for r in state_rows(self.root)}, dict.fromkeys(frames, "done"), out)
-        for name, n in frames.items():
-            with self.subTest(name):
-                made = (self.root / name).with_suffix(".mkv")
-                self.assertEqual(av1batch.main_video(av1batch.probe(made))["codec_name"], "av1")
-                self.assertEqual(self.count(made, "v:0"), n)
-                self.assertTrue(self.count(made, "a:0")[0] > 0)
-                self.assertTrue((self.tmp / "Videos_orig" / name).is_file())
-
-    def test_late_sound_in_a_ts_of_any_name(self):
-        """The check of .ts (#97, #100) holds for the other names of a TS: it goes by what ffprobe says the file is."""
-        from test_late_audio import RealFiles
-        t = RealFiles("test_late_audio_fails_and_the_rest_converts")
-        t.setUp()
-        self.addCleanup(t.doCleanups)
-        parts = t.part(0, 9), t.part(9, 2, "a"), t.part(11, 2)
-        for ext in (".mts", ".m2t", ".trp", ".tp"):
-            self.write(self.root / f"late{ext[1:]}{ext}", b"".join(parts))
-        code, out = run_script(self.root, *CONV, "--preset", "12", "--max-ratio", "9")
-        self.assertEqual(code, 3, out)
-        rows = state_rows(self.root)
-        self.assertEqual([r[1] for r in rows], ["fail"] * 4, out)
-        for r in rows:
-            self.assertIn("an audio track appears partway", r[-1])
-        self.assertEqual(list(self.root.glob("*.mkv")), [])
-        self.assertEqual(self.backed_up() if (self.tmp / "Videos_orig").exists() else set(), set())
 
 
 if __name__ == "__main__":

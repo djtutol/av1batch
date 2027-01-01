@@ -16,11 +16,11 @@
 | `not a folder, or it cannot be read: ...` | 적은 폴더가 없거나 파일임. 아무것도 만들지 않고 종료 코드 2 로 끝남. 이름과 드라이브 연결을 확인. 파일 하나는 `--try 파일` 로 변환 |
 | `... is the top of a drive, so there is no place beside it for the originals` | 드라이브 루트(`D:\`)에는 옆에 `<폴더>_orig` 를 만들 수 없음. `--backup-dir` 로 원본을 둘 폴더를 정하거나 드라이브 안의 폴더를 지정 |
 | `N video files of types that are not converted: ...` | 폴더에 [변환하지 않는 확장자](LIMITS.md#시작하기-전에)의 동영상이 있음. 그 파일은 그대로 있음. 한 파일로 온전한 영상이면 `--try 파일` 로 변환해 볼 수 있음 |
-| `FAIL: the file is no longer there ...`, `FAIL: cannot read it (...)`, `FAIL: cannot read video stream (...)` | 그 파일만 실패로 남기고 다음 파일로 감. 옮기거나 지웠는지, 다른 프로그램이 잡고 있는지, 복사나 내려받기가 덜 끝났는지 보고 `--retry-failed` 로 다시 실행. 0.5.3까지 `skip_noprobe` 로 기록된 파일도 `--retry-failed` 로 다시 함 |
+| `FAIL: the file is no longer there ...`, `FAIL: cannot read it (...)`, `FAIL: cannot read video stream (...)` | 그 파일만 실패로 남기고 다음 파일로 감. 옮기거나 지웠는지, 다른 프로그램이 잡고 있는지, 복사나 내려받기가 덜 끝났는지 보고 `--retry-failed` 로 다시 실행. `its size could not be read when the folder was listed` 는 목록을 만들 때 크기를 읽지 못해 그 실행에서 변환하지 않았다는 뜻. 0.5.3까지 `skip_noprobe` 로 기록된 파일도 `--retry-failed` 로 다시 함 |
 | `Cannot open ... state.tsv` / `Cannot read ... state.tsv` | 엑셀 등이 `state.tsv` 를 열고 있어 결과를 적을 수 없음. 변환을 시작하지 않았음. 그 프로그램을 닫고 다시 실행 |
 | `Cannot list ...`, `Cannot make ...` | 폴더를 열거할 수 없거나 기록 폴더 `.av1batch` 를 만들 수 없음. 변환을 시작하지 않았음. 권한과 드라이브 연결을 확인하고 다시 실행 |
 | `Cannot remove ... state.unsaved.tsv` | 그 안의 결과는 `state.tsv` 로 옮겼지만 파일을 지우지 못함. 잡고 있는 프로그램을 닫고 다시 실행 |
-| `Stopping: --delete-dups met an error: ...` | 중복을 지우다 오류가 나 더 지우지 않았고 변환도 시작하지 않음(종료 코드 3). 적힌 원인을 없애고 다시 실행. 이미 지운 사본은 `av1batch.log` 에 있음 |
+| `Stopping: --delete-dups met an error: ...` | 중복을 찾거나 지우다 읽기, 삭제, 기록 오류가 나 더 지우지 않았고 변환도 시작하지 않음(종료 코드 3). 적힌 원인을 없애고 다시 실행. 이미 지운 사본은 `av1batch.log` 에 있음 |
 | `WARNING: cannot write ... state.tsv ... Results are kept in state.unsaved.tsv` | 변환 중에 `state.tsv` 가 잠김. 결과를 옆의 `state.unsaved.tsv` 에 적으며 계속하고, 잠금이 풀리면 `state.tsv` 로 옮김. 끝까지 잠겨 있으면 종료 코드 3. `state.unsaved.tsv` 를 지우지 말고, 잡고 있는 프로그램을 닫은 뒤 다시 실행하면 합쳐짐. `... nor ...; the result of ... is not recorded` 가 나오면 두 파일 모두 쓸 수 없어 그 결과가 기록되지 않았고, 실행이 멈춤 |
 | `Stopping: only N GB free ...`, 종료 코드 5 | 여유 공간이 모자라 남은 파일을 시작하지 않음. 변환본을 확인한 뒤 백업 폴더의 필요 없는 원본을 지우거나, `--backup-dir`(Windows·WSL 은 `--archive-dir` 도)로 원본을 다른 드라이브에 두고 같은 명령을 다시 실행 |
 | 어떤 인코더를 쓸 수 있는지 모름 | `python av1batch.py --check-encoder` 로 확인. 두 인코더의 시험 결과, 자동 선택, 고칠 방법을 보여 줌 |

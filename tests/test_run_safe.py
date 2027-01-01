@@ -3,19 +3,20 @@
 The rules these tests hold. While --delete-dups deletes, any error reading, deleting or writing a record ends the run:
 no more copies are deleted, nothing is converted or gathered, and the exit code is 3. What could not be told (a size not
 read, a file number that proves nothing, a record line cut short) is no ground to delete, move or merge. And
---delete-dups and --collect-vr keep, delete and move the files 0.5.3 did, whatever types were added since.
+--delete-dups and --collect-vr keep, delete and move the files 0.5.3 did, whatever other files lie beside them. No
+error makes state.tsv shorter (review 2).
 
 Stand-ins for ffmpeg, but for the class with real ffmpeg. Run from the repository root:
 python -m unittest discover -s tests -v
 """
-import contextlib, errno, itertools, os, random, shutil, sys, unittest
+import contextlib, errno, hashlib, itertools, os, random, shutil, sys, unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_file_loss import SRC_BYTES, fake_ffmpeg, fake_probe, junction, remove_junction, state_rows  # noqa: E402
 from test_public_review import CONV, NEEDS_REAL, REAL, make, run_script  # noqa: E402
-from test_run_robust import NEW_TYPES, Robust, source_of  # noqa: E402
+from test_run_robust import LEFT_TYPES, Robust, source_of  # noqa: E402
 import av1batch  # noqa: E402
 
 SKIP = (*CONV, "--skip-codec", "h264")  # every stand-in source is H.264: nothing is converted
@@ -50,6 +51,11 @@ def tree(folder):
     """rel -> bytes of every file in the folder but the script's own."""
     return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*")
             if p.is_file() and ".av1batch" not in p.parts}
+
+
+def sums(files):
+    """rel -> MD5: a comparison that fails is told in a line, not with the bytes of the files."""
+    return {rel: hashlib.md5(data).hexdigest() for rel, data in files.items()}
 
 
 class Safe(Robust):
@@ -91,15 +97,62 @@ class Safe(Robust):
 class SizeUnknown(Safe):
     """A1: a file whose size could not be read when the folder was listed."""
 
-    def test_a_small_one_is_not_converted_when_it_can_be_read_again(self):
+    def test_it_fails_and_is_not_converted(self):
+        """Also when it can be read again: whether it is a file to convert was not known when the run chose its files."""
+        for times, error, why in ((1, errno.EACCES, "cannot read it"), (2, errno.EACCES, "cannot read it"),
+                                  (10 ** 9, errno.EIO, "cannot read it"), (1, errno.ENOENT, "the file is no longer there")):
+            with self.subTest(times=times, error=error):
+                shutil.rmtree(self.root)
+                small, big, ok = self.put("K.mp4", SMALL), self.put("big.mp4", SRC_BYTES), self.put("ok.mp4", SRC_BYTES + b"2")
+                self.encoded.clear()
+                shutil.rmtree(self.backup, True)
+                with stat_fails(small, big, times=times, error=error):
+                    self.assertEqual(self.main(self.root, *CONV), 3, self.out)
+                self.assertEqual(self.encoded, ["ok.mp4"])
+                self.assertEqual((small.read_bytes(), big.read_bytes()), (SMALL, SRC_BYTES))
+                self.assertEqual(tree(self.backup), {"ok.mp4": self.data["ok.mp4"]})
+                self.assertEqual(self.status(), {"ok.mp4": "done", "K.mp4": "fail", "big.mp4": "fail"})
+                for text in (self.out, self.log()):
+                    self.assertEqual(text.count(f"FAIL: {why}"), 2, text)
+                    self.assertIn("Result: 1 converted, 0 skipped, 2 failed", text)
+
+    def test_tried_again_only_when_it_is_big_enough(self):
         small, big = self.put("K.mp4", SMALL), self.put("big.mp4", SRC_BYTES)
         with stat_fails(small, big, times=1):
-            self.assertIsNone(self.main(self.root, *CONV), self.out)
+            self.assertEqual(self.main(self.root, *CONV), 3, self.out)
+        self.assertIsNone(self.main(self.root, *CONV), self.out)
+        self.assertEqual(self.encoded, [])
+        for _ in range(2):
+            self.assertIsNone(self.main(self.root, *CONV, "--retry-failed"), self.out)
+            self.assertIn("1 video file of 1,000,000 bytes or less left out", self.out)
         self.assertEqual(self.encoded, ["big.mp4"])
         self.assertEqual(small.read_bytes(), SMALL)
         self.assertEqual(tree(self.backup), {"big.mp4": SRC_BYTES})
-        self.assertEqual(self.status(), {"big.mp4": "done"})  # as for any small file: no row
-        self.assertIn("1,000,000 bytes or less", self.out)
+        self.assertEqual(self.status(), {"big.mp4": "done", "K.mp4": "fail"})
+
+    def test_the_size_read_at_its_turn_counts(self):
+        """A file that got small after the run listed it, tried again or not."""
+        for opts in ((), ("--retry-failed",)):
+            with self.subTest(opts=opts):
+                shutil.rmtree(self.root)
+                self.put("a.mp4", SRC_BYTES + b"more")
+                b = self.put("b.mp4", SRC_BYTES)
+                if opts:
+                    self.state_text("b.mp4\tfail\t5\t0\t\t0\twhy\n")
+                self.encoded.clear()
+                shutil.rmtree(self.backup, True)
+                ffmpeg = self.at("a.mp4", lambda: b.write_bytes(SMALL), then=self.encode)
+                self.assertIsNone(self.main(self.root, *CONV, *opts, ffmpeg=ffmpeg), self.out)
+                self.assertEqual((self.encoded, b.read_bytes()), (["a.mp4"], SMALL))
+                self.assertEqual(sorted(tree(self.backup)), ["a.mp4"])
+                self.assertIn("skip: 1,000,000 bytes or less", self.out)
+                self.assertEqual(self.status(), {"a.mp4": "done", **({"b.mp4": "fail"} if opts else {})})
+
+    def test_a_dry_run_says_so(self):
+        small = self.put("K.mp4", SMALL)
+        with stat_fails(small, times=1):
+            self.assertIsNone(self.main(self.root, *CONV, "--dry-run"), self.out)
+        self.assertRegex(self.out, r"K\.mp4\n +not converted: cannot read it .*a run records it as failed")
 
     def test_copies_are_not_deleted(self):
         for data in (SMALL, SRC_BYTES):
@@ -340,70 +393,107 @@ class DeleteStops(Safe):
         self.assertEqual(self.encoded, ["other.mp4", "a.mp4"])
 
 
-class NewTypeOutputs(Safe):
-    """A4: the .mkv made from a type added since 0.5.3 is none of --collect-vr's and --delete-dups' files."""
-    ONE, TWO, ASF = ("VR/A/Show_1_LR_180.mp4", "VR/B/Show_2_LR_180.mp4", "VR/B/Show_3_LR_180.asf")
+class OtherTypesBeside(Safe):
+    """PR #110 review 2, B1 and B4: files of the types that are not converted change nothing a run does to the others.
+    Each test ends as 0.5.3 did, also when a part of the folder was run on its own before."""
 
     def setUp(self):
         super().setUp()
-        for n, rel in enumerate((self.ONE, self.TWO, self.ASF)):
+        self.h264 = ["VR/A/Show_1_LR_180.mp4", "VR/B/Show_2_LR_180.mp4"]
+
+    def vr(self, ext, more=b""):
+        for n, rel in enumerate(self.h264):
             self.put(rel, SRC_BYTES + bytes([n]))
+        self.put(f"VR/B/Show_3_LR_180{ext}", SRC_BYTES + b"3" + more)
 
     def probe(self, path):
         info = fake_probe(path)
-        if str(path).endswith(".asf"):
-            info["streams"][0]["codec_name"] = "wmv2"
+        if str(path) not in {str(self.root / r) for r in self.h264}:  # wmv2: one that a run with SKIP converts
+            info["streams"][0]["codec_name"] = "av1" if Path(path).suffix == ".mkv" else "wmv2"
         return info
 
+    def encode(self, cmd, logfile):
+        """An output big enough for a folder run to look at."""
+        self.encoded.append(source_of(cmd).name)
+        Path(cmd[-1]).write_bytes(b"AV1" + source_of(cmd).read_bytes())
+        return 0
+
+    def fresh(self):
+        shutil.rmtree(self.root)
+        shutil.rmtree(self.backup, True)
+        self.root.mkdir()
+        self.data.clear()
+        self.encoded.clear()
+
+    def run_(self, *argv, sub=""):
+        self.assertIsNone(self.main(self.root / sub, *SKIP, "--max-ratio", "9", *argv, probe=self.probe), self.out)
+
     def moved(self):
-        """True when the second part went to the first, as in 0.5.3."""
-        return sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("Show_[12]*")) == [
-            self.ONE, "VR/A/Show_2_LR_180.mp4"]
+        """The folder as it is when the second part went to the first, and no more."""
+        want = dict(self.data)
+        want["VR/A/Show_2_LR_180.mp4"] = want.pop("VR/B/Show_2_LR_180.mp4")
+        return want
 
-    def test_gathered_in_the_run_that_converts_it(self):
-        self.assertIsNone(self.main(self.root, *SKIP, "--collect-vr", probe=self.probe), self.out)
-        self.assertEqual(self.encoded, [Path(self.ASF).name])
-        self.assertTrue(self.moved(), self.out)
-        self.assertTrue((self.root / self.ASF).with_suffix(".mkv").exists())
+    def test_gathered_from_the_folder_above(self):
+        for first in ("VR/B", "VR", "", None):
+            for ext in LEFT_TYPES:
+                with self.subTest(ext):
+                    self.fresh()
+                    self.vr(ext)
+                    if first is not None:
+                        self.run_(sub=first)
+                    self.run_("--collect-vr")
+                    self.assertEqual(sums(tree(self.root)), sums(self.moved()), (first, self.out))
+                    self.assertEqual(self.encoded, [])
 
-    def test_gathered_in_a_later_run(self):
-        self.assertIsNone(self.main(self.root, *SKIP, probe=self.probe), self.out)
-        self.assertEqual(self.encoded, [Path(self.ASF).name])
-        made = (self.root / self.ASF).with_suffix(".mkv")
-        with made.open("ab") as f:  # tags added since, and big enough for a folder run to look at
-            f.write(b"\0" * av1batch.MIN_BYTES)
-        self.assertIsNone(self.main(self.root, *SKIP, "--collect-vr", probe=self.probe), self.out)
-        self.assertTrue(self.moved(), self.out)
-        self.assertTrue(made.exists())
+    def test_copies_from_the_folder_above(self):
+        """A copy of what would have been the output of photo.asf, in a deeper folder and in the top one."""
+        for copy in ("C/deeper/other.mkv", "a.mkv"):
+            for ext in LEFT_TYPES:
+                with self.subTest(ext):
+                    self.fresh()
+                    self.put(f"B/photo{ext}", SRC_BYTES)
+                    self.run_(sub="B")
+                    self.put(copy, b"AV1" + SRC_BYTES)
+                    there = tree(self.root)
+                    self.run_("--delete-dups")
+                    self.assertEqual(sums(tree(self.root)), sums(there), self.out)
+                    self.assertEqual(sums(there), sums(self.data))
 
-    def test_by_the_path_of_a_junction(self):
-        """The output counts for no folder by another path to it either."""
-        self.assertIsNone(self.main(self.root, *SKIP, probe=self.probe), self.out)
-        link = self.root / "VR" / "link"
-        junction(link, self.root / "VR" / "B")
-        self.addCleanup(lambda: os.path.lexists(link) and remove_junction(link))
-        made = self.root / Path(self.ASF).with_suffix(".mkv")
-        outputs = av1batch.NewTypeOutputs(self.root, self.root / ".av1batch" / "state.tsv")
-        self.assertEqual([outputs.managed(p) for p in (made, link / made.name, self.root / self.TWO, self.root / self.ASF)],
-                         [False, False, True, False])
+    def test_limit_1(self):
+        """The one file converted is the one 0.5.3 took, and no group is gathered before its turn."""
+        for ext in LEFT_TYPES:
+            with self.subTest(ext):
+                self.fresh()
+                self.vr(ext, b"x" * 50000)
+                self.put("other.mp4", SRC_BYTES + b"x" * 1000)
+                self.run_("--collect-vr", "--limit", "1")
+                self.assertEqual(self.encoded, ["other.mp4"])
+                self.data["other.mkv"] = b"AV1" + self.data.pop("other.mp4")
+                self.assertEqual(sums(tree(self.root)), sums(self.data), self.out)
+                self.assertEqual(sums(tree(self.backup)), sums({"other.mp4": SRC_BYTES + b"x" * 1000}))
 
-    def test_never_a_duplicate(self):
-        out = b"AV1" + SRC_BYTES
-        ffmpeg = lambda cmd, log: Path(cmd[-1]).write_bytes(out) and 0
-        self.assertIsNone(self.main(self.root, *SKIP, "--max-ratio", "9", probe=self.probe, ffmpeg=ffmpeg), self.out)
-        made = (self.root / self.ASF).with_suffix(".mkv")
-        copy = self.write(self.root / "copy.mkv", out)
-        self.assertIsNone(self.main(self.root, *SKIP, "--delete-dups", probe=self.probe), self.out)
-        self.assertEqual((made.exists(), copy.exists()), (True, True), self.out)
+    def test_one_output_name(self):
+        for ext in LEFT_TYPES:
+            with self.subTest(ext):
+                self.fresh()
+                self.put(f"a{ext}", SRC_BYTES + b"x" * 5000)
+                self.put("a.mp4", SRC_BYTES)
+                self.run_()
+                self.assertEqual(self.encoded, ["a.mp4"])
+                self.assertEqual(self.status(), {"a.mp4": "done"})
+                self.assertTrue((self.root / f"a{ext}").read_bytes() == self.data[f"a{ext}"])
+                self.assertNotIn("conflict", self.out)
 
-    def test_an_output_of_an_old_type_still_counts(self):
-        ffmpeg = lambda cmd, log: Path(cmd[-1]).write_bytes(source_of(cmd).read_bytes() + b"AV1") and 0
+    def test_an_mkv_gathered_with_its_group(self):
+        """An output is one of its group, as in 0.5.3, whatever lies beside it."""
+        self.vr(".asf")
         av1 = lambda p: {**fake_probe(p), "streams": [{**fake_probe(p)["streams"][0], "codec_name": "av1"}]} \
             if str(p).endswith(".mkv") else fake_probe(p)
-        self.assertIsNone(self.main(self.root, *CONV, "--max-ratio", "9", ffmpeg=ffmpeg, probe=av1), self.out)  # all three
-        self.assertIsNone(self.main(self.root, *CONV, "--collect-vr", probe=av1), self.out)
-        self.assertTrue((self.root / "VR" / "A" / "Show_2_LR_180.mkv").exists(), self.out)
-        self.assertTrue((self.root / "VR" / "B" / "Show_3_LR_180.mkv").exists(), self.out)
+        for opts in ((), ("--collect-vr",)):
+            self.assertIsNone(self.main(self.root, *CONV, "--max-ratio", "9", *opts, probe=av1), self.out)
+        self.assertEqual(sorted(tree(self.root)), ["VR/A/Show_1_LR_180.mkv", "VR/A/Show_2_LR_180.mkv",
+                                                   "VR/B/Show_3_LR_180.asf"], self.out)
 
 
 ROW = "\t".join(("{}", "done", "1100000", "100000", "0.091", "3", "out_md5=" + "0" * 32)) + "\n"
@@ -455,38 +545,17 @@ class RowsBeside(Safe):
         self.assertEqual(self.status(), {"a.mp4": "done", "b.mp4": "done"})
         self.assertFalse(self.aside.exists())
 
-    def test_a_write_that_fails_halfway_leaves_nothing(self):
-        """The disk fills up in the middle of a name, in each file and at each try."""
+    def test_a_write_that_fails_halfway(self):
+        """The disk fills up in the middle of a name, in each file and at each try: no row before it is lost, and the
+        part of a row it leaves is no result and stops no later run."""
         self.put("a.mp4", SRC_BYTES + b"1")
         self.put("한글.mp4", SRC_BYTES)
-        real, full = Path.open, []
-
-        class Torn:
-            def __init__(self, f):
-                self.f = f
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                self.f.close()
-
-            def __getattr__(self, name):
-                return getattr(self.f, name)
-
-            def write(self, data):
-                data = data if isinstance(data, bytes) else data.encode()
-                self.f.flush()
-                os.write(self.f.fileno(), data.lstrip(b"\n")[:1])
-                raise OSError(errno.ENOSPC, "No space left on device")
-
-        def open_(p, mode="r", *a, **kw):
-            f = real(p, mode, *a, **kw)
-            return Torn(f) if full and "r" not in mode and p.name.startswith("state.") else f
-        ffmpeg = self.at("한글.mp4", lambda: full.append(1), then=self.encode)
-        with mock.patch.object(Path, "open", open_):
+        full = []
+        ffmpeg = self.at("한글.mp4", lambda: full.append(self.state.read_bytes()), then=self.encode)
+        with torn_writes(lambda p: full and p.name.startswith("state."), 1):
             self.assertEqual(self.main(self.root, *CONV, ffmpeg=ffmpeg), 3, self.out)
-        self.assertEqual(self.status(), {"a.mp4": "done"})
+        self.assertTrue(self.state.read_bytes().startswith(full[0]))
+        self.assertEqual(av1batch.load_state(self.state), {"a.mp4": "done"})
         self.assertIsNone(self.main(self.root, *CONV), self.out)
 
     def test_moved_in_once_however_often_it_is_tried(self):
@@ -525,53 +594,159 @@ class RowsBeside(Safe):
         self.assertEqual(av1batch.load_state(self.state), {"b.mp4": "fail"})
 
 
-class OneOutputName(Safe):
-    """A6: inputs that would make one output: the types 0.5.3 converted come first."""
+@contextlib.contextmanager
+def torn_writes(hit, size, before=lambda p: None):
+    """Each write to a file hit(path) is true for leaves only its first size bytes there and fails; before(path) is
+    called when the file has been opened."""
+    real = Path.open
 
-    def test_the_old_type_is_converted(self):
-        self.put("a.mts", SRC_BYTES + b"x" * 5000)
-        self.put("a.mp4", SRC_BYTES)
-        self.put("b.mp4", SRC_BYTES + b"x" * 9000)
-        self.assertIsNone(self.main(self.root, *CONV, "--dry-run"), self.out)
-        shown = self.out[self.out.index("a.mts"):]
-        self.assertIn("name conflict", shown)
-        self.assertLess(self.out.index("GB  a.mp4"), self.out.index("GB  a.mts"))
+    class Torn:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.f.close()
+
+        def __getattr__(self, name):
+            return getattr(self.f, name)
+
+        def write(self, data):
+            data = data if isinstance(data, bytes) else data.encode()
+            self.f.flush()
+            os.write(self.f.fileno(), data[:len(data) - len(data.lstrip(b"\n")) + size])
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    def open_(p, mode="r", *a, **kw):
+        if "r" in mode or not hit(p):
+            return real(p, mode, *a, **kw)
+        f = real(p, mode, *a, **kw)
+        before(p)
+        return Torn(f)
+    with mock.patch.object(Path, "open", open_):
+        yield
+
+
+class NothingCut(Safe):
+    """PR #110 review 2, B2: whatever goes wrong, what is in state.tsv stays in it."""
+    OLD = "x.mp4\tfail\t100\t0\t\t0\tone\n"
+    THEIRS = "theirs.mp4\tfail\t5\t0\t\t0\twritten by another program\n"
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.state_text(self.OLD)
+        self.aside = self.state.with_name("state.unsaved.tsv")
+
+    def row(self, rel="y.mp4", status="fail"):
+        av1batch.append_state(self.state, rel, status, 5, 0, 0, "why")
+
+    def text(self):
+        return self.state.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+
+    def test_held_when_it_is_opened(self):
+        """Held without sharing: neither its size nor its name can be seen, until the first try to add a row failed."""
+        held, hit = [1], lambda p: held and str(p) == str(self.state)
+        real_open, real_stat, real_os_stat, real_lexists = Path.open, Path.stat, os.stat, os.path.lexists
+
+        def open_(p, mode="r", *a, **kw):
+            if hit(p):
+                if "a" in mode:
+                    held.clear()
+                in_use(p)
+            return real_open(p, mode, *a, **kw)
+        refuse = lambda real: lambda p, *a, **kw: in_use(p) if hit(p) else real(p, *a, **kw)
+        with mock.patch.object(Path, "open", open_), mock.patch.object(Path, "stat", refuse(real_stat)), \
+                mock.patch.object(os, "stat", refuse(real_os_stat)), \
+                mock.patch.object(os.path, "lexists", lambda p: not hit(p) and real_lexists(p)):
+            self.row()
+        self.assertTrue(self.text().startswith(self.OLD), self.text())
+        self.assertEqual(av1batch.load_state(self.state), {"x.mp4": "fail", "y.mp4": "fail"})
+
+    def test_a_write_fails_halfway(self):
+        for size in (0, 1, 7, 12):
+            with self.subTest(size=size):
+                self.state_text(self.OLD)
+                with torn_writes(lambda p: p == self.state, size):
+                    self.row("y.mp4", "skip_ratio")  # kept beside it
+                self.assertTrue(self.text().startswith(self.OLD), self.text())
+                self.assertEqual(av1batch.load_state(self.state)["y.mp4"], "skip_ratio")
+                self.row("z.mp4")
+                self.assertEqual({k: av1batch.load_state(self.state)[k] for k in ("x.mp4", "y.mp4", "z.mp4")},
+                                 {"x.mp4": "fail", "y.mp4": "skip_ratio", "z.mp4": "fail"})
+                self.assertFalse(self.aside.exists())
+
+    def test_another_program_adds_a_row_meanwhile(self):
+        """After this one looked at the file, and before its own write fails: at the open or halfway."""
+        def add(p):
+            with open(p, "r+b") as f:
+                if self.THEIRS.encode() not in f.read():
+                    f.write(self.THEIRS.encode())
+        real = Path.open
+
+        def refused(p, mode="r", *a, **kw):
+            if p == self.state and "a" in mode:
+                add(p)
+                in_use(p)
+            return real(p, mode, *a, **kw)
+        for how in (torn_writes(lambda p: p == self.state, 3, add), mock.patch.object(Path, "open", refused)):
+            with self.subTest(how=how), mock.patch.object(av1batch, "STATE_TRIES", 2):
+                self.state_text(self.OLD)
+                with how:
+                    self.row()
+                self.assertTrue(self.text().startswith(self.OLD + self.THEIRS), self.text())
+                self.row("z.mp4")
+                self.assertEqual({r: s for r, s in av1batch.load_state(self.state).items() if s},
+                                 dict.fromkeys(("x.mp4", "theirs.mp4", "y.mp4", "z.mp4"), "fail"))
+
+    def test_another_program_puts_a_new_file_there_meanwhile(self):
+        new = self.OLD + self.THEIRS * 3
+
+        def other(p):
+            with open(p, "wb") as f:
+                f.write(new.encode())
+        with torn_writes(lambda p: p == self.state, 3, other):
+            self.row()
+        self.assertEqual(self.text().count(self.THEIRS), 3)
+
+    def test_a_whole_row_after_a_part_of_it_counts(self):
+        """Cut at any byte of it, in the middle of a character too."""
+        whole = ROW.format("가나.mp4").encode()
+        for n in range(1, len(whole)):
+            self.state_text(self.OLD.encode() + whole[:n])
+            av1batch.append_state(self.state, "가나.mp4", "skip_ratio", 5, 0, 0, "")
+            self.assertTrue(self.state.read_bytes().startswith(self.OLD.encode() + whole[:n]), n)
+            st = av1batch.load_state(self.state)
+            self.assertEqual((st["x.mp4"], st["가나.mp4"]), ("fail", "skip_ratio"), n)
+
+    def test_a_character_cut_in_two_stops_no_run(self):
+        self.put("b.mp4", SRC_BYTES)
+        cut = self.OLD.encode() + "한".encode()[:2]
+        self.state_text(cut)
         self.assertIsNone(self.main(self.root, *CONV), self.out)
-        self.assertEqual(self.encoded, ["b.mp4", "a.mp4"])
-        self.assertEqual(self.status(), {"b.mp4": "done", "a.mp4": "done", "a.mts": "skip_conflict"})
-        self.assertEqual((self.root / "a.mts").read_bytes(), self.data["a.mts"])
-        for text in (self.out, self.log()):
-            self.assertRegex(text, r"skip: a\.mkv already exists.*name conflict")
-            self.assertRegex(text, r"Result: .*1 left for a name conflict")
+        self.assertTrue(self.state.read_bytes().startswith(cut))
+        self.assertEqual({k: v for k, v in av1batch.load_state(self.state).items() if v}, {"x.mp4": "fail", "b.mp4": "done"})
+        self.assertIsNone(self.main(self.root, *CONV, "--find-dups"), self.out)
 
-    def test_the_name_is_kept_for_an_old_type_that_waits(self):
-        """a.mp4 failed, or is skipped for its codec: with a.mts converted, no later run could convert it."""
-        self.put("a.mts", SRC_BYTES + b"x" * 5000)
-        self.put("a.mp4", SRC_BYTES)
-        fails = lambda cmd, log: 1 if source_of(cmd).name == "a.mp4" else self.encode(cmd, log)
-        self.assertEqual(self.main(self.root, *CONV, ffmpeg=fails), 3, self.out)
-        self.assertEqual(self.status(), {"a.mp4": "fail"})
-        self.assertRegex(self.out, r"name conflict: .*a\.mp4")
-        self.assertIsNone(self.main(self.root, *CONV), self.out)  # not tried again, and still waiting
-        self.assertEqual((self.encoded, self.status()), ([], {"a.mp4": "fail"}))
-        self.assertIsNone(self.main(self.root, *CONV, "--retry-failed"), self.out)
-        self.assertEqual(self.encoded, ["a.mp4"])
+    def test_text_that_is_not_utf_8_still_stops_it(self):
+        self.put("한글.mp4", SRC_BYTES)
+        before = self.state_text("한글.mp4\tdone\t5\t5\t1.000\t0\t\n".encode("cp949")).read_bytes()
+        self.assertIsInstance(self.main(self.root, *CONV), str)
+        self.assertEqual((self.encoded, self.state.read_bytes()), ([], before))
 
-    def test_an_old_type_that_stays_as_it_is_holds_nothing_back(self):
-        self.put("a.mts", SRC_BYTES + b"x" * 5000)
-        self.put("a.mp4", SRC_BYTES)
-        self.state_text("a.mp4\tskip_ratio\t5\t5\t1.000\t0\t\n")
-        self.assertIsNone(self.main(self.root, *CONV), self.out)
-        self.assertEqual(self.encoded, ["a.mts"])
+    def test_rows_moved_in_once_when_the_disk_does_not_confirm_them(self):
+        """The write went through, and only the sync failed: the next try adds none of them again."""
+        self.state_text(ROW.format("a.mp4"), self.aside.name)
+        real, left = av1batch.sync_fd, [1]
 
-    def test_old_types_keep_their_order(self):
-        """Two types of 0.5.3: the bigger one first, as then."""
-        self.put("a.avi", SRC_BYTES + b"x" * 5000)
-        self.put("a.mp4", SRC_BYTES)
-        self.put("a.3gp", SRC_BYTES + b"x" * 9000)
-        self.assertIsNone(self.main(self.root, *CONV), self.out)
-        self.assertEqual(self.encoded, ["a.avi"])
-        self.assertEqual(self.status(), {"a.avi": "done", "a.mp4": "skip_conflict", "a.3gp": "skip_conflict"})
+        def sync(fd):
+            if left and left.pop():
+                raise OSError(errno.EIO, "I/O error")
+            return real(fd)
+        with mock.patch.object(av1batch, "sync_fd", sync):
+            av1batch.save_rows(self.state, ROW.format("b.mp4").strip("\n"), tries=2)
+        self.assertEqual(self.text(), self.OLD + ROW.format("a.mp4") + ROW.format("b.mp4"))
 
 
 class RootUnreadable(Safe):
@@ -628,7 +803,7 @@ class AnyErrorAnywhere(Safe):
                 files[rnd.choice(("", "sub/", "sub/deep/", "VR/x/")) + f"c{c}{rnd.randint(0, 9)}.mp4"] = data
         for g in range(rnd.randint(1, 2)):
             for n in range(1, rnd.randint(3, 5)):
-                ext = rnd.choice((".mp4", ".mp4", ".mkv", ".asf", ".mts"))
+                ext = rnd.choice((".mp4", ".mp4", ".mkv", ".asf", ".mts"))  # the last two are not looked at
                 files[f"VR/{rnd.choice('ABC')}/ABVR-10{g}_{n}{ext}"] = SRC_BYTES + b"vr%d%d" % (g, n)
         part = next((r for r in files if "ABVR-100" in r and r.endswith(".mp4")), None)
         if part and rnd.random() < .5:  # a copy of a part, outside its group
@@ -637,7 +812,7 @@ class AnyErrorAnywhere(Safe):
 
     def allowed(self, files):
         """(files that may be deleted, file -> the path it may move to)."""
-        old = {r: d for r, d in files.items() if Path(r).suffix not in NEW_TYPES}
+        old = {r: d for r, d in files.items() if Path(r).suffix not in LEFT_TYPES}
         first = lambda r: (r.split("/")[0].lower() != "vr", r.count("/"), r)
         groups = {}
         for r in sorted(old, key=first):
@@ -693,7 +868,7 @@ class AnyErrorAnywhere(Safe):
 
     def probe(self, path):
         info = fake_probe(path)
-        if Path(path).suffix in NEW_TYPES:  # converted, in the run that gathers
+        if Path(path).suffix in LEFT_TYPES:  # a codec that is converted
             info["streams"][0]["codec_name"] = "wmv2"
         return info
 
@@ -715,16 +890,17 @@ class AnyErrorAnywhere(Safe):
                 files = self.layout(rnd)
                 gone, moves = self.allowed(files)
                 code, after = self.run_on(files, contextlib.nullcontext(), "--delete-dups", "--collect-vr")
-                olds = {r for r in files if Path(r).suffix not in NEW_TYPES}
+                olds = {r for r in files if Path(r).suffix not in LEFT_TYPES}
+                others = {r: files[r] for r in set(files) - olds}  # of types left as they are
                 expected = {moves.get(r, r) for r in olds - gone}
-                made = {str(Path(r).with_suffix(".mkv").as_posix()) for r in files if Path(r).suffix in NEW_TYPES}
                 self.assertIsNone(code, self.out)
-                self.assertEqual(set(after) - made, expected - made, (files.keys(), self.out))
+                self.assertEqual(set(after), expected | set(others), (files.keys(), self.out))
                 faults = list(self.errors(files))
                 for name, patch in rnd.sample(faults, min(len(faults), 25)):
                     with self.subTest(layout=n, error=name):
                         code, after = self.run_on(files, patch, "--delete-dups", "--collect-vr")
                         runs += 1
+                        self.assertEqual(sums({r: after.get(r, b"") for r in others}), sums(others))
                         here = {r for r in olds if r in after and after[r] == files[r]}
                         there = {r for r in olds - here if r in moves and after.get(moves[r]) == files[r]}
                         self.assertLessEqual(olds - here - there, gone, self.out)
@@ -740,7 +916,7 @@ def by_script_of(depth):
 
 @unittest.skipUnless(REAL, NEEDS_REAL)
 class RealCollect(Safe):
-    def test_an_asf_converted_by_real_ffmpeg_moves_nothing(self):
+    def test_an_asf_stays_and_the_mp4_beside_it_are_gathered(self):
         clip = ("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3,noise=alls=60:allf=t")
         for n, d, ext, codec in ((1, "A", ".mp4", "libx264"), (2, "B", ".mp4", "libx264"), (3, "B", ".asf", "wmv2")):
             p = self.root / "VR" / d / f"Show_{n}_LR_180{ext}"
@@ -750,7 +926,8 @@ class RealCollect(Safe):
         code, out = run_script(self.root, *SKIP, "--preset", "12", "--max-ratio", "9", "--collect-vr")
         self.assertEqual(code, 0, out)
         self.assertEqual(sorted(tree(self.root)), ["VR/A/Show_1_LR_180.mp4", "VR/A/Show_2_LR_180.mp4",
-                                                   "VR/B/Show_3_LR_180.mkv"], out)
+                                                   "VR/B/Show_3_LR_180.asf"], out)
+        self.assertIn("1 video file of types that are not converted: 1 .asf", out)
 
 
 if __name__ == "__main__":
