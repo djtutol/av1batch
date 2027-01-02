@@ -1,7 +1,9 @@
 """#107: AAC whose sample rate or channels change partway. A TS has them in every frame (ADTS), an MKV once for the whole
-track: the output played the wrong pitch or nothing from the change on, and was called done. Sound that an MKV keeps
-right when it changes, and sound that does not change, converts as before. Only generated clips in new temporary folders."""
-import gc, random, re, subprocess, sys, unittest
+track: the output played the wrong pitch or nothing from the change on, and was called done. A header with other settings
+only makes a file worth a look: the sound decoded from the source and from a copy as in the output decides. Only
+generated clips in new temporary folders."""
+import gc, io, os, queue, random, re, subprocess, sys, unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -17,31 +19,24 @@ RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 1
 LC, MAIN = 1, 0
 
 
-def frame(hz=44100, channels=2, n=200, profile=LC, crc=False, element=None):
-    """An ADTS frame of n bytes whose sound begins as that many channels do (element: the number of its first element),
-    and has no other byte that could begin a header."""
-    element = {1: 0, 2: 1, 0: 5}.get(channels, 0) if element is None else element
+def frame(hz=44100, channels=2, n=200, profile=LC, crc=False):
+    """An ADTS frame of n bytes that has no other byte that could begin a header."""
     head = (0xFFF0 | (not crc)) << 40 | profile << 38 | RATES.index(hz) << 34 | channels << 30 | n << 13 | 0x1FFC
-    return head.to_bytes(7, "big") + (b"\1\2" if crc else b"") + bytes([element << 5]) + b"s" * (n - 8 - 2 * crc)
+    return head.to_bytes(7, "big") + b"s" * (n - 7)
 
 
 STEREO, OTHER, MONO = frame(), frame(48000), frame(channels=1)
 
 
-def first_change(*pieces):
-    """(rate, channels, frames of 44.1 kHz before it) of the change in this sound, or None."""
+def doubtful(*pieces):
     track = av1batch.AacTrack()
     for piece in pieces:
         track.add(piece)
-    track.add(b"", last=True)
-    if not track.changed:
-        return None
-    (_, rate, channels), secs = track.changed
-    return RATES[rate], channels, round(secs * 44100 / 1024)
+    return track.doubtful
 
 
 class Frames(unittest.TestCase):
-    """AacTrack: what counts as a change, and what is damage."""
+    """AacTrack: which sound is worth a look."""
 
     def test_header(self):
         for hz in RATES:
@@ -54,51 +49,42 @@ class Frames(unittest.TestCase):
             self.assertIsNone(av1batch.adts_header(data, 0), data)
 
     def test_one_setting_to_the_end(self):
-        for one in (STEREO, MONO, frame(channels=6), frame(channels=0), frame(profile=MAIN), frame(crc=True)):
-            self.assertIsNone(first_change(one * 50))
-        self.assertIsNone(first_change(b""))
-        self.assertIsNone(first_change(b"no sound " * 99))
+        for one in (STEREO, MONO, frame(channels=6), frame(profile=MAIN), frame(crc=True)):
+            self.assertFalse(doubtful(one * 50))
+        self.assertFalse(doubtful(b""))
+        self.assertFalse(doubtful(b"no sound " * 99))
 
-    def test_rate_and_channels(self):
-        for other in (OTHER, MONO, frame(channels=6), frame(channels=0), frame(24000), frame(48000, 6)):
-            _, rate, channels = av1batch.adts_header(other, 0)[0]
-            for after in (STEREO * 9, b""):  # back again, and to the end
-                self.assertEqual(first_change(STEREO * 20 + other * 9 + after), (RATES[rate], channels, 20))
+    def test_any_other_header(self):
+        """One is enough, wherever it is: the first frame, one in the middle, the last."""
+        for other in (OTHER, MONO, frame(channels=6), frame(channels=0), frame(24000), frame(48000, 6), frame(profile=MAIN)):
+            for sound in (other + STEREO * 9, STEREO * 9 + other + STEREO * 9, STEREO * 9 + other, STEREO * 9 + b"junk" + other):
+                self.assertTrue(doubtful(sound))
+
+    def test_channels_told_by_the_sound_itself(self):
+        """Configuration 0: no header says when they change."""
+        self.assertTrue(doubtful(frame(channels=0)))
 
     def test_pieces_that_end_anywhere(self):
-        data = STEREO * 9 + OTHER * 3 + STEREO * 9
         for size in (1, 2, 6, 7, 8, 199, 200, 201, 207, 1000):
-            self.assertEqual(first_change(*(data[i:i + size] for i in range(0, len(data), size))), (48000, 2, 9), size)
+            for data, found in ((STEREO * 20, False), (STEREO * 9 + OTHER + STEREO * 9, True)):
+                self.assertIs(doubtful(*(data[i:i + size] for i in range(0, len(data), size))), found, size)
 
-    def test_a_change_of_two_frames(self):
-        self.assertEqual(first_change(STEREO * 9 + OTHER * 2 + STEREO * 9), (48000, 2, 9))
-
-    def test_one_frame_counts_when_its_sound_fits_it(self):
-        """After a single mono frame in stereo ffmpeg plays the rest of the output as silence."""
-        for a, b in ((STEREO, MONO), (MONO, STEREO), (STEREO, frame(channels=6)), (frame(channels=6), STEREO)):
-            self.assertIsNotNone(first_change(a * 9 + b + a * 9))
-        self.assertIsNone(first_change(STEREO * 9 + b"junk" + MONO + STEREO * 9))  # not in line with the one before
-
-    def test_one_damaged_header_is_no_change(self):
-        """The same sound goes on under a header that says another rate or other channels."""
-        for hurt in (OTHER, frame(channels=1, element=1), frame(channels=6, element=1), frame(8000, 7, element=1),
-                     frame(channels=0, element=1), frame(profile=MAIN)):
-            self.assertIsNone(first_change(STEREO * 9 + hurt + STEREO * 9))
-            self.assertIsNone(first_change((STEREO * 9 + hurt) * 9 + STEREO))
-            self.assertIsNone(first_change(STEREO * 9 + hurt))
-        # two that are hurt in different ways
-        self.assertIsNone(first_change(STEREO * 9 + OTHER + frame(8000) + STEREO * 9))
+    def test_a_header_that_is_cut_off(self):
+        for n in range(7):
+            self.assertFalse(doubtful(STEREO * 9 + OTHER[:n]), n)
+            self.assertFalse(doubtful(OTHER[:n]), n)
+        self.assertTrue(doubtful(STEREO * 9 + OTHER[:7]))
 
     def test_sound_that_is_cut_or_has_gaps(self):
-        for gap in (b"\0" * 500, b"\xff" * 500, STEREO[:90], STEREO[50:], OTHER[:90], OTHER[3:] + OTHER[:7]):
-            self.assertIsNone(first_change(STEREO * 9 + gap + STEREO * 9), gap[:9])
-            self.assertEqual(first_change(STEREO * 9 + gap + OTHER * 9)[:2], (48000, 2), gap[:9])
-        self.assertIsNone(first_change(STEREO[77:] + STEREO * 9 + STEREO[:77]))  # a file cut anywhere
+        for gap in (b"\0" * 500, b"\xff" * 500, STEREO[:90], STEREO[50:], OTHER[3:] + OTHER[:2]):
+            self.assertFalse(doubtful(STEREO * 9 + gap + STEREO * 9), gap[:9])
+            self.assertTrue(doubtful(STEREO * 9 + gap + OTHER * 9), gap[:9])
+        self.assertFalse(doubtful(STEREO[77:] + STEREO * 9 + STEREO[:77]))  # a file cut anywhere
         # headers that the sound itself seems to have
         odd = STEREO[:60] + OTHER[:7] + STEREO[67:130] + OTHER[:7] + STEREO[137:]
-        self.assertIsNone(first_change(odd * 20))
+        self.assertFalse(doubtful(odd * 20))
 
-    def test_random_damage_is_no_change(self):
+    def test_random_damage_hides_no_change(self):
         rng = random.Random(107)
         sound = b"".join(frame(n=rng.randrange(100, 400)) for _ in range(300))
         for _ in range(60):
@@ -106,28 +92,194 @@ class Frames(unittest.TestCase):
             for _ in range(rng.randrange(1, 15)):
                 at = rng.randrange(len(data))
                 data[at:at + rng.randrange(300)] = rng.choice((b"", rng.getrandbits(800).to_bytes(100, "big"), bytes(188)))
-            self.assertIsNone(first_change(bytes(data)))
-            self.assertEqual(first_change(bytes(data) + OTHER * 20)[:2], (48000, 2))
+            self.assertTrue(doubtful(bytes(data) + OTHER * 20))
 
-    def test_profile(self):
-        """Main has data that an LC description does not allow, and the other way round nothing is lost."""
-        main = frame(profile=MAIN)
-        self.assertEqual(first_change(STEREO * 9 + main * 9), (44100, 2, 9))
-        self.assertIsNone(first_change(main * 9 + STEREO * 9))
+
+def heard(n, rate=48000, layout="stereo", levels=(), crossings=()):
+    """A decoded frame, with n for its checksum."""
+    return (rate, layout, 1024, b"%08X" % n), list(levels), list(crossings)
+
+
+class Differences(unittest.TestCase):
+    """first_difference: from where the source and the output sound otherwise."""
+
+    SOUND = [heard(n) for n in range(40)]
+
+    def differ(self, a, b):
+        return av1batch.first_difference(iter(a), iter(b))
+
+    def test_the_same(self):
+        for n in range(6):
+            self.assertIsNone(self.differ(self.SOUND[:n], self.SOUND[:n]), n)
+        self.assertIsNone(self.differ(self.SOUND, self.SOUND))
+
+    def test_what_one_damaged_header_does(self):
+        """Up to two frames of the source and three of the output, and the same sound goes on. Any number of times."""
+        for x in range(3):
+            for y in range(4):
+                for at in (0, 1, 9, 39, 40):
+                    a = self.SOUND[:at] + [heard(100 + n, 8000, "mono") for n in range(x)] + self.SOUND[at:]
+                    b = self.SOUND[:at] + [heard(200 + n) for n in range(y)] + self.SOUND[at:]
+                    self.assertIsNone(self.differ(a, b), (x, y, at))
+        a, b = list(self.SOUND), list(self.SOUND)
+        for at in (30, 20, 10):
+            a[at:at + 1], b[at:at + 2] = [heard(100, 8000)], [heard(200)] * 3
+        self.assertIsNone(self.differ(a, b))
+
+    def test_three_frames(self):
+        other = [heard(100 + n, 44100) for n in range(3)]
+        found = self.differ(self.SOUND[:9] + other + self.SOUND[12:], self.SOUND)
+        self.assertAlmostEqual(found[0], 9 * 1024 / 48000)
+        self.assertEqual(found[1:], (other[2][0], self.SOUND[11][0]))
+
+    def test_to_the_end(self):
+        for other in (heard(99), heard(99, 44100), heard(99, layout="mono")):  # the last: silence has one checksum
+            secs, a, b = self.differ(self.SOUND, self.SOUND[:20] + [other] * 20)
+            self.assertEqual((round(secs * 48000 / 1024), b), (20, other[0]))
+        self.assertIsNotNone(self.differ(self.SOUND, [heard(99)] * 40))
+
+    def test_one_that_ends(self):
+        for short in (0, 9, 30):
+            secs, a, b = self.differ(self.SOUND, self.SOUND[:short])
+            self.assertAlmostEqual(secs, short * 1024 / 48000)
+            self.assertEqual((a, b), (self.SOUND[short + 2][0], None))
+            self.assertEqual(self.differ(self.SOUND[:short], self.SOUND)[1], None)
+
+    def test_steady_sound_that_lost_frames(self):
+        """Every frame is equal to the next: that one lost some shows at the end only."""
+        same = [heard(7)] * 40
+        self.assertIsNone(self.differ(same[:38], same))
+        self.assertIsNotNone(self.differ(same[:30], same))
+        self.assertIsNotNone(self.differ(same, same[:30]))
+        # many damaged headers in a long recording: the output has the frames that the source lost, 1% at most
+        self.assertIsNone(self.differ(same * 50, same * 50 + same[:20]))
+        self.assertIsNotNone(self.differ(same * 50, same * 51))
+        self.assertIsNotNone(self.differ(same * 50 + same[:20], same * 50))  # sound of the source is never missing
+
+    def test_noise_made_up_by_the_decoder(self):
+        """As loud and as bright in every channel, with other checksums."""
+        def sound(first, db, crossings, **more):
+            return [heard(first + n, levels=(-20, -30 + db), crossings=(0.2, 0.3 + crossings), **more) for n in range(40)]
+        a = sound(0, 0, 0)
+        for db, crossings in ((0.6, 0), (-0.6, 0), (0, 0.044), (0, -0.044)):
+            self.assertIsNone(self.differ(a, sound(100, db, crossings)))
+        for db, crossings in ((3, 0), (-3, 0), (0, 0.1), (0, -0.1), (float("-inf"), 0)):
+            self.assertIsNotNone(self.differ(a, sound(100, db, crossings)))
+        self.assertIsNotNone(self.differ(a, sound(100, 0, 0, rate=44100)))
+        quiet = [[heard(first + n, levels=(db, db), crossings=(0, 0)) for n in range(40)] for first, db in ((0, -90), (100, float("-inf")))]
+        self.assertIsNone(self.differ(*quiet))
+
+
+class LateQueue(queue.Queue):
+    """A queue that seems empty for `empty` seconds before each thing that comes, without the wait."""
+    empty = passed = 0
+
+    def get(self, block=True, timeout=None):
+        if self.passed < self.empty:
+            self.passed += 1
+            raise queue.Empty
+        self.passed = 0
+        return super().get()
+
+
+class Children(Tmp):
+    """from_child, copied_sound, sound_differs: the ffmpeg that they start."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.tmp / "x.ts"
+        self.src.write_bytes(b"x")
+        self.made, self.popen = [], subprocess.Popen
+
+    def child(self, code):
+        return self.popen([sys.executable, "-c", code])
+
+    def take(self, pieces=(1, 2, 3), codes=(0,), size=1, empty=0):
+        children = [self.child(f"import sys; sys.exit({code})") for code in codes]
+        with mock.patch.object(LateQueue, "empty", empty), mock.patch.object(av1batch.queue, "Queue", LateQueue), \
+                mock.patch.object(av1batch.os.path, "getsize", return_value=size):
+            try:
+                return list(av1batch.from_child(children[0], iter(pieces), self.src, children[1:]))
+            finally:
+                for p in children:
+                    p.wait()
+
+    def test_only_standing_still_ends_it(self):
+        """No limit on the whole: a big file on a slow drive takes its time."""
+        self.assertEqual(self.take(range(50), empty=av1batch.STALL_SECS - 1), list(range(50)))
+        with self.assertRaisesRegex(ValueError, "gave nothing for 10 min"):
+            self.take(empty=av1batch.STALL_SECS)
+        # the sound may be over long before the file is
+        self.assertEqual(self.take(size=12e9, empty=av1batch.STALL_SECS + 599), [1, 2, 3])
+        with self.assertRaisesRegex(ValueError, "gave nothing for 20 min"):
+            self.take(size=12e9, empty=av1batch.STALL_SECS + 600)
+
+    def test_an_error_at_the_end(self):
+        for codes in ((1,), (0, 1), (1, 0)):
+            with self.assertRaisesRegex(ValueError, "exit code 1"):
+                self.take(codes=codes)
+        self.assertEqual(self.take(codes=(0, 0)), [1, 2, 3])
+
+        def broken():
+            yield 1
+            raise OSError("the pipe is gone")
+        with self.assertRaisesRegex(ValueError, "the pipe is gone"):
+            self.take(broken())
+
+    def started(self, *faults):
+        """Popen that starts a child without end, or raises what faults has for it."""
+        faults = iter(faults)
+
+        def popen(cmd, **more):
+            fault = next(faults, None)
+            if fault:
+                raise fault
+            self.made.append(self.popen([sys.executable, "-c", "import time; time.sleep(600)"], **more))
+            return self.made[-1]
+        return mock.patch.object(av1batch.subprocess, "Popen", popen)
+
+    def test_no_child_is_left(self):
+        def ended(n):
+            self.assertEqual(len(self.made), n)
+            self.assertTrue(all(p.poll() is not None for p in self.made))
+            for p in self.made:
+                for pipe in (p.stdout, p.stderr):
+                    if pipe and not pipe.closed:
+                        pipe.close()
+            self.made.clear()
+        for fault in (OSError("no such program"), KeyboardInterrupt()):
+            with self.started(None, fault), self.assertRaises(type(fault)):
+                av1batch.sound_differs(self.src, 1, "flv")
+            ended(1)
+        for fault in (ValueError("x"), KeyboardInterrupt()):
+            with self.started(), mock.patch.object(av1batch, "first_difference", side_effect=fault), self.assertRaises(type(fault)):
+                av1batch.sound_differs(self.src, 1, "flv")
+            ended(2)
+            with self.started(), mock.patch.object(av1batch, "from_child", side_effect=fault), self.assertRaises(type(fault)):
+                list(av1batch.copied_sound(self.src, 1, "data"))
+            ended(1)
+        with self.started(), mock.patch.object(av1batch.os.path, "getsize", side_effect=OSError("the drive")), self.assertRaises(OSError):
+            list(av1batch.copied_sound(self.src, 1, "data"))
+        ended(1)
 
 
 class Packets(Tmp):
     """TsAac in ts_lost_audio, and sound_change: the sound of a whole TS."""
 
-    def problem(self, ts, *streams, **fmt):
-        """What sound_change says of ts with the tracks ffprobe lists; the source is as it was."""
+    SAME = (44100, "stereo", 1024, b"1")
+
+    def problem(self, ts, *streams, found=(9.5, SAME, (48000, "stereo", 1024, b"2")), **fmt):
+        """What sound_change says of ts with the tracks ffprobe lists, when sound_differs says found; the source is as it
+        was. self.compared: the tracks that were compared."""
         path = self.tmp / "src.ts"
         data = ts if isinstance(ts, bytes) else ts.bytes()
         path.write_bytes(data)
-        with mock.patch.object(av1batch, "say") as self.said:
-            found, self.hidden = av1batch.sound_change(path, ts_info(*(streams or (("audio", "aac"),)), **fmt))
+        with mock.patch.object(av1batch, "say") as self.said, \
+                mock.patch.object(av1batch, "sound_differs", side_effect=found if isinstance(found, Exception) else [found] * 9) as compare:
+            problem, self.seen = av1batch.sound_change(path, ts_info(*(streams or (("audio", "aac"),)), **fmt))
+        self.compared = [c[0][1:] for c in compare.call_args_list]
         self.assertEqual(path.read_bytes(), data)
-        return found
+        return problem
 
     def sound(self, *frames, size=188, per=3, pid=0x101, **more):
         """A TS with these frames, per of them in a PES packet, among video."""
@@ -137,28 +289,42 @@ class Packets(Tmp):
         return ts
 
     def test_says_what_changes_where(self):
-        problem = self.problem(self.sound(*[STEREO] * 3000, *[frame(48000, 1)] * 20))
-        self.assertTrue(problem.startswith(f"{CHANGE} (PID 0x101: 44100 Hz, 2 channels -> 48000 Hz, 1 channel, 0:01:09 into the "
-                                           "sound): "), problem)
-        self.assertNotIn("\n", problem)
-        for other, said in ((frame(channels=7), "44100 Hz, 8 channels"), (frame(profile=MAIN), "44100 Hz, 2 channels, AAC Main"),
-                            (frame(channels=0), "44100 Hz, channels listed in the sound itself or dual mono")):
-            self.assertIn(f" -> {said}, 0:00:", self.problem(self.sound(*[STEREO] * 9, *[other] * 9)))
+        ts = self.sound(*[STEREO] * 9, OTHER)
+        for source, output, said in (
+                (self.SAME, (48000, "mono", 1024, b"2"), "44100 Hz stereo, and 48000 Hz mono in the output"),
+                (self.SAME, (44100, "stereo", 1024, b"2"), "44100 Hz stereo, and other sound or silence in the output"),
+                (self.SAME, None, "44100 Hz stereo, and no more sound in the output"),
+                (None, self.SAME, "no more sound, and 44100 Hz stereo in the output")):
+            problem = self.problem(ts, found=(3725.9, source, output))
+            self.assertTrue(problem.startswith(f"{CHANGE} (PID 0x101, 1:02:05 into the sound: {said}): "), problem)
+            self.assertNotIn("\n", problem)
+            self.assertEqual(self.compared, [(1, "flv")])
+
+    def test_the_sound_decides(self):
+        """Headers that change nothing that is heard; and no comparison where no header is another."""
+        self.assertIsNone(self.problem(self.sound(*[STEREO] * 9, OTHER), found=None))
+        self.assertEqual((self.compared, self.said.call_count), ([(1, "flv")], 2))
+        self.assertIsNone(self.problem(self.sound(*[STEREO] * 9)))
+        self.assertEqual((self.compared, self.said.call_count), ([], 1))
+        for fault in FAULTS.values():
+            problem = self.problem(self.sound(*[STEREO] * 9, OTHER), found=fault)
+            self.assertTrue(problem.startswith(UNCHECKED), problem)
+            self.assertIsNone(self.seen)
 
     def test_packet_sizes_and_reads_that_end_anywhere(self):
         for size in av1batch.TS_SIZES:
             for step in (av1batch.TS_READ, 1000):
                 with mock.patch.object(av1batch, "TS_READ", step):
-                    self.assertIn(CHANGE, self.problem(self.sound(*[STEREO] * 30, *[OTHER] * 9, size=size)))
+                    self.assertIn(CHANGE, self.problem(self.sound(*[STEREO] * 30, OTHER, *[STEREO] * 9, size=size)))
                     self.assertIsNone(self.problem(self.sound(*[STEREO] * 39, size=size)))
 
     def test_frames_that_go_on_in_the_next_pes_packet(self):
-        data = STEREO * 30 + OTHER * 2 + STEREO * 30
+        data = STEREO * 30 + OTHER + STEREO * 30
         for per in (50, 170, 333, 1000):
             ts = Ts().lists((0x0F, 0x101))
             for i in range(0, len(data), per):
                 ts.add(0x101, pes(data[i:i + per], 0xC0), first=7).video(1)  # and a PES header over two packets
-            self.assertIn("48000 Hz", self.problem(ts), per)
+            self.assertIn(CHANGE, self.problem(ts) or "", per)
         self.assertIsNone(self.problem(self.sound(*[STEREO] * 30, first=7)))
 
     def test_joined_recordings(self):
@@ -166,7 +332,7 @@ class Packets(Tmp):
         a, b = self.sound(*[STEREO] * 30).bytes(), self.sound(*[OTHER] * 30).bytes()
         for cut in (0, 188 * 5, 188 * 7 + 50):
             self.assertIsNone(self.problem(a[:len(a) - cut] + a[cut:]), cut)
-            self.assertIn(CHANGE, self.problem(a[:len(a) - cut] + b[cut:] + a), cut)
+            self.assertIn(CHANGE, self.problem(a[:len(a) - cut] + b[cut:] + a) or "", cut)
 
     def test_lost_packets_are_no_change(self):
         ts = self.sound(*[STEREO] * 60)
@@ -175,18 +341,31 @@ class Packets(Tmp):
             self.assertIsNone(self.problem(b"".join(ts.packets[:n] + [ts.packets[n]] + ts.packets[n:])), n)
         self.assertIsNone(self.problem(ts.bytes()[:-100]))
 
-    def test_packets_that_say_nothing(self):
+    def test_packets_that_ffmpeg_takes_too(self):
+        """Marked by the receiver as faulty, or as scrambled: their sound is in the output."""
         for more in ({"hurt": 1}, {"scrambled": 2}):
-            ts = self.sound(*[STEREO] * 30).sound(0x101, 9, OTHER * 3, **more).sound(0x101, 9, STEREO * 3)
-            self.assertIsNone(self.problem(ts), more)
+            ts = self.sound(*[STEREO] * 30).sound(0x101, 1, OTHER, **more).sound(0x101, 9, STEREO * 3)
+            self.assertIn(CHANGE, self.problem(ts) or "", more)
+            ts = Ts().lists((0x0F, 0x101)).sound(0x101, 1, OTHER, **more).sound(0x101, 9, STEREO * 3)  # the first
+            self.assertIn(CHANGE, self.problem(ts) or "", more)
+
+    def test_packets_that_say_nothing(self):
         self.assertIsNone(self.problem(self.sound(*[STEREO] * 30).sound(0x101, 9, OTHER * 3, 0xBE)))  # padding
         self.assertIsNone(self.problem(self.sound(*[STEREO] * 30).sound(0x102, 9, OTHER * 3)))  # another PID
+
+    def test_a_file_that_ends_in_a_header(self):
+        for n in range(1, 7):
+            self.assertIsNone(self.problem(self.sound(*[STEREO] * 30).sound(0x101, 1, OTHER[:n])), n)
 
     def test_every_track(self):
         ts = Ts().lists((0x0F, 0x101), (0x0F, 0x102))
         for n in range(40):
             ts.video(1).sound(0x101, 1, STEREO * 3).sound(0x102, 1, (OTHER if n < 30 else frame(48000, 6)) * 3)
-        self.assertIn("PID 0x102: 48000 Hz, 2 channels -> 48000 Hz, 6 channels", self.problem(ts, ("audio", "aac"), ("audio", "aac")))
+        self.assertIn("(PID 0x102, 0:00:09 into the sound: ", self.problem(ts, ("audio", "aac"), ("audio", "aac")))
+        self.assertEqual(self.compared, [(2, "flv")])
+        ts.sound(0x101, 1, OTHER)
+        self.assertIsNone(self.problem(ts, ("audio", "aac"), ("audio", "aac"), found=None))
+        self.assertEqual(self.compared, [(1, "flv"), (2, "flv")])
 
     def test_only_what_can_change_is_read(self):
         """Other codecs, and AAC whose settings the container holds: the source is not read and nothing is said."""
@@ -195,7 +374,7 @@ class Packets(Tmp):
                 mock.patch.object(av1batch, "copied_sound", side_effect=AssertionError("read")):
             for codec in ("aac_latm", "ac3", "eac3", "mp2", "mp3", "dts", "truehd", "opus", "pcm_bluray"):
                 self.assertIsNone(self.problem(ts, ("audio", codec)), codec)
-                self.assertEqual((self.said.call_count, self.hidden), (0, None))
+                self.assertEqual((self.said.call_count, self.seen), (0, None))
             info = ts_info(("audio", "aac"), format_name="mov,mp4,m4a,3gp,3g2,mj2")
             info["streams"][1]["extradata_size"] = 5
             self.assertEqual(av1batch.sound_change(self.tmp / "src.ts", info), (None, None))
@@ -208,12 +387,30 @@ class Packets(Tmp):
         self.assertIsNone(self.problem(ts, *streams))
         with mock.patch.object(av1batch, "ts_lost_audio", side_effect=AssertionError("read again")), \
                 mock.patch.object(av1batch, "say", side_effect=AssertionError("said")):
-            args = "no.log", ts_info(*streams), self.tmp / "src.ts", self.hidden
+            args = "no.log", ts_info(*streams), self.tmp / "src.ts", self.seen[1]
             self.assertIsNone(av1batch.late_audio_check(*args))
         ts.lists((0x0F, 0x101), (6, 0x102, KLV), (0x0F, 0x103)).sound(0x103)
         self.assertIsNone(self.problem(ts, *streams))
         self.assertIn("an audio track appears partway (PID 0x103, AAC",
-                      av1batch.late_audio_check("no.log", ts_info(*streams), self.tmp / "src.ts", self.hidden))
+                      av1batch.late_audio_check("no.log", ts_info(*streams), self.tmp / "src.ts", self.seen[1]))
+
+    def test_the_read_is_used_only_while_the_source_is_the_same(self):
+        ts = self.sound(*[STEREO] * 30)
+        self.assertIsNone(self.problem(ts))
+        path, info, seen = self.tmp / "src.ts", ts_info(("audio", "aac")), self.seen
+        with mock.patch.object(av1batch, "say"), mock.patch.object(av1batch, "sound_change", return_value=("new", None)) as again:
+            self.assertEqual(av1batch.read_again(path, info, None), (None, None))  # nothing had to be read
+            self.assertEqual(av1batch.read_again(path, info, seen), (None, seen))
+            again.assert_not_called()
+            with open(path, "ab") as f:
+                f.write(bytes(188))
+            self.assertEqual(av1batch.read_again(path, info, seen), ("new", None))
+            path.write_bytes(ts.bytes())
+            os.utime(path, ns=(1, 1))  # as long as before
+            self.assertEqual(av1batch.read_again(path, info, seen), ("new", None))
+            path.unlink()
+            self.assertEqual(av1batch.read_again(path, info, seen), ("new", None))
+            self.assertEqual(av1batch.read_again(path, info, (None, None)), ("new", None))  # its state is not known
 
     def test_what_cannot_be_checked_is_no_pass(self):
         ts = self.sound(*[STEREO] * 9)
@@ -225,11 +422,12 @@ class Packets(Tmp):
         self.assertTrue(self.problem(b"no packets " * 99).startswith(UNCHECKED))
         info = ts_info(("audio", "aac"))
         del info["streams"][1]["id"]
-        self.assertTrue(av1batch.sound_change(self.tmp / "src.ts", info)[0].startswith(UNCHECKED))
+        with mock.patch.object(av1batch, "say"):
+            self.assertTrue(av1batch.sound_change(self.tmp / "src.ts", info)[0].startswith(UNCHECKED))
 
     def test_other_containers_through_ffmpeg(self):
         """MPG and others with ADTS in them: the sound as ffmpeg takes it out of the file."""
-        for data, found in ((STEREO * 99, None), (STEREO * 50 + OTHER * 9, f"{CHANGE} (stream 1: 44100 Hz, 2 channels -> 48000")):
+        for data, found in ((STEREO * 99, None), (STEREO * 50 + OTHER * 9, f"{CHANGE} (stream 1, 0:00:09 into")):
             with mock.patch.object(av1batch, "copied_sound", return_value=iter([data[:777], data[777:]])) as copied:
                 problem = self.problem(b"x", format_name="mpeg")
             self.assertEqual(copied.call_args[0][1:], (1, "data"))
@@ -242,10 +440,11 @@ class Packets(Tmp):
             self.assertEqual(problem and problem[:len(UNCHECKED)], found)
 
     def test_settings_given_again(self):
-        """The lines of ffmpeg 6.1.1 and 9.1."""
-        start = "#tb 0: 1/1000\n#codec_id 0: aac\n0, 0, 0, 23, 371, 0x1, S=1, {}\n0, 23, 23, 23, 9, 0x2\n"
-        for first, again in (("5", "5"), ("New Extradata, 5, 0x027300f2", "New Extradata, 5, 0x027300f2")):
+        """The lines of ffmpeg 6.1.1 and 9.1. At any time: 20 ms into an FLV's PCM too."""
+        start = "#tb 0: 1/1000\n#codec_id 0: aac\n0, 0, 0, 23, 371, 0x1, {}\n0, 23, 23, 23, 9, 0x2\n"
+        for first, again in (("S=1, 10", "5"), ("S=1, Skip Samples, 10, 0x1", "New Extradata, 5, 0x027300f2")):
             for more, found in (("", None), (f"0, 12005, 12005, 21, 9, 0x3, S=1, {again}\n", 12.005),
+                                ("0, 20, 20, 21, 9, 0x3, S=1, Param Change, 8, 0x1\n", 0.02),
                                 ("0, 12005, 12005, 21, 9, 0x3, F=0x0, S=1, Skip Samples, 10, 0x1\n", None),
                                 ("0, 12005, 12005, 21, 9, 0x3, S=1, 10\n", None)):
                 with mock.patch.object(av1batch, "copied_sound", return_value=[(start.format(first) + more).encode()]):
@@ -262,15 +461,24 @@ class FolderRun(Run):
         self.assertGreater(len(video), av1batch.MIN_BYTES)
 
         def tv(*sound):
-            ts = Ts().lists((0x0F, 0x101))
-            for data in sound:
-                ts.sound(0x101, 20, data * 3)
-            return video + ts.bytes()
+            return video + self.sound(*sound)
         self.bad = tv(STEREO, OTHER, STEREO)
+        # what the comparison of b.ts says: ffmpeg is a stand-in here. create: so that these run on the version before it
+        found = (1.4, (48000, "stereo", 1024, b"1"), (44100, "stereo", 1024, b"2"))
+        compare = mock.patch.object(av1batch, "sound_differs", return_value=found, create=True)
+        self.compare = compare.start()
+        self.addCleanup(compare.stop)
         self.src = self.write(self.root / "b.ts", self.bad)
         self.good = [self.write(self.root / "a.ts", tv(STEREO)), self.write(self.root / "c.ts", tv(OTHER) + b"c"),
                      self.write(self.root / "d.mp4", SRC_BYTES)]
         self.args = {"probe": self.probe, "ffmpeg": self.encode}
+
+    @staticmethod
+    def sound(*sound, pid=0x101, lists=((0x0F, 0x101),)):
+        ts = Ts().lists(*lists)
+        for data in sound:
+            ts.sound(pid, 20, data * 3)
+        return ts.bytes()
 
     @staticmethod
     def probe(path):
@@ -305,7 +513,8 @@ class FolderRun(Run):
         for text in (self.out, self.log()):
             self.assertIn("FAIL: " + CHANGE, text)
             summary = text.rpartition("Information changes")[2]
-            self.assertIn(f"b.ts: not converted: {CHANGE} (PID 0x101: 44100 Hz, 2 channels -> 48000 Hz, 2 channels, 0:00:01", summary)
+            self.assertIn(f"b.ts: not converted: {CHANGE} (PID 0x101, 0:00:01 into the sound: 48000 Hz "
+                          "stereo, and 44100 Hz stereo in the output)", summary)
             self.assertIn("Result: 3 converted, 0 skipped, 1 failed (1 with sound whose settings change partway left as it is); "
                           "exit code 3", summary)
         self.assertIn(CHANGE, {r[0]: r for r in state_rows(self.root)}["b.ts"][-1])
@@ -326,6 +535,47 @@ class FolderRun(Run):
         self.assertEqual((self.encoded, list(self.tmp.rglob(av1batch.TRIAL_DIR))), ([], []))
         self.assertFalse(self.main("--try", self.good[0], *CONV, **self.args), self.out)
         self.assertEqual(self.encoded, ["a.ts"])
+
+    def test_a_file_whose_sound_stays_the_same_converts(self):
+        self.compare.return_value = None
+        self.assertIsNone(self.main(self.root, *CONV, **self.args), self.out)
+        self.assertEqual(sorted(self.encoded), ["a.ts", "b.ts", "c.ts", "d.mp4"])
+        self.assertEqual(self.compare.call_count, 1)
+        self.assertEqual({r[1] for r in state_rows(self.root)}, {"done"})
+
+    def test_a_source_that_changes_after_it_was_read(self):
+        """What was read before the encode says nothing of it then: it is read again. One that only grew is no failure."""
+        data = self.good[0].read_bytes()
+        other, more = self.sound(OTHER), self.sound(STEREO)
+        late = self.sound(STEREO, pid=0x102, lists=((0x0F, 0x101), (0x0F, 0x102)))
+        appears = "an audio track appears partway (PID 0x102"
+
+        def probe(path):  # with data, for which the source is read for late audio too
+            info = self.probe(path)
+            info["streams"].append({"index": 2, "codec_type": "data", "codec_name": "klv", "id": "0x103"})
+            return info
+        cases = [(label, before, after, found, one) for label, before, after, found in (
+            ("another rate at the end", data, data + other, CHANGE), ("another track at the end", data, data + late, appears),
+            ("another rate written over", data + more, data + other, CHANGE),
+            ("another track written over", data + self.sound(STEREO, STEREO)[:len(late)], data + late, appears),
+            ("more of the same", data, data + more, None)) for one in (False, True)]
+        for n, (label, before, after, found, one) in enumerate(cases):
+            src = self.write(self.tmp / f"case{n}" / "x.ts", before)
+
+            def encode(cmd, logfile):
+                src.write_bytes(after)
+                return fake_ffmpeg(cmd, logfile)
+            with self.subTest(label, one=one):
+                code = self.main(*(["--try", src] if one else [src.parent]), *CONV, probe=probe, ffmpeg=encode)
+                if found:
+                    self.assertEqual(code, av1batch.FAILED_EXIT, self.out)
+                    self.assertRegex(self.out, "FAIL( verify)?: " + re.escape(found))
+                    self.assertEqual(src.read_bytes(), after)
+                    self.assertEqual(list(src.parent.rglob("*.mkv")), [])
+                else:
+                    self.assertFalse(code, self.out)
+                    self.assertEqual(len(list(src.parent.rglob("*.mkv"))), 1)
+                self.assertIn("the source changed since it was read", self.out)
 
     def test_a_source_that_cannot_be_read(self):
         for path in self.good:
@@ -400,6 +650,25 @@ class RealFiles(Tmp):
         self.assertGreater(path.stat().st_size, av1batch.MIN_BYTES)
         return path
 
+    def frames(self, channels, *more, rate=44100, wave="0.2*sin({}*2*PI*t)"):
+        """9 seconds of sound as a list of ADTS frames."""
+        waves = "|".join(wave.format(377 + 110 * c) for c in range(channels))
+        make("-f", "lavfi", "-i", f"aevalsrc={waves}:c={LAYOUTS[channels]}:s={rate}:d=9", "-c:a", "aac", *more, "-f", "adts", self.tmp / "s.aac")
+        data, at, found = (self.tmp / "s.aac").read_bytes(), 0, []
+        while at < len(data):
+            n = av1batch.adts_header(data, at)[1]
+            found.append(data[at:at + n])
+            at += n
+        return found
+
+    def with_sound(self, name, frames, *more):
+        """A TS with these frames as they are."""
+        (self.tmp / "s.aac").write_bytes(b"".join(frames))
+        self.part(0, 9, [], "mpegts", ())
+        make("-i", self.videos[0, 9], "-f", "aac", "-i", self.tmp / "s.aac", "-map", "0", "-map", "1", "-c", "copy", *more, "-f", "mpegts",
+             self.root / name)
+        return self.root / name
+
     def heard(self, path, n=0):
         """Every frame of the audio track n as it is decoded: layout, rate, samples, checksum."""
         r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-i", str(path), "-map", f"0:a:{n}", "-af", "ashowinfo", "-f", "null",
@@ -433,7 +702,7 @@ class RealFiles(Tmp):
             self.assertIn(f"{path.name}: not converted: {CHANGE} (", out)
             self.assertEqual(path.read_bytes(), data)
             self.assertFalse(path.with_suffix(".mkv").exists())
-        self.assertRegex(out, r"b-rate\.ts: not converted: .*\(PID 0x101: 44100 Hz, 2 channels -> 48000 Hz, 2 channels, 0:00:0[89] into")
+        self.assertRegex(out, r"b-rate\.ts: not converted: .*\(PID 0x101, 0:00:0[89] into the sound: 48000 Hz stereo, and 44100 Hz stereo in the output\)")
         self.assertTrue(all(p.with_suffix(".mkv").exists() for p in good))
 
         src = bad["b-rate.ts"]
@@ -471,6 +740,60 @@ class RealFiles(Tmp):
             if path.name != "hurt-ts.ts":  # there the frame itself is decoded another way
                 self.assertEqual(self.heard(made), frames, path.name)
             self.assertEqual(self.packets(made), packets, path.name)
+
+    def test_what_the_first_review_of_this_check_found(self):
+        """PR #113: headers that change nothing that is heard made the file fail, and changes were missed (one frame that
+        is not as the others, in packets with the receiver's error sign, 20 ms into an FLV)."""
+        stereo, mono, other = self.frames(2), self.frames(1), self.frames(2, rate=48000)
+        listed = self.frames(2, "-aac_pce", "1")  # its channels are listed in the sound: configuration 0
+        noise = "0.1*sin({}*2*PI*t)+0.15*(random(0)-0.5)"  # some of it is for the decoder to make up, each time anew
+        noise = self.frames(2, "-aac_coder", "twoloop", "-b:a", "48k", rate=48000, wave=noise)
+        noise[90] = noise[90][:2] + bytes([noise[90][2] & 0xC3 | 6 << 2]) + noise[90][3:]
+        main = [f[:2] + bytes([f[2] & 0x3F]) + f[3:] for f in stereo]
+        good = [self.with_sound("front.ts", mono[:3] + stereo[3:]), self.with_sound("listed.ts", stereo[:120] + listed[120:]),
+                self.with_sound("main.ts", stereo[:120] + main[120:]), self.with_sound("noise.ts", noise)]
+        bad = [self.with_sound("single.ts", mono[:120] + stereo[:1] + mono[120:]),
+               self.with_sound("sign.ts", other[:1] + stereo[1:], "-pes_payload_size", "0"), self.root / "start.flv"]
+        data, starts = bytearray(bad[1].read_bytes()), 0
+        for i in range(0, len(data), 188):
+            if (data[i + 1] & 0x1F, data[i + 2]) == (1, 1):
+                starts += data[i + 1] >> 6 & 1
+                if starts > 1:
+                    break
+                data[i + 1] |= 0x80
+        self.assertEqual(starts, 2)
+        bad[1].write_bytes(data)
+        bad[2].write_bytes(self.part(0, 0.02, [("pcm_s16le", 44100, 2)], "flv", ())
+                           + self.part(0.02, 8, [("pcm_s16le", 22050, 2)], "flv", ())[13:])
+        before, heard = {p: p.read_bytes() for p in bad}, {p: self.heard(p) for p in good}
+        code, out = run_script(self.root, *CONV, "--preset", "12", "--max-ratio", "9")
+        state = av1batch.load_state(self.root / ".av1batch" / "state.tsv")
+        self.assertEqual(state, {**{p.name: "done" for p in good}, **{p.name: "fail" for p in bad}}, out)
+        self.assertEqual(code, av1batch.FAILED_EXIT, out)
+        for path, data in before.items():
+            self.assertIn(f"{path.name}: not converted: {CHANGE} (", out)
+            self.assertEqual(path.read_bytes(), data)
+        for path, frames in heard.items():
+            made = self.heard(path.with_suffix(".mkv"))
+            self.assertGreater(len(frames), 380, path.name)
+            if path.name != "noise.ts":
+                self.assertEqual(made, frames, path.name)
+
+    def test_a_source_that_grows_while_it_is_converted(self):
+        src = self.join("x.ts", *[[("aac", 44100, 2)]] * 3)
+        more, run = self.part(13, 2, [("aac", 48000, 2)], "mpegts", ()), av1batch.run_ffmpeg
+
+        def grow(cmd, log):
+            with open(src, "ab") as f:
+                f.write(more)
+            return run(cmd, log)
+        data, out = src.read_bytes() + more, io.StringIO()
+        with mock.patch.object(av1batch, "run_ffmpeg", grow), redirect_stdout(out), self.assertRaises(SystemExit) as end, \
+                mock.patch.object(sys, "argv", ["av1batch.py", "--try", str(src), *CONV, "--preset", "12"]):
+            av1batch.main()
+        self.assertEqual(end.exception.code, av1batch.FAILED_EXIT, out.getvalue())
+        self.assertIn("FAIL: " + CHANGE, out.getvalue())
+        self.assertEqual(src.read_bytes(), data)
 
     def test_adts_in_other_containers(self):
         """Taken out by the real ffmpeg, as for an MPG: what is in the container otherwise does not matter here."""

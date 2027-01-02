@@ -6,7 +6,7 @@ duration, audio count, size ratio) -> move original to backup dir -> rename
 result to <name>.mkv (mtime preserved). --delete-original is turned off in this version.
 Progress is recorded in <root>/.av1batch/state.tsv, so re-running resumes.
 """
-import argparse, atexit, base64, collections, errno, hashlib, json, ntpath, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, atexit, base64, collections, errno, hashlib, itertools, json, ntpath, os, queue, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
 try:
     import fcntl
 except ImportError:  # Windows
@@ -2186,16 +2186,12 @@ def ts_lost_audio(path, known, *others):
 # how the reasons of sound_change start: the settings change, and not known
 SOUND_CHANGE = "the sound's settings change partway"
 SOUND_UNCHECKED = "could not check whether the sound's settings change partway"
-SOUND_CHANGE_WHY = ("the output would keep the first ones throughout, and its sound would play wrong or fall silent from "
-                    "there on (see docs/TROUBLESHOOTING.md)")
 # AAC in a TS comes as ADTS: each frame has a header with the sample rate, the channels and the profile, and may have
 # others than the frame before. An MKV has them once for the whole track: ffmpeg takes them from the first frame and
 # leaves the headers out. The other codecs of a TS (AC-3, E-AC-3, MPEG audio, DTS, TrueHD, AAC as LATM) keep what each
 # frame says of itself in an MKV too, and play right whatever changes (#107)
 ADTS = re.compile(b"\xff[\xf0\xf1\xf8\xf9]")
-ADTS_HZ = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
-AAC_FRAMES = 2  # as many frames in a row with other settings are a change; damage seldom hurts two headers alike
-AAC_LC = 1  # the profile (object type - 1) whose description allows no prediction data, which the others may have
+ADTS_RATES = 13  # the sample rates a header can name
 
 
 def adts_header(data, at):
@@ -2204,68 +2200,42 @@ def adts_header(data, at):
         return None
     c, d = data[at + 2], data[at + 3]
     size = (d & 3) << 11 | data[at + 4] << 3 | data[at + 5] >> 5
-    if c >> 2 & 15 >= len(ADTS_HZ) or size < 8:
+    if c >> 2 & 15 >= ADTS_RATES or size < 8:
         return None
     return (c >> 6, c >> 2 & 15, (c & 1) << 2 | d >> 6), size
 
 
 class AacTrack:
-    """The ADTS frames of one AAC track, given piece by piece. first: the settings of the first frame, which the output
-    has for the whole track. changed: (the settings, seconds of sound before them) of the first change, or None.
-    Damage is not a change: a frame counts only when it ends where the next one begins, or begins where the one before
-    ended, and its header only when AAC_FRAMES in a row have the same one, or when the sound in the frame fits the new
-    channels and not the first ones. That one frame matters: after a single mono frame in a stereo track ffmpeg plays
-    the rest of the output as silence."""
+    """The ADTS headers of one AAC track, given piece by piece. doubtful: one has other settings than the first, or
+    leaves the channels to the sound itself (configuration 0), where they may change too. Only then can the output sound
+    otherwise. Whether it does is for sound_differs to tell: many such headers are damage, or change nothing that is
+    heard. Headers are found as ffmpeg finds them: after a frame, else the next that can be one."""
 
     def __init__(self):
-        self.first, self.changed, self.buf = None, None, b""
-        self.linked = False  # the frame before ends where buf begins
-        self.secs = 0.0
-        self.run = None, 0, 0.0  # settings that do not fit the first ones, the frames in a row with them, and since when
+        self.first, self.doubtful, self.buf = None, False, b""
+        self.skip = 0  # bytes of the last frame that are still to come
 
-    def add(self, data, last=False):
-        buf, at = self.buf + data, 0
-        head = adts_header(buf, 0)
-        while True:
-            if head is None:
-                if len(buf) - at < 7 and not last:
-                    break
-                self.linked = False
+    def add(self, data):
+        if self.doubtful:
+            return
+        buf, at = self.buf + data, self.skip
+        while len(buf) - at >= 7:
+            head = adts_header(buf, at)
+            if head:
+                self.first = self.first or head[0]
+                if head[0] != self.first or not head[0][2]:
+                    self.doubtful = True
+                    return
+                at += head[1]
+            else:
                 found = ADTS.search(buf, at + 1)
-                at = found.start() if found else max(at, len(buf) - 1)
-                head = adts_header(buf, at)
-                if head is None and (not found or len(buf) - at < 7):
-                    break
-                continue
-            settings, size = head
-            if len(buf) < at + size + 7 and not last:  # the next header is needed too
-                break
-            after = adts_header(buf, at + size)
-            if after or self.linked:
-                self.frame(settings, buf[at:at + 10], self.linked and after)
-            # one that does not end where another begins is cut short: the next may begin inside it
-            at, head, self.linked = (at + size, after, True) if after else (at, None, False)
-        self.buf = buf[at:]
-
-    def frame(self, settings, data, whole):
-        """A frame that begins with data. whole: there are frames right before and after it."""
-        profile, rate, channels = settings
-        self.first = first = self.first or settings
-        if (rate, channels) == first[1:] and (profile == first[0] or first[0] != AAC_LC):
-            self.run = None, 0, 0.0
-        elif not self.changed:
-            last, n, since = self.run
-            n, since = (n + 1, since) if settings == last else (1, self.secs)
-            self.run = settings, n, since
-            # the first element of the sound: 1 is a channel pair, as stereo begins; mono, 3 and more begin with another
-            pair = data[7 if data[1] & 1 else 9] >> 5 == 1
-            if n >= AAC_FRAMES or whole and pair == (channels == 2) and pair != (first[2] == 2):
-                self.changed = settings, since
-        self.secs += 1024 / ADTS_HZ[rate]
+                at = found.start() if found else len(buf) - 1
+        self.buf, self.skip = buf[at:], max(at - len(buf), 0)
 
 
 class TsAac:
-    """AacTrack of each of pids, from the packets of a whole TS given in order, as TsAudio gets them."""
+    """AacTrack of each of pids, from the packets of a whole TS given in order, as TsAudio gets them. Packets with the
+    receiver's error sign or marked as scrambled count: ffmpeg takes their data too."""
 
     def __init__(self, pids):
         self.tracks = {pid: AacTrack() for pid in pids}
@@ -2278,8 +2248,7 @@ class TsAac:
             parts, i = [], low.find(pid & 255)
             while i >= 0:
                 p = at + i * size
-                # not one with the receiver's error sign, a scrambled one, or one with no payload
-                if heads[i] & 0x9F == pid >> 8 and buf[p + 3] & 0xD0 == 0x10:
+                if heads[i] & 0x1F == pid >> 8 and buf[p + 3] & 0x10:  # with a payload
                     data = buf[p + 4 + (buf[p + 4] + 1 if buf[p + 3] & 0x20 else 0):p + 188]
                     if heads[i] & 0x40:
                         self.inside.discard(pid)
@@ -2299,28 +2268,66 @@ class TsAac:
                 track.add(b"".join(parts))
 
 
-def copied_sound(src, index, form):
-    """The packets of the audio stream index of src as ffmpeg copies them, written in form, piece by piece. Raises
-    ValueError when ffmpeg fails, or is ended for taking longer than reading src at 20 MB/s (as packet_count)."""
-    p = subprocess.Popen([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-i", str(src), "-map", f"0:{index}", "-c",
-                          "copy", "-f", form, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    timer = threading.Timer(STALL_SECS + os.path.getsize(src) / 20e6, p.kill)
-    timer.daemon = True
-    try:
-        timer.start()
-        with p.stdout:
-            yield from iter(lambda: p.stdout.read(1 << 20), b"")
-        if p.wait():
-            raise ValueError(f"ffmpeg reading audio stream {index}: exit code {p.returncode}")
-    finally:  # also an interrupt
-        timer.cancel()
+def from_child(p, pieces, src, feeds=()):
+    """What the generator pieces takes from a pipe of the child p, which reads src, as it comes. It is read from now on,
+    asked for or not, so that no child waits for another whose pipe is full. Asking raises ValueError when nothing came for
+    STALL_SECS and the time a slow drive needs for all of src (the sound may end long before the video), however long
+    the whole takes, and when p, or a child that feeds it, ended with an error."""
+    came, limit = queue.Queue(), int(STALL_SECS + os.path.getsize(src) / 20e6)
+
+    def read():
+        try:
+            for piece in pieces:
+                came.put(piece)
+            came.put(None)
+        except Exception as e:
+            came.put(e)
+
+    def give():
+        while True:
+            for _ in range(limit):
+                try:
+                    piece = came.get(timeout=1)  # no longer: on Windows Ctrl+C waits for it
+                    break
+                except queue.Empty:
+                    pass
+            else:
+                raise ValueError(f"ffmpeg gave nothing for {limit // 60} min")
+            if piece is None:
+                break
+            if isinstance(piece, Exception):
+                raise ValueError(f"reading from ffmpeg: {piece}")
+            yield piece
+        for child in (p, *feeds):
+            if child.wait():
+                raise ValueError(f"ffmpeg ended with exit code {child.returncode}")
+
+    threading.Thread(target=read, daemon=True).start()
+    return give()
+
+
+def end_children(children):
+    for p in children:
         if p.poll() is None:
             end_child(p, p.kill)
 
 
+def copied_sound(src, index, form):
+    """The packets of the audio stream index of src as ffmpeg copies them, written in form, piece by piece (from_child)."""
+    children = []
+    try:
+        p = subprocess.Popen([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-i", str(src), "-map", f"0:{index}", "-c",
+                              "copy", "-f", form, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        children.append(p)
+        yield from from_child(p, iter(lambda: p.stdout.read1(1 << 16), b""), src)
+    finally:  # also an interrupt
+        end_children(children)
+
+
 def settings_again(src, index):
-    """The time (s) of the first packet of the audio stream index of src that comes with settings of its own after the
-    start, or None. MP4 (a track with several sample descriptions) and FLV (a new header) give them apart from the sound."""
+    """The time (s) of the first packet of the audio stream index of src that comes with settings of its own, or None.
+    MP4 (a track with several sample descriptions) and FLV (a new header, another PCM rate) give them apart from the
+    sound."""
     unit = 0.0
     for line in b"".join(copied_sound(src, index, "framecrc")).decode("ascii", "replace").splitlines():
         m = re.match(r"#tb 0: (\d+)/(\d+)", line)
@@ -2328,31 +2335,119 @@ def settings_again(src, index):
             unit = int(m.group(1)) / int(m.group(2))
         cells = [c.strip() for c in line.split(",")]
         # "S=1, <name>, <bytes>, <checksum>", and "S=1, <bytes>" before ffmpeg 7; 10 bytes: samples to leave out
-        if "S=1" in cells and "Skip Samples" not in cells and cells[-1] != "10" and int(cells[1]) * unit > 0.05:
+        if "S=1" in cells and "Skip Samples" not in cells and cells[-1] != "10":
             return int(cells[1]) * unit
     return None
 
 
-def sound_settings(settings, other):
-    """Settings of an AAC frame in words, with the profile when it is what sets them apart from other."""
-    profile, rate, channels = settings
-    said = f"{ADTS_HZ[rate]} Hz, " + (f"{8 if channels == 7 else channels} channel{'s' if channels != 1 else ''}"
-                                     if channels else "channels listed in the sound itself or dual mono")
-    return said if settings[1:] != other[1:] else f"{said}, AAC {('Main', 'LC', 'SSR', 'LTP')[profile]}"
+# a decoded frame: (sample rate, channel layout, samples, checksum) and, when asked for, the level (dB) and the rate of
+# zero crossings of each channel
+HEARD = re.compile(rb"\[Parsed_ashowinfo\S* @ \S+\] n:\s*\d+ .*?chlayout:(.+?) rate:(\d+) nb_samples:(\d+) checksum:(\w+)")
+LEVEL = re.compile(rb"\[Parsed_ametadata\S* @ \S+\] lavfi\.astats\.\d+\.(RMS_level|Zero_crossings_rate)=(\S+)")
+LEVELS = ("astats=metadata=1:reset=1:measure_perchannel=RMS_level+Zero_crossings_rate:measure_overall=none,"
+          "ametadata=print,")
+QUIET = -70.0  # dB: below it two frames are as quiet as each other
+# The source and the output may differ in so many frames of each in a row, at most 0.1 s of common sound. One damaged
+# header in the source does that, as it is decoded with the wrong settings or not at all and the next frame begins anew,
+# while the output has the sound right. One or two frames that do have other settings cannot be told from it
+SLIP_SRC, SLIP_OUT = 2, 3
+SLIPS = sorted(itertools.product(range(SLIP_SRC + 1), range(SLIP_OUT + 1)), key=sum)
+
+
+def decoded(stderr):
+    """The frames that ffmpeg's filters tell of in its messages."""
+    levels, crossings = [], []
+    with stderr:
+        for line in stderr:
+            m = LEVEL.match(line)
+            if m:
+                value = float(m.group(2))
+                (levels if m.group(1) == b"RMS_level" else crossings).append(value)
+                continue
+            m = HEARD.match(line)
+            if m:
+                yield (int(m.group(2)), m.group(1).decode(), int(m.group(3)), m.group(4)), levels, crossings
+                levels, crossings = [], []
+
+
+def alike(a, b):
+    """Whether two decoded frames sound the same: equal, or, with their levels, about as loud and as bright in each
+    channel. AAC may have noise that the decoder makes up as it goes (PNS): after one damaged frame it makes up other
+    noise, as loud, and no later frame is equal. Measured with made-up sound on ffmpeg 6.1.1 and 9.1: such frames are up
+    to 0.6 dB and 0.044 apart, and those of a decoder that lost its settings mostly over 3 dB or 0.1."""
+    if a[0][:3] != b[0][:3]:
+        return False
+    return a[0] == b[0] or bool(a[1]) and not (
+        any(abs(max(QUIET, x) - max(QUIET, y)) > 1 for x, y in zip(a[1], b[1]))
+        or any(abs(x - y) > 0.05 for x, y in zip(a[2], b[2])))
+
+
+def first_difference(src_frames, out_frames):
+    """(seconds into the sound, source frame, output frame) where the two stop being alike for longer than SLIP_SRC and
+    SLIP_OUT, or None. A frame is None where that side has ended."""
+    a, b, secs, slips, n = [], [], 0.0, 0, 0
+    while True:
+        a += itertools.islice(src_frames, SLIP_SRC + 1 - len(a))
+        b += itertools.islice(out_frames, SLIP_OUT + 1 - len(b))
+        for x, y in SLIPS:  # where they go on alike, nearest first
+            if x < len(a) and y < len(b) and alike(a[x], b[y]):
+                slips += bool(x or y)
+                break
+        else:
+            # the end, when little is left of both: in steady sound a frame that one lost may show only here. The
+            # source loses more, one for each damaged header: the output may have 1% more, which takes nothing away
+            more = SLIP_OUT + slips + n // 100
+            if len(a) + len(list(itertools.islice(src_frames, slips + 1))) <= SLIP_SRC + slips \
+                    and len(b) + len(list(itertools.islice(out_frames, more + 1))) <= more:
+                return None
+            return secs, a[-1][0] if a else None, b[min(len(a), len(b)) - 1][0] if b else None
+        secs += sum(f[0][2] / f[0][0] for f in a[:x + 1])
+        n += 1
+        del a[:x + 1], b[:y + 1]
+
+
+def sound_differs(src, index, form):
+    """first_difference of the audio stream index of src, decoded, and the same stream copied as into the output and
+    decoded from there. The copy goes through a pipe, so nothing is stored, and src is read once. form: a container that
+    can be piped and keeps the settings as an MKV does, once, from the first frame (flv for AAC: an MKV cannot be piped
+    with them; the frames from it are those from an MKV, as measured). When the sound seems to differ though its form is
+    the same, all of it is compared again by its levels (alike), which takes longer."""
+    for levels in ("", LEVELS):
+        # only the first channel goes on: a layout that damage made up may be one that ffmpeg cannot convert
+        args = "-af", levels + "ashowinfo,channelmap=0:mono", "-f", "null", "-"
+        children = []
+        try:
+            a = subprocess.Popen([FFMPEG, "-hide_banner", "-nostdin", "-nostats", "-max_error_rate", "1", "-i", str(src), "-map",
+                                  f"0:{index}", *args, "-map", f"0:{index}", "-c", "copy", "-f", form, "pipe:1"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            children.append(a)
+            with a.stdout:  # the second has it: the first is to see when that ends
+                b = subprocess.Popen([FFMPEG, "-hide_banner", "-nostdin", "-nostats", "-max_error_rate", "1", "-f", form, "-i",
+                                      "pipe:0", "-map", "0:a:0", *args],
+                                     stdin=a.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                children.append(b)
+            found = first_difference(from_child(a, decoded(a.stderr), src), from_child(b, decoded(b.stderr), src, (a,)))
+        finally:
+            end_children(children)
+        if not (found and found[1] and found[2] and found[1][:3] == found[2][:3]):
+            return found
+    return found
 
 
 def sound_change(src, info):
-    """(why src is not converted or None, the TsAudio of this read or None). Before the encode, as the encode tells
-    nothing of it: whether the settings of a track change partway which the output could hold only once (#107). Read for
-    it, whole: a file with AAC that has its settings in each frame (ADTS: any TS; other files when ffprobe gives no
-    settings for the track), and FLV with PCM, whose tags do so. An error is a reason too: what is not known is not taken."""
+    """(why src is not converted or None, what was read or None), before the encode, which tells nothing of it: whether
+    the settings of an audio track change partway so that the output, which has them once, would sound otherwise (#107).
+    What can do so is found by reading src whole (AAC that has its settings in each frame, ADTS: any TS, and other files
+    when ffprobe gives no settings for the track) or its packets (PCM in an FLV, whose tags have them). Only a track with
+    a sign of it is decoded and compared (sound_differs). An error is a reason too: what is not known is not taken.
+    What was read: (file_state of src before, TsAudio or None), for read_again."""
     tracks = [s for s in info["streams"] if s.get("codec_type") == "audio"]
     form = (info.get("format") or {}).get("format_name")
     aac = [s for s in tracks if s.get("codec_name") == "aac" and (form == "mpegts" or not s.get("extradata_size"))]
     pcm = [s for s in tracks if form == "flv" and str(s.get("codec_name")).startswith("pcm_")]
     if not aac and not pcm:
         return None, None
-    hidden = None
+    state, hidden = file_state(src), None
     try:
         say(f"    reading the source first ({os.path.getsize(src) / 1e9:.2f} GB) to check that its "
             f"{'AAC' if aac else 'PCM'} sound keeps one sample rate and channel count")
@@ -2361,26 +2456,42 @@ def sound_change(src, info):
                 raise ValueError("ffprobe gives no PID for an audio track")
             watch = TsAac([int(s["id"], 0) for s in aac])
             hidden = ts_lost_audio(src, {int(s["id"], 0) for s in tracks}, watch)
-            found = [(f"PID {pid:#x}", t) for pid, t in watch.tracks.items()]
+            doubtful = [(s, f"PID {s['id']}", "flv") for s in aac if watch.tracks[int(s["id"], 0)].doubtful]
         else:
-            found = [(f"stream {s['index']}", AacTrack()) for s in aac]
-            for s, (_, track) in zip(aac, found):
+            doubtful = []
+            for s in aac:
+                track = AacTrack()
                 for data in copied_sound(src, s["index"], "data"):
                     track.add(data)
-        for name, track in found:
-            track.add(b"", last=True)
-            if track.changed:
-                new, at = track.changed
-                return (f"{SOUND_CHANGE} ({name}: {sound_settings(track.first, new)} -> "
-                        f"{sound_settings(new, track.first)}, {clock(at)} into the sound): {SOUND_CHANGE_WHY}"), hidden
-        for s in pcm:
-            at = settings_again(src, s["index"])
-            if at is not None:
-                return f"{SOUND_CHANGE} (stream {s['index']}: at {clock(at)}): {SOUND_CHANGE_WHY}", None
+                    if track.doubtful:
+                        doubtful.append((s, f"stream {s['index']}", "flv"))
+                        break
+        doubtful += [(s, f"stream {s['index']}", "matroska") for s in pcm if settings_again(src, s["index"]) is not None]
+        if doubtful:
+            say("    its settings seem to change: decoding the sound to compare it with what the output would have")
+        for s, name, through in doubtful:
+            found = sound_differs(src, s["index"], through)
+            if found:
+                at, source, output = found
+                there, here = (f"{f[0]} Hz {f[1]}" if f else "no more sound" for f in (output, source))
+                if there == here:
+                    there = "other sound or silence"
+                return (f"{SOUND_CHANGE} ({name}, {clock(at)} into the sound: {here}, and {there} in the output): an MKV holds "
+                        "them once, so the sound would play wrong or fall silent from there on (see docs/TROUBLESHOOTING.md)"
+                        ), (state, hidden)
     except Exception as e:
         return (f"{SOUND_UNCHECKED} ({type(e).__name__}: {' '.join(str(e).split())[:200]}): the output may play wrong (see "
                 "docs/TROUBLESHOOTING.md)"), None
-    return None, hidden
+    return None, (state, hidden)
+
+
+def read_again(src, info, seen):
+    """sound_change after the encode, when src is not the file it read before (seen): it grew or was written again, and
+    what was read then says nothing of what ffmpeg read since. Otherwise (None, seen)."""
+    if not seen or seen[0] and file_state(src) == seen[0]:
+        return None, seen
+    say("    the source changed since it was read")
+    return sound_change(src, info)
 
 
 def clock(secs):
@@ -2561,12 +2672,12 @@ def frames_problem(src_frames, tmp, oindex, what="src"):
     return None
 
 
-def check_output(args, info, vs, tmp, log=None, delete=False, changes=None, src=None, hidden=None):
+def check_output(args, info, vs, tmp, log=None, delete=False, changes=None, src=None, seen=None):
     """Why the encoded tmp does not match the source, or None if it does. log: the encode's log, whose run_ffmpeg
     record says whether a video stream appeared or the picture size changed during the encode (report_problem), and,
-    with src, the source, whether audio did (late_audio_check, with hidden). delete: the original is to be deleted or replaced
-    after: a check that cannot be made (where the output's video ends) fails the output then, and is only noted
-    otherwise (the original stays in the backup folder)."""
+    with src, the source, whether audio did (late_audio_check). seen: what sound_change read of src before the encode
+    (read_again). delete: the original is to be deleted or replaced after: a check that cannot be made (where the
+    output's video ends) fails the output then, and is only noted otherwise (the original stays in the backup folder)."""
     oinfo = probe(tmp)
     ovs = main_video(oinfo) if oinfo else None
     d_src, d_out = duration(info, vs), duration(oinfo, ovs) if ovs else None
@@ -2584,7 +2695,9 @@ def check_output(args, info, vs, tmp, log=None, delete=False, changes=None, src=
         problem = "output has no AV1 video"
     elif log is not None and report_problem(log, vs["index"]):
         problem = report_problem(log, vs["index"])
-    elif log is not None and src is not None and (late := late_audio_check(log, info, src, hidden)):
+    elif src is not None and (again := read_again(src, info, seen))[0]:
+        problem = again[0]
+    elif log is not None and src is not None and (late := late_audio_check(log, info, src, again[1] and again[1][1])):
         problem = late
     elif len(video_streams(oinfo)) != len(video_streams(info)):
         problem = (src is not None and settings_again_problem(src, info)
@@ -2690,7 +2803,7 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
         say(f"    would write: {trial_reserve(out_dir, src, create=False)[0]}")
         return 0
     try:
-        problem, hidden = sound_change(src, info)
+        problem, seen = sound_change(src, info)
     except KeyboardInterrupt:
         say("\nInterrupted. No output was written; the original was not touched.")
         return 130
@@ -2727,7 +2840,7 @@ def trial(args, src, out_dir, dry=False, fallback=None, no_svt=False):
     secs = time.time() - t0
     try:
         problem = (f"ffmpeg rc={rc}, see {log}" if rc != 0 or not tmp.exists()
-                   else check_output(args, info, vs, tmp, log, changes=changes, src=src, hidden=hidden))
+                   else check_output(args, info, vs, tmp, log, changes=changes, src=src, seen=seen))
     except KeyboardInterrupt:  # during the output check (test decode, frame count)
         tmp.unlink(missing_ok=True)
         final.unlink(missing_ok=True)
@@ -5508,7 +5621,7 @@ def main():
                 say(f"    sample estimate {est:.0%}")
 
         # as late audio, a failure: read again only with --retry-failed. Before the encode, which would be for nothing
-        problem, hidden = sound_change(src, info)
+        problem, seen = sound_change(src, info)
         if problem:
             say(f"    FAIL: {problem}")
             changes_by_file[rel] = [f"not converted: {problem}"]
@@ -5570,7 +5683,7 @@ def main():
         out_size = written[2] if written else 0
         try:
             compared = []
-            problem = check_output(file_args, info, vs, tmp, used_log, delete, compared, src, hidden)
+            problem = check_output(file_args, info, vs, tmp, used_log, delete, compared, src, seen)
             if compared:
                 changes_by_file[rel] = changes + compared
                 show_changes(rel, compared)
@@ -5582,12 +5695,13 @@ def main():
         if problem:
             discard(tmp)
             say(f"    FAIL verify: {problem}")
-            if problem.startswith((LATE_AUDIO, LATE_GUESS, LATE_UNCHECKED, SOUND_CHANGE)):
+            if problem.startswith((LATE_AUDIO, LATE_GUESS, LATE_UNCHECKED, SOUND_CHANGE, SOUND_UNCHECKED)):
                 changes_by_file[rel] = [f"not converted: {problem}"]
                 late_audio += problem.startswith(LATE_AUDIO)
                 late_guess += problem.startswith(LATE_GUESS)
                 late_unchecked += problem.startswith(LATE_UNCHECKED)
                 sound_changed += problem.startswith(SOUND_CHANGE)
+                sound_unchecked += problem.startswith(SOUND_UNCHECKED)
             outcome(rel, "fail", size, out_size, secs, problem)
             continue
 

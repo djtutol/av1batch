@@ -233,7 +233,9 @@ Report back in the user's language.
    No such line does not prove that all sound is there: audio that the track list does not call audio can still be missed (https://github.com/djtutol/av1batch/issues/108).
    `could not check for audio that appears partway`: not known, so do not say that sound was found. Give the reason in the line (`scrambled`: encrypted audio; `cut off` or `damaged`: a broken packet; the same every time), check the drive, try `--retry-failed` once,
    then look at the file's tracks (the ffprobe command in docs/TROUBLESHOOTING.md) before offering a copy.
-   `the sound's settings change partway`: the sample rate or channel count of the sound changes, which an MKV cannot hold for this sound, so the file was left as it was (mostly before its encode). `--retry-failed` gives the same result.
+   `the sound's settings change partway`: the output would sound otherwise than the original from the time in the line on, so the file was left as it was. `--retry-failed` gives the same result.
+   Say what the line says: two different formats (`48000 Hz stereo, and 44100 Hz stereo in the output`) are mostly a change of the sample rate or channel count (from 0:00:00 on, maybe only a damaged first header);
+   `other sound or silence` is not always one (damaged headers do it too); `or are given again` (FLV, MP4, after the encode) means that the same settings may only be written twice, and the sound itself may not change.
    Offer the copy with the sound in one setting from docs/TROUBLESHOOTING.md; say that it encodes the sound again and, with `-ac 2`, makes 5.1 stereo. Have the user compare the sound around the time in the line before converting the copy.
    `could not check whether the sound's settings change partway`: not known, so do not say that it changes. Give the reason in the line, check the drive, and try `--retry-failed` once.
    A `WARNING: cannot write <folder>'s names to the disk` line (exit code 3) means the file was converted and moved, but the drive gave an I/O error: tell the user to check that drive before deleting the original from the backup folder.
