@@ -2272,7 +2272,7 @@ def from_child(p, pieces, src, feeds=()):
     """What the generator pieces takes from a pipe of the child p, which reads src, as it comes. It is read from now on,
     asked for or not, so that no child waits for another whose pipe is full. Asking raises ValueError when nothing came for
     STALL_SECS and the time a slow drive needs for all of src (the sound may end long before the video), however long
-    the whole takes, and when p, or a child that feeds it, ended with an error."""
+    the whole takes, and when p, or a child that feeds it, ended with an error or does not end within that time."""
     came, limit = queue.Queue(), int(STALL_SECS + os.path.getsize(src) / 20e6)
 
     def read():
@@ -2299,8 +2299,16 @@ def from_child(p, pieces, src, feeds=()):
                 raise ValueError(f"reading from ffmpeg: {piece}")
             yield piece
         for child in (p, *feeds):
-            if child.wait():
-                raise ValueError(f"ffmpeg ended with exit code {child.returncode}")
+            for _ in range(limit):
+                try:
+                    code = child.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                raise ValueError(f"ffmpeg did not end for {limit // 60} min")
+            if code:
+                raise ValueError(f"ffmpeg ended with exit code {code}")
 
     threading.Thread(target=read, daemon=True).start()
     return give()
@@ -2352,6 +2360,7 @@ QUIET = -70.0  # dB: below it two frames are as quiet as each other
 # while the output has the sound right. One or two frames that do have other settings cannot be told from it
 SLIP_SRC, SLIP_OUT = 2, 3
 SLIPS = sorted(itertools.product(range(SLIP_SRC + 1), range(SLIP_OUT + 1)), key=sum)
+LOST_MAX = 1000  # frames, at most, that the source may have lost in steady sound without a sign (first_difference)
 
 
 def decoded(stderr):
@@ -2377,32 +2386,60 @@ def alike(a, b):
     to 0.6 dB and 0.044 apart, and those of a decoder that lost its settings mostly over 3 dB or 0.1."""
     if a[0][:3] != b[0][:3]:
         return False
-    return a[0] == b[0] or bool(a[1]) and not (
-        any(abs(max(QUIET, x) - max(QUIET, y)) > 1 for x, y in zip(a[1], b[1]))
-        or any(abs(x - y) > 0.05 for x, y in zip(a[2], b[2])))
+    return a[0] == b[0] or 0 < len(a[1]) == len(b[1]) == len(a[2]) == len(b[2]) and (
+        all(abs(max(x, QUIET) - max(y, QUIET)) <= 1 for x, y in zip(a[1], b[1]))
+        and all(abs(x - y) <= 0.05 for x, y in zip(a[2], b[2])))
+
+
+def next_alike(a, b):
+    """The fewest frames (of a, of b) to pass over until the two go on alike, or None."""
+    return next(((x, y) for x, y in SLIPS if x < len(a) and y < len(b) and alike(a[x], b[y])), None)
+
+
+def same_end(source, output, new_source, new_output):
+    """Whether the last new_source frames of source and the last new_output of output are alike to what the other has
+    there, compared from the end back: before, either may have lost frames."""
+    i, j = len(source), len(output)
+    to_i, to_j = i - new_source, j - new_output
+    while i > to_i or j > to_j:
+        slip = next_alike(source[max(i - SLIP_SRC - 1, 0):i][::-1], output[max(j - SLIP_OUT - 1, 0):j][::-1])
+        if not slip:
+            return i - to_i <= SLIP_SRC and j - to_j <= SLIP_OUT
+        i, j = i - slip[0] - 1, j - slip[1] - 1
+    return True
 
 
 def first_difference(src_frames, out_frames):
     """(seconds into the sound, source frame, output frame) where the two stop being alike for longer than SLIP_SRC and
-    SLIP_OUT, or None. A frame is None where that side has ended."""
+    SLIP_OUT, or None. A frame is None where that side has ended. At the end it is no longer either, however many
+    differences came before. But in steady sound a frame that the source lost to a damaged header shows only there, when
+    one side has more left. That is no difference when both end alike (same_end) and the output has no fewer frames in
+    all."""
     a, b, secs, slips, n = [], [], 0.0, 0, 0
+    past, out_past = (collections.deque(maxlen=2 * LOST_MAX) for _ in "ab")  # the frames before a and b
+    ahead = 0  # how many frames more of the output than of the source are in them
     while True:
         a += itertools.islice(src_frames, SLIP_SRC + 1 - len(a))
         b += itertools.islice(out_frames, SLIP_OUT + 1 - len(b))
-        for x, y in SLIPS:  # where they go on alike, nearest first
-            if x < len(a) and y < len(b) and alike(a[x], b[y]):
-                slips += bool(x or y)
-                break
-        else:
-            # the end, when little is left of both: in steady sound a frame that one lost may show only here. The
-            # source loses more, one for each damaged header: the output may have 1% more, which takes nothing away
-            more = SLIP_OUT + slips + n // 100
-            if len(a) + len(list(itertools.islice(src_frames, slips + 1))) <= SLIP_SRC + slips \
-                    and len(b) + len(list(itertools.islice(out_frames, more + 1))) <= more:
+        slip = next_alike(a, b)
+        if not slip:
+            lost = min(LOST_MAX, SLIP_OUT + slips + n // 100)  # how far back an end is looked at: no allowance by itself
+            a_end = a + list(itertools.islice(src_frames, lost + 1))
+            b_end = b + list(itertools.islice(out_frames, 2 * lost + 1))
+            more = len(b_end) - len(a_end)
+            if len(a_end) <= SLIP_SRC and len(b_end) <= SLIP_OUT:
+                return None
+            if len(a_end) <= lost and more <= lost and ahead + more >= -SLIP_SRC \
+                    and same_end([*past, *a_end], [*out_past, *b_end], len(a_end), len(b_end)):
                 return None
             return secs, a[-1][0] if a else None, b[min(len(a), len(b)) - 1][0] if b else None
-        secs += sum(f[0][2] / f[0][0] for f in a[:x + 1])
+        x, y = slip
+        slips += bool(x or y)
+        ahead += y - x
         n += 1
+        secs += sum(f[0][2] / f[0][0] for f in a[:x + 1])
+        past.extend(a[:x + 1])
+        out_past.extend(b[:y + 1])
         del a[:x + 1], b[:y + 1]
 
 
@@ -2411,7 +2448,9 @@ def sound_differs(src, index, form):
     decoded from there. The copy goes through a pipe, so nothing is stored, and src is read once. form: a container that
     can be piped and keeps the settings as an MKV does, once, from the first frame (flv for AAC: an MKV cannot be piped
     with them; the frames from it are those from an MKV, as measured). When the sound seems to differ though its form is
-    the same, all of it is compared again by its levels (alike), which takes longer."""
+    the same, all of it is compared again by its levels (alike), which takes longer. Raises ValueError when no frame
+    could be read of one side: nothing is known then."""
+    env = {**os.environ, "AV_LOG_FORCE_NOCOLOR": "1"}  # it has the last word: decoded() knows plain messages only
     for levels in ("", LEVELS):
         # only the first channel goes on: a layout that damage made up may be one that ffmpeg cannot convert
         args = "-af", levels + "ashowinfo,channelmap=0:mono", "-f", "null", "-"
@@ -2419,14 +2458,21 @@ def sound_differs(src, index, form):
         try:
             a = subprocess.Popen([FFMPEG, "-hide_banner", "-nostdin", "-nostats", "-max_error_rate", "1", "-i", str(src), "-map",
                                   f"0:{index}", *args, "-map", f"0:{index}", "-c", "copy", "-f", form, "pipe:1"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
             children.append(a)
             with a.stdout:  # the second has it: the first is to see when that ends
                 b = subprocess.Popen([FFMPEG, "-hide_banner", "-nostdin", "-nostats", "-max_error_rate", "1", "-f", form, "-i",
                                       "pipe:0", "-map", "0:a:0", *args],
-                                     stdin=a.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                     stdin=a.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
                 children.append(b)
-            found = first_difference(from_child(a, decoded(a.stderr), src), from_child(b, decoded(b.stderr), src, (a,)))
+            sides = []
+            for side, frames in (("source", from_child(a, decoded(a.stderr), src)),
+                                 ("output", from_child(b, decoded(b.stderr), src, (a,)))):
+                first = next(frames, None)
+                if first is None:
+                    raise ValueError(f"no sound of the {side} could be read")
+                sides.append(itertools.chain([first], frames))
+            found = first_difference(*sides)
         finally:
             end_children(children)
         if not (found and found[1] and found[2] and found[1][:3] == found[2][:3]):

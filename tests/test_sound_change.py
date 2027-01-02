@@ -2,7 +2,7 @@
 track: the output played the wrong pitch or nothing from the change on, and was called done. A header with other settings
 only makes a file worth a look: the sound decoded from the source and from a copy as in the output decides. Only
 generated clips in new temporary folders."""
-import gc, io, os, queue, random, re, subprocess, sys, unittest
+import gc, io, itertools, os, queue, random, re, subprocess, sys, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -155,6 +155,68 @@ class Differences(unittest.TestCase):
         self.assertIsNone(self.differ(same * 50, same * 50 + same[:20]))
         self.assertIsNotNone(self.differ(same * 50, same * 51))
         self.assertIsNotNone(self.differ(same * 50 + same[:20], same * 50))  # sound of the source is never missing
+        # the source has some left, as frames of the output were passed over in between, and the output is no shorter
+        gap = self.SOUND[30:33]
+        self.assertIsNone(self.differ(same * 9 + same[:9], sum((same + gap for _ in range(3)), []) + same * 6))
+        # what the output has more must be that sound, also where other sound follows to the end
+        end = self.SOUND[:12]
+        self.assertIsNone(self.differ(same * 50 + end, same * 50 + same[:20] + end))
+        self.assertIsNotNone(self.differ(same * 50, same * 50 + self.SOUND[:20]))
+        self.assertIsNotNone(self.differ(same * 50 + end, same * 50 + same[:20] + self.SOUND[20:32]))
+
+    def test_what_was_passed_over_before_allows_nothing_at_the_end(self):
+        """PR #113 review 2, 1: each difference that was passed over let the last one be a frame longer."""
+        for n in (0, 10, 21, 50):
+            a, b = [heard(n) for n in range(4300)], [heard(n) for n in range(4300)]
+            for at in range(100, 100 + 80 * n, 80):
+                a[at] = heard(9000 + at, 48000)
+            self.assertIsNone(self.differ(a, b), n)
+            for more in (3, 22):
+                secs = self.differ(a + [heard(8000 + k, 48000) for k in range(more)], b + [heard(7000 + k) for k in range(more)])[0]
+                self.assertEqual(round(secs * 48000 / 1024), 4300, (n, more))
+            self.assertIsNotNone(self.differ(a + [heard(8000 + k) for k in range(3)], b), n)  # the output lacks the end
+            self.assertIsNotNone(self.differ(a, b + [heard(8000 + k) for k in range(4)]), n)
+
+    def test_random_damage_and_ends(self):
+        """However much damage came before, more than SLIP_SRC or SLIP_OUT frames in a row that are not alike are found at
+        the end, and damage of no more than that, anywhere, is none."""
+        rng = random.Random(113)
+
+        def other(n, first):
+            return [heard(first + rng.randrange(10 ** 6), rng.choice((44100, 48000)), rng.choice(("mono", "stereo"))) for _ in range(n)]
+        for kind in ("all others", "steady", "noise"):
+            for _ in range(150):
+                a, b, count = [], [], rng.choice((0, 1, 5, 20, 60))
+                for k in range(count + 1):
+                    if k:  # one damaged place
+                        a += other(rng.randrange(av1batch.SLIP_SRC + 1), 2 * 10 ** 6)
+                        b += other(rng.randrange(av1batch.SLIP_OUT + 1), 4 * 10 ** 6)
+                    for _ in range(rng.randrange(4, 40)):
+                        n = len(b) if kind == "all others" else 7
+                        a.append(heard(n))
+                        b.append(heard(n))
+                        if kind == "noise":
+                            a[-1], b[-1] = ((f[0][:3] + (b"%d" % rng.randrange(10 ** 6),), [-20.0 + rng.random() / 2] * 2, [0.3] * 2)
+                                            for f in (a[-1], b[-1]))
+                    if k and kind != "all others" and k % 4 == 0 and len(b) > 300:
+                        a.pop()  # the source lost one, which does not show here
+                label = kind, count, len(a), len(b)
+                if kind == "all others":
+                    self.assertIsNone(self.differ(a + other(rng.randrange(3), 2 * 10 ** 6), b + other(rng.randrange(4), 4 * 10 ** 6)), label)
+                else:
+                    self.assertIsNone(self.differ(a, b), label)
+                x, y = rng.choice(((rng.randrange(3, 80), rng.randrange(80)), (rng.randrange(80), rng.randrange(4, 80))))
+                self.assertIsNotNone(self.differ(a + other(x, 2 * 10 ** 6), b + other(y, 4 * 10 ** 6)), (label, x, y))
+
+    def test_levels_that_are_not_all_there(self):
+        """PR #113 review 2, 2: a channel that only one side has a level of was not looked at."""
+        whole = heard(1, levels=(-20, -20), crossings=(0.1, 0.1))
+        self.assertTrue(av1batch.alike(whole, heard(2, levels=(-20, -20), crossings=(0.1, 0.1))))
+        for levels, crossings in (((-20,), (0.1, 0.1)), ((-20, -20), (0.1,)), ((), ()), ((-20, -20), ()), ((-20, float("nan")), (0.1, 0.1)),
+                                  ((-20, -20), (0.1, float("nan")))):
+            part = heard(2, levels=levels, crossings=crossings)
+            self.assertFalse(av1batch.alike(whole, part), part)
+            self.assertFalse(av1batch.alike(part, whole), part)
 
     def test_noise_made_up_by_the_decoder(self):
         """As loud and as bright in every channel, with other checksums."""
@@ -226,15 +288,49 @@ class Children(Tmp):
         with self.assertRaisesRegex(ValueError, "the pipe is gone"):
             self.take(broken())
 
-    def started(self, *faults):
-        """Popen that starts a child without end, or raises what faults has for it."""
-        faults = iter(faults)
+    def test_one_that_does_not_end(self):
+        """PR #113 review 2: a child that closed its output and lives on was waited for without a limit."""
+        for feeds in ((), (self.child("pass"),)):
+            child = mock.Mock()
+            child.wait.side_effect = lambda timeout: (_ for _ in ()).throw(subprocess.TimeoutExpired("ffmpeg", timeout))
+            order = (child, feeds) if not feeds else (feeds[0], (child,))
+            with self.assertRaisesRegex(ValueError, "did not end for 10 min"):
+                list(av1batch.from_child(order[0], iter([1]), self.src, order[1]))
+            self.assertEqual(child.wait.call_count, av1batch.STALL_SECS)
+            for p in feeds:
+                p.wait()
+        # a real one, as sound_differs and copied_sound have it
+        code = "import os, time; os.close(1); os.close(2); time.sleep(600)"
+        with mock.patch.object(av1batch, "STALL_SECS", 1), self.started(code=code):
+            with self.assertRaises(ValueError):
+                av1batch.sound_differs(self.src, 1, "flv")
+            with self.assertRaises(ValueError):
+                list(av1batch.copied_sound(self.src, 1, "data"))
+        self.assertTrue(len(self.made) == 3 and all(p.poll() is not None for p in self.made))
+
+    def test_no_frame_that_could_be_read(self):
+        """PR #113 review 2, 2: two sides that nothing is known of were taken for the same."""
+        none, one, color = "x", self.LINE, "\33[32m" + self.LINE
+        for source, output, side in ((none, none, "source"), (one, none, "output"), (none, one, "source"), (color, color, "source")):
+            codes = iter(f"import sys; sys.stderr.write({text!r} + chr(10))" for text in (source, output))
+            with self.started(code=codes), self.assertRaisesRegex(ValueError, f"no sound of the {side}"):
+                av1batch.sound_differs(self.src, 1, "flv")
+        with self.started(code=f"import sys; sys.stderr.write({one!r} + chr(10))"):
+            self.assertIsNone(av1batch.sound_differs(self.src, 1, "flv"))
+
+    LINE = "[Parsed_ashowinfo_0 @ 00] n:   0 pts:  0 pts_time:0 fmt:fltp chlayout:stereo rate:48000 nb_samples:1024 checksum:1"
+    ENDLESS = f"import sys, time; print({LINE!r}, file=sys.stderr, flush=True); time.sleep(600)"
+
+    def started(self, *faults, code=ENDLESS):
+        """Popen that starts a child without end that tells of one frame (or one with the code given, or the next of
+        them), or raises what faults has for it."""
+        faults, codes = iter(faults), itertools.repeat(code) if isinstance(code, str) else code
 
         def popen(cmd, **more):
             fault = next(faults, None)
             if fault:
                 raise fault
-            self.made.append(self.popen([sys.executable, "-c", "import time; time.sleep(600)"], **more))
+            self.made.append(self.popen([sys.executable, "-c", next(codes)], **more))
             return self.made[-1]
         return mock.patch.object(av1batch.subprocess, "Popen", popen)
 
@@ -650,10 +746,10 @@ class RealFiles(Tmp):
         self.assertGreater(path.stat().st_size, av1batch.MIN_BYTES)
         return path
 
-    def frames(self, channels, *more, rate=44100, wave="0.2*sin({}*2*PI*t)"):
-        """9 seconds of sound as a list of ADTS frames."""
+    def frames(self, channels, *more, rate=44100, wave="0.2*sin({}*2*PI*t)", secs=9):
+        """Some seconds of sound as a list of ADTS frames."""
         waves = "|".join(wave.format(377 + 110 * c) for c in range(channels))
-        make("-f", "lavfi", "-i", f"aevalsrc={waves}:c={LAYOUTS[channels]}:s={rate}:d=9", "-c:a", "aac", *more, "-f", "adts", self.tmp / "s.aac")
+        make("-f", "lavfi", "-i", f"aevalsrc={waves}:c={LAYOUTS[channels]}:s={rate}:d={secs}", "-c:a", "aac", *more, "-f", "adts", self.tmp / "s.aac")
         data, at, found = (self.tmp / "s.aac").read_bytes(), 0, []
         while at < len(data):
             n = av1batch.adts_header(data, at)[1]
@@ -778,6 +874,37 @@ class RealFiles(Tmp):
             self.assertGreater(len(frames), 380, path.name)
             if path.name != "noise.ts":
                 self.assertEqual(made, frames, path.name)
+
+    def judged(self, name, frames):
+        """What sound_change says of a TS with these frames alone."""
+        (self.tmp / "s.aac").write_bytes(b"".join(frames))
+        make("-f", "aac", "-i", self.tmp / "s.aac", "-c", "copy", "-f", "mpegts", self.root / name)
+        with mock.patch.object(av1batch, "say"):
+            return av1batch.sound_change(self.root / name, av1batch.probe(self.root / name))[0] or ""
+
+    def test_damage_allows_no_change_at_the_end(self):
+        """PR #113 review 2, 1: half a second at the end that plays at the wrong pitch, after 21 damaged headers. And the
+        damage alone is no change, in a steady tone or in noise, of which the decoder makes up some."""
+        noise = "0.1*sin({}*2*PI*t)+0.15*(random(0)-0.5)"
+        sounds = {"tone": self.frames(2, secs=100), "noise": self.frames(2, "-aac_coder", "twoloop", "-b:a", "48k", secs=100, wave=noise)}
+        other = self.frames(2, rate=48000)[100:122]
+        for kind, sound in sounds.items():
+            self.assertGreater(len(sound), 4300)
+            for n in (0, 21, 50):
+                hurt = list(sound)
+                for at in range(100, 100 + 80 * n, 80):  # 48 kHz in the header only
+                    hurt[at] = hurt[at][:2] + bytes([hurt[at][2] & 0xC3 | 3 << 2]) + hurt[at][3:]
+                with self.subTest(kind, n=n):
+                    self.assertEqual(self.judged("hurt.ts", hurt), "")
+                    self.assertRegex(self.judged("end.ts", hurt[:-22] + other),
+                                     re.escape(CHANGE) + r" \(PID 0x100, 0:01:3\d into the sound: 48000 Hz stereo, and 44100 Hz stereo")
+
+    def test_colored_messages(self):
+        """PR #113 review 2, 2: a shell that has ffmpeg color its messages hid every frame, and nothing seemed to differ."""
+        stereo, mono = self.frames(2), self.frames(1)
+        with mock.patch.dict(os.environ, AV_LOG_FORCE_COLOR="1"):
+            self.assertTrue(self.judged("single.ts", mono[:120] + stereo[:1] + mono[120:]).startswith(CHANGE + " ("))
+            self.assertEqual(self.judged("front.ts", mono[:3] + stereo[3:]), "")
 
     def test_a_source_that_grows_while_it_is_converted(self):
         src = self.join("x.ts", *[[("aac", 44100, 2)]] * 3)
