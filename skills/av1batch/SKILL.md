@@ -223,7 +223,7 @@ Report back in the user's language.
    - each drive's free-space change: `expected` is computed from file sizes, `observed` is measured and includes any other writes. Say "not available" where the log does, and do not add numbers from earlier runs.
 3. With the default backup on the same drive, the drive has less free space after converting; say so plainly.
 4. Then list anything the user should check. Files with a `skip: N video tracks` line were not converted (their originals are untouched).
-   `output video ends early`, `picture size changes partway`, `a video stream appears partway`, `an audio track appears partway` and `data that looks like audio appears partway` failures keep the original as it was.
+   `output video ends early`, `picture size changes partway`, `a video stream appears partway`, `an audio track appears partway`, `data that looks like audio appears partway` and `the sound's settings change partway` failures keep the original as it was.
    `an audio track appears partway`: a track with packets was found that the first look did not list, so the output would lack its sound.
    `--retry-failed` gives the same result; offer the copy with sound described in docs/TROUBLESHOOTING.md. Which command depends on the line: `ffmpeg: New audio stream` or `PID ..., from byte ...`.
    When both copy commands for the first (`-c copy`, then `-c:v copy -c:a aac`) fail, keep the original and look at the tracks with the ffprobe command there: a track without `nb_read_packets` had no sound packets.
@@ -233,6 +233,11 @@ Report back in the user's language.
    No such line does not prove that all sound is there: audio that the track list does not call audio can still be missed (https://github.com/djtutol/av1batch/issues/108).
    `could not check for audio that appears partway`: not known, so do not say that sound was found. Give the reason in the line (`scrambled`: encrypted audio; `cut off` or `damaged`: a broken packet; the same every time), check the drive, try `--retry-failed` once,
    then look at the file's tracks (the ffprobe command in docs/TROUBLESHOOTING.md) before offering a copy.
+   `the sound's settings change partway`: the output may sound otherwise than the original from the time in the line on, so the file was left as it was. `--retry-failed` gives the same result.
+   Say what the line says: two different formats (`48000 Hz stereo, and 44100 Hz stereo in the output`) are mostly a change of the sample rate or channel count (from 0:00:00 on, maybe only a damaged first header);
+   `other sound or silence` is not always one (damaged headers do it too); `or are given again` (FLV, MP4, after the encode) means that the same settings may only be written twice, and the sound itself may not change.
+   Offer the copy with the sound in one setting from docs/TROUBLESHOOTING.md; say that it encodes the sound again and, with `-ac 2`, makes 5.1 stereo. Have the user compare the sound around the time in the line before converting the copy.
+   `could not check whether the sound's settings change partway`: not known, so do not say that it changes. Give the reason in the line, check the drive, and try `--retry-failed` once.
    A `WARNING: cannot write <folder>'s names to the disk` line (exit code 3) means the file was converted and moved, but the drive gave an I/O error: tell the user to check that drive before deleting the original from the backup folder.
    VR originals are kept in `<root>_orig`, or on the archive drive given with `--archive-dir`; the user may want to check playback before deleting them.
    Files with a `note: source pixel format ... is not 4:2:0` line were made 4:2:0 (less colour detail): the note comes after the file's `done:` line (`--try`: after its `output:` line). Their originals are in the backup folder.
